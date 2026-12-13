@@ -154,3 +154,6 @@ progress.md
 .omo/
 .ckg/
 .smart_goal_state.json
+
+# Locally built Go binary (go build in scripts/docs-i18n)
+/scripts/docs-i18n/docs-i18n
