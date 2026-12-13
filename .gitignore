@@ -14,6 +14,7 @@ coverage
 __openclaw_vitest__/
 __pycache__/
 *.pyc
+.venv/
 *.tsbuildinfo
 .pnpm-store
 .worktrees/
@@ -252,3 +253,39 @@ extensions/discord/assets/embedded-app-sdk.mjs
 
 # Live thinking-probe records are local evidence; PRs summarize them.
 extensions/*/probes/
+
+# OracLaw / local agent tooling
+.crush/
+.openhands/
+
+# Auto-added by install-pre-commit-hooks.sh
+dogfood-output/
+docs/plans/
+task_plan.md
+findings.md
+progress.md
+.playwright-mcp/
+
+# Agent conversation / runtime state (never tracked)
+.omc/sessions/
+.omc/state/
+.omc/prd.json
+.omc/progress.txt
+.omc/project-memory.json
+.omc/notepad.md
+.omx/logs/
+.omx/state/
+.omx/metrics.json
+.omx/context/
+.omx/plans/
+.pi/goals/
+.pi/subagents/
+.claude/settings.local.json
+.claude/launch.json
+.codex
+.omo/
+.ckg/
+.smart_goal_state.json
+
+# Locally built Go binary (go build in scripts/docs-i18n)
+/scripts/docs-i18n/docs-i18n

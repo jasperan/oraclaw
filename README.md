@@ -1,4 +1,7 @@
-# OpenClaw 🦞 — Your assistant, on your devices, in your chats
+# OracLaw — OpenClaw with Oracle AI Database as the memory layer
+
+> **Fork of [OpenClaw](https://github.com/openclaw/openclaw)** where Oracle AI Database stores the assistant's long-term memory, conversation transcripts, and backups.
+> All upstream OpenClaw features are preserved; OracLaw adds Oracle AI Vector Search with in-database ONNX embeddings. Jump to [Oracle AI Database](#oracle-ai-database--the-memory-layer).
 
 <p align="center">
   <picture>
@@ -75,6 +78,73 @@ Onboarding verifies model access, creates the workspace, and configures the Gate
 - [Companion apps and nodes](https://docs.openclaw.ai/platforms) add voice, Canvas, camera, screen, and device-local actions on supported platforms.
 
 OpenClaw works with hosted and local [model providers](https://docs.openclaw.ai/concepts/model-providers). Its [tools](https://docs.openclaw.ai/tools), [skills](https://docs.openclaw.ai/tools/skills), and [plugins](https://docs.openclaw.ai/plugins) extend what an assistant can do.
+
+## Oracle AI Database — the memory layer
+
+OracLaw routes the assistant's durable state into **Oracle AI Database** through the `oracle-storage` plugin and the `oraclaw-service/` Python sidecar. Select it as the memory slot owner and every agent gets enterprise-grade persistence and semantic search:
+
+```json5
+{
+  plugins: {
+    slots: { memory: "oracle-storage" },
+    entries: {
+      "oracle-storage": { enabled: true, config: { serviceUrl: "http://127.0.0.1:8100" } },
+    },
+  },
+}
+```
+
+### Why Oracle?
+
+| Feature          | Default (SQLite / local files) | Oracle AI Database                     |
+| ---------------- | ------------------------------ | -------------------------------------- |
+| **Embeddings**   | External API call              | In-database ONNX (`ALL_MINILM_L12_V2`) |
+| **Vector index** | Local index                    | Neighbor-partition vector indexes      |
+| **Transactions** | Single-host SQLite             | Full ACID with connection pooling      |
+| **Persistence**  | Local file, single device      | Container or Autonomous Database       |
+| **Backups**      | Local disk / object storage    | BLOBs in the same database (`oracle`)  |
+
+### What Oracle stores
+
+| Table                     | Written by                                                                    |
+| ------------------------- | ----------------------------------------------------------------------------- |
+| `ORACLAW_MEMORIES`        | `memory_store`, auto-capture, and the pre-compaction memory flush (per agent) |
+| `ORACLAW_TRANSCRIPTS`     | Transcript mirror after every agent run (idempotent, skips incognito)         |
+| `ORACLAW_OBJECTS`         | `oracle` storage locations: `openclaw backup create --to <location>`          |
+| `ORACLAW_CHUNKS`          | Code/file fragments (path, lines, hash, embedding)                            |
+| `ORACLAW_SESSIONS`        | Persistent session state (per agent)                                          |
+| `ORACLAW_FILES`           | File metadata + chunk refs                                                    |
+| `ORACLAW_EMBEDDING_CACHE` | Dedup cache for embeddings                                                    |
+| `ORACLAW_CONFIG`          | App configuration                                                             |
+| `ORACLAW_META`            | Schema version + migration state                                              |
+
+### What plugs into OpenClaw
+
+- **Memory slot owner** — `memory_recall`, `memory_store`, `memory_forget`, auto-recall before each prompt, and auto-capture after each run, scoped per agent.
+- **Pre-compaction flush** — before history is compacted, the agent persists durable facts to Oracle with `memory_store`.
+- **Active Memory** — `memory_recall` is declared as the recall tool, so the Active Memory recall pass searches Oracle.
+- **Storage provider `oracle`** — named [storage locations](https://docs.openclaw.ai/concepts/storage-locations) (backups and other consumers) write encrypted, write-once objects into `ORACLAW_OBJECTS`.
+- **CLI** — `openclaw oracle-memory list|search|stats|init|health|transcript`.
+
+### Quick start (Oracle)
+
+```bash
+# Oracle Database Free (local container) + sidecar
+docker compose --profile freepdb up -d
+
+# Autonomous Database (OCI)
+cp .env.example .env  # fill in ORACLE_DSN, ORACLE_USER, ORACLE_PASSWORD, ORACLAW_SERVICE_TOKEN
+docker compose --profile adb up -d oraclaw-service-adb
+
+# Back up OpenClaw into Oracle
+openclaw storage init oracle && openclaw backup create --to oracle
+```
+
+### OCI Generative AI
+
+OracLaw includes an OpenAI-compatible proxy for OCI Generative AI (`oci-genai/`), so agents can use Oracle Cloud Infrastructure models as LLM backends.
+
+See [extensions/oracle-storage/](extensions/oracle-storage/) for the plugin, [oraclaw-service/](oraclaw-service/) for the sidecar, [oci-genai/](oci-genai/) for the OCI GenAI proxy, and the [plugin reference](docs/plugins/reference/oracle-storage.md) for configuration.
 
 ## Security
 
