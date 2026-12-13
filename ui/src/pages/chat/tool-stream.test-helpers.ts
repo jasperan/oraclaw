@@ -1,0 +1,102 @@
+import { afterAll, afterEach, beforeAll, vi } from "vitest";
+import type { FallbackStatus, ToolStreamEntry } from "./tool-stream-contract.ts";
+import { refreshToolStreamMessage } from "./tool-stream-state.ts";
+import { handleAgentEvent } from "./tool-stream.ts";
+
+type ToolStreamHost = Parameters<typeof handleAgentEvent>[0];
+type AgentEvent = NonNullable<Parameters<typeof handleAgentEvent>[1]>;
+type MutableHost = ToolStreamHost & {
+  sessions: {
+    state: { modelOverrides: Record<string, string | null> };
+  };
+  compactionStatus?: unknown;
+  compactionClearTimer?: number | null;
+  fallbackStatus?: FallbackStatus | null;
+  fallbackClearTimer?: number | null;
+};
+
+export const TOOL_STREAM_TEST_NOW = new Date("2026-05-09T00:00:00.000Z").getTime();
+
+export function createHost(overrides?: Partial<MutableHost>): MutableHost {
+  const modelOverrides: Record<string, string | null> = {};
+  return {
+    sessionKey: "main",
+    chatRunId: null,
+    chatStream: null,
+    chatStreamStartedAt: null,
+    chatRunStartup: null,
+    chatStreamSegments: [],
+    toolStreamById: new Map<string, ToolStreamEntry>(),
+    toolStreamOrder: [],
+    chatToolMessages: [],
+    guardianNotices: [],
+    toolStreamSyncTimer: null,
+    sessions: {
+      state: { modelOverrides },
+      reconcileMutation: vi.fn(async () => ({ status: "refreshed" as const })),
+    },
+    compactionStatus: null,
+    compactionClearTimer: null,
+    fallbackStatus: null,
+    fallbackClearTimer: null,
+    ...overrides,
+  };
+}
+
+export function agentEvent(
+  runId: string,
+  seq: number,
+  stream: AgentEvent["stream"],
+  data: AgentEvent["data"],
+  sessionKey = "main",
+): AgentEvent {
+  return {
+    runId,
+    seq,
+    stream,
+    ts: Date.now(),
+    sessionKey,
+    data,
+  };
+}
+
+export function useToolStreamFakeTimers(): void {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setSystemTime(TOOL_STREAM_TEST_NOW);
+}
+
+export function registerToolStreamNodeHooks(): void {
+  const globalWithWindow = globalThis as typeof globalThis & {
+    window?: Window & typeof globalThis;
+  };
+  let installedTestWindow = false;
+
+  beforeAll(() => {
+    if (!globalWithWindow.window) {
+      globalWithWindow.window = globalThis as unknown as Window & typeof globalThis;
+      installedTestWindow = true;
+    }
+  });
+
+  afterAll(() => {
+    if (installedTestWindow) {
+      Reflect.deleteProperty(globalWithWindow, "window");
+    }
+  });
+
+  afterEach(() => vi.useRealTimers());
+}
+
+export function publishedToolMessage(fields: Partial<ToolStreamEntry>) {
+  const entry: ToolStreamEntry = {
+    toolCallId: "call",
+    runId: "run",
+    name: "exec",
+    startedAt: 1,
+    receivedAt: 1,
+    message: {},
+    ...fields,
+  };
+  refreshToolStreamMessage(entry);
+  return entry.message;
+}

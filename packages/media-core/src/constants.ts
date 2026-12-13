@@ -1,0 +1,38 @@
+export const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+export const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 16 * 1024 * 1024;
+export const MAX_DOCUMENT_BYTES = 100 * 1024 * 1024;
+
+export type MediaKind = "image" | "audio" | "video" | "document" | "sticker" | "unknown";
+
+export function mediaKindFromMime(mime?: string | null): MediaKind | undefined {
+  if (!mime) {
+    return undefined;
+  }
+  if (mime.startsWith("image/")) {
+    return "image";
+  }
+  if (mime.startsWith("audio/")) {
+    return "audio";
+  }
+  if (mime.startsWith("video/")) {
+    return "video";
+  }
+  if (mime.startsWith("text/")) {
+    return "document";
+  }
+  if (mime.startsWith("application/")) {
+    return "document";
+  }
+  return undefined;
+}
+
+const MAX_BYTES_BY_KIND = new Map<MediaKind, number>([
+  ["image", MAX_IMAGE_BYTES],
+  ["audio", MAX_AUDIO_BYTES],
+  ["video", MAX_VIDEO_BYTES],
+]);
+
+export function maxBytesForKind(kind: MediaKind): number {
+  return MAX_BYTES_BY_KIND.get(kind) ?? MAX_DOCUMENT_BYTES;
+}

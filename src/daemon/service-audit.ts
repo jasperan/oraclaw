@@ -1,208 +1,171 @@
-import fs from "node:fs/promises";
 import path from "node:path";
-import { resolveLaunchAgentPlistPath } from "./launchd.js";
-import { isBunRuntime, isNodeRuntime } from "./runtime-binary.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import { resolveInlineCommandMatch } from "../infra/shell-inline-command.js";
+import { POSIX_SHELL_WRAPPERS } from "../infra/shell-wrapper-resolution.js";
+import { detectRespawnSupervisor } from "../infra/supervisor-markers.js";
+import { parseTcpPort } from "../infra/tcp-port.js";
+import { isSecretEgressProxyEnv } from "../secrets/egress-proxy/environment.js";
 import {
-  isSystemNodePath,
-  isVersionManagedNodePath,
-  resolveSystemNodePath,
-} from "./runtime-paths.js";
-import { getMinimalServicePathPartsFromEnv } from "./service-env.js";
-import { resolveSystemdUserUnitPath } from "./systemd.js";
+  auditGatewayNodeVersionChange,
+  GATEWAY_NODE_PREFIX_SKEW,
+  GATEWAY_NODE_VERSION_INSPECT_FAILED,
+  GATEWAY_NODE_VERSION_MISSING,
+} from "./node-version-prefix.js";
+import { resolveTaskName } from "./schtasks-layout.js";
+import { probeScheduledTaskExists } from "./schtasks-state-probe.js";
+import { auditLaunchdDefinition } from "./service-audit-launchd.js";
+import { auditGatewayInstallPreservation } from "./service-audit-preservation.js";
+import { auditGatewayRuntime, SERVICE_RUNTIME_AUDIT_CODES } from "./service-audit-runtime.js";
+import { auditScheduledTaskDefinition } from "./service-audit-schtasks.js";
+import {
+  auditSystemdUnit,
+  isUnmanagedSystemdDefinition,
+  SYSTEMD_SERVICE_AUDIT_CODES,
+} from "./service-audit-systemd.js";
+import type {
+  GatewayServiceCommand,
+  GatewayServiceExpectedCommand,
+  ServiceConfigIssue,
+  ServiceDefinitionDrift,
+} from "./service-audit-types.js";
+import { getMinimalServicePathPartsFromEnv, SERVICE_PROXY_ENV_KEYS } from "./service-env.js";
+import { resolveServiceEntrypoint } from "./service-layout.js";
+import {
+  collectInlineManagedServiceEnvKeys,
+  collectInlineServiceEnvKeys,
+  hasInlineEnvironmentSource,
+  isEnvironmentFileOnlySource,
+  normalizeServiceEnvKey,
+  normalizeServiceEnvKeys,
+  readEnvironmentValueSource,
+  readManagedServiceEnvKeysFromEnvironment,
+} from "./service-managed-env.js";
+import { isNonMinimalServicePathEntry, normalizeServicePathEntry } from "./service-path-policy.js";
+import { resolveManagedGatewayServiceCommand } from "./service-types.js";
 
-export type GatewayServiceCommand = {
-  programArguments: string[];
-  workingDirectory?: string;
-  environment?: Record<string, string>;
-  environmentValueSources?: Record<string, "inline" | "file">;
-  sourcePath?: string;
-} | null;
-
-export type ServiceConfigIssue = {
-  code: string;
-  message: string;
-  detail?: string;
-  level?: "recommended" | "aggressive";
-};
+export type {
+  GatewayServiceCommand,
+  GatewayServiceExpectedCommand,
+  ServiceConfigIssue,
+  ServiceDefinitionDrift,
+} from "./service-audit-types.js";
 
 export type ServiceConfigAudit = {
   ok: boolean;
   issues: ServiceConfigIssue[];
+  runtimeNote?: string;
+  definitionDrift?: ServiceDefinitionDrift[];
+  definitionDriftError?: string;
+  definitionUnmanaged?: true;
 };
 
+export function reportableDefinitionError(audit: ServiceConfigAudit): string | undefined {
+  return audit.definitionUnmanaged ? undefined : audit.definitionDriftError;
+}
 export const SERVICE_AUDIT_CODES = {
+  ...SERVICE_RUNTIME_AUDIT_CODES,
+  ...SYSTEMD_SERVICE_AUDIT_CODES,
   gatewayCommandMissing: "gateway-command-missing",
   gatewayEntrypointMismatch: "gateway-entrypoint-mismatch",
+  gatewayNodePrefixSkew: GATEWAY_NODE_PREFIX_SKEW,
+  gatewayNodeVersionMissing: GATEWAY_NODE_VERSION_MISSING,
+  gatewayNodeVersionInspectFailed: GATEWAY_NODE_VERSION_INSPECT_FAILED,
   gatewayPathMissing: "gateway-path-missing",
   gatewayPathMissingDirs: "gateway-path-missing-dirs",
   gatewayPathNonMinimal: "gateway-path-nonminimal",
   gatewayTokenEmbedded: "gateway-token-embedded",
+  gatewayPasswordEmbedded: "gateway-password-embedded",
+  gatewayManagedEnvEmbedded: "gateway-managed-env-embedded",
+  gatewayPortMismatch: "gateway-port-mismatch",
+  gatewayEgressProxyEnvEmbedded: "gateway-egress-proxy-env-embedded",
+  gatewayProxyEnvEmbedded: "gateway-proxy-env-embedded",
   gatewayTokenMismatch: "gateway-token-mismatch",
-  gatewayRuntimeBun: "gateway-runtime-bun",
-  gatewayRuntimeNodeVersionManager: "gateway-runtime-node-version-manager",
-  gatewayRuntimeNodeSystemMissing: "gateway-runtime-node-system-missing",
   gatewayTokenDrift: "gateway-token-drift",
-  launchdKeepAlive: "launchd-keep-alive",
-  launchdRunAtLoad: "launchd-run-at-load",
-  systemdAfterNetworkOnline: "systemd-after-network-online",
-  systemdRestartSec: "systemd-restart-sec",
-  systemdWantsNetworkOnline: "systemd-wants-network-online",
+  gatewayEnvDrift: "gateway-env-drift",
 } as const;
 
 export function needsNodeRuntimeMigration(issues: ServiceConfigIssue[]): boolean {
   return issues.some(
     (issue) =>
       issue.code === SERVICE_AUDIT_CODES.gatewayRuntimeBun ||
+      issue.code === SERVICE_AUDIT_CODES.gatewayRuntimeNode ||
       issue.code === SERVICE_AUDIT_CODES.gatewayRuntimeNodeVersionManager,
   );
 }
 
-function hasGatewaySubcommand(programArguments?: string[]): boolean {
-  return Boolean(programArguments?.some((arg) => arg === "gateway"));
-}
+const POSIX_SERVICE_INLINE_COMMAND_FLAGS = new Set(["-c"]);
 
-function parseSystemdUnit(content: string): {
-  after: Set<string>;
-  wants: Set<string>;
-  restartSec?: string;
-} {
-  const after = new Set<string>();
-  const wants = new Set<string>();
-  let restartSec: string | undefined;
-
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) {
-      continue;
-    }
-    if (line.startsWith("#") || line.startsWith(";")) {
-      continue;
-    }
-    if (line.startsWith("[")) {
-      continue;
-    }
-    const idx = line.indexOf("=");
-    if (idx <= 0) {
-      continue;
-    }
-    const key = line.slice(0, idx).trim();
-    const value = line.slice(idx + 1).trim();
-    if (!value) {
-      continue;
-    }
-    if (key === "After") {
-      for (const entry of value.split(/\s+/)) {
-        if (entry) {
-          after.add(entry);
-        }
-      }
-    } else if (key === "Wants") {
-      for (const entry of value.split(/\s+/)) {
-        if (entry) {
-          wants.add(entry);
-        }
-      }
-    } else if (key === "RestartSec") {
-      restartSec = value;
-    }
-  }
-
-  return { after, wants, restartSec };
-}
-
-function isRestartSecPreferred(value: string | undefined): boolean {
-  if (!value) {
+function isOpaquePosixShellInlineCommand(programArguments: string[]): boolean {
+  const executable = programArguments[0]?.trim();
+  const shellName = executable ? path.posix.basename(executable).toLowerCase() : "";
+  if (!POSIX_SHELL_WRAPPERS.has(shellName)) {
     return false;
   }
-  const parsed = Number.parseFloat(value);
-  if (!Number.isFinite(parsed)) {
-    return false;
-  }
-  return Math.abs(parsed - 5) < 0.01;
-}
-
-async function auditSystemdUnit(
-  env: Record<string, string | undefined>,
-  issues: ServiceConfigIssue[],
-) {
-  const unitPath = resolveSystemdUserUnitPath(env);
-  let content = "";
-  try {
-    content = await fs.readFile(unitPath, "utf8");
-  } catch {
-    return;
-  }
-
-  const parsed = parseSystemdUnit(content);
-  if (!parsed.after.has("network-online.target")) {
-    issues.push({
-      code: SERVICE_AUDIT_CODES.systemdAfterNetworkOnline,
-      message: "Missing systemd After=network-online.target",
-      detail: unitPath,
-      level: "recommended",
-    });
-  }
-  if (!parsed.wants.has("network-online.target")) {
-    issues.push({
-      code: SERVICE_AUDIT_CODES.systemdWantsNetworkOnline,
-      message: "Missing systemd Wants=network-online.target",
-      detail: unitPath,
-      level: "recommended",
-    });
-  }
-  if (!isRestartSecPreferred(parsed.restartSec)) {
-    issues.push({
-      code: SERVICE_AUDIT_CODES.systemdRestartSec,
-      message: "RestartSec does not match the recommended 5s",
-      detail: unitPath,
-      level: "recommended",
-    });
-  }
-}
-
-async function auditLaunchdPlist(
-  env: Record<string, string | undefined>,
-  issues: ServiceConfigIssue[],
-) {
-  const plistPath = resolveLaunchAgentPlistPath(env);
-  let content = "";
-  try {
-    content = await fs.readFile(plistPath, "utf8");
-  } catch {
-    return;
-  }
-
-  const hasRunAtLoad = /<key>RunAtLoad<\/key>\s*<true\s*\/>/i.test(content);
-  const hasKeepAlive = /<key>KeepAlive<\/key>\s*<true\s*\/>/i.test(content);
-  if (!hasRunAtLoad) {
-    issues.push({
-      code: SERVICE_AUDIT_CODES.launchdRunAtLoad,
-      message: "LaunchAgent is missing RunAtLoad=true",
-      detail: plistPath,
-      level: "recommended",
-    });
-  }
-  if (!hasKeepAlive) {
-    issues.push({
-      code: SERVICE_AUDIT_CODES.launchdKeepAlive,
-      message: "LaunchAgent is missing KeepAlive=true",
-      detail: plistPath,
-      level: "recommended",
-    });
-  }
+  return (
+    resolveInlineCommandMatch(programArguments, POSIX_SERVICE_INLINE_COMMAND_FLAGS, {
+      allowCombinedC: true,
+    }).command !== null
+  );
 }
 
 function auditGatewayCommand(programArguments: string[] | undefined, issues: ServiceConfigIssue[]) {
-  if (!programArguments || programArguments.length === 0) {
-    return;
-  }
-  if (!hasGatewaySubcommand(programArguments)) {
+  if (
+    programArguments?.length &&
+    !programArguments.includes("gateway") &&
+    !isOpaquePosixShellInlineCommand(programArguments)
+  ) {
     issues.push({
       code: SERVICE_AUDIT_CODES.gatewayCommandMissing,
       message: "Service command does not include the gateway subcommand",
       level: "aggressive",
     });
   }
+}
+
+function readGatewayServiceCommandPort(programArguments: string[] = []): string {
+  let latest: string | undefined;
+  for (let index = 0; index < programArguments.length; index += 1) {
+    const arg = programArguments[index];
+    if (arg === "--port") {
+      latest = programArguments[index + 1];
+      index += 1;
+      continue;
+    }
+    if (arg?.startsWith("--port=")) {
+      latest = arg.slice("--port=".length);
+    }
+  }
+  return latest?.trim() ?? "";
+}
+
+function auditGatewayServicePort(params: {
+  programArguments: string[] | undefined;
+  issues: ServiceConfigIssue[];
+  expectedPort?: number;
+}) {
+  if (
+    typeof params.expectedPort !== "number" ||
+    !Number.isSafeInteger(params.expectedPort) ||
+    params.expectedPort <= 0 ||
+    params.expectedPort > 65535
+  ) {
+    return;
+  }
+  const rawPort = readGatewayServiceCommandPort(params.programArguments);
+  if (!rawPort) {
+    return;
+  }
+  const servicePort = parseTcpPort(rawPort);
+  if (servicePort === params.expectedPort) {
+    return;
+  }
+  params.issues.push({
+    code: SERVICE_AUDIT_CODES.gatewayPortMismatch,
+    message: "Gateway service port does not match current gateway config.",
+    detail: `${servicePort ?? rawPort} -> ${params.expectedPort}`,
+    level: "recommended",
+  });
 }
 
 function auditGatewayToken(
@@ -217,10 +180,9 @@ function auditGatewayToken(
   issues.push({
     code: SERVICE_AUDIT_CODES.gatewayTokenEmbedded,
     message: "Gateway service embeds OPENCLAW_GATEWAY_TOKEN and should be reinstalled.",
-    detail: "Run `openclaw gateway install --force` to remove embedded service token.",
     level: "recommended",
   });
-  const expectedToken = expectedGatewayToken?.trim();
+  const expectedToken = normalizeOptionalString(expectedGatewayToken);
   if (!expectedToken || serviceToken === expectedToken) {
     return;
   }
@@ -233,27 +195,70 @@ function auditGatewayToken(
   });
 }
 
+function auditGatewayPassword(command: GatewayServiceCommand, issues: ServiceConfigIssue[]) {
+  if (
+    !command?.environment?.OPENCLAW_GATEWAY_PASSWORD?.trim() ||
+    isEnvironmentFileOnlySource(command.environmentValueSources?.OPENCLAW_GATEWAY_PASSWORD)
+  ) {
+    return;
+  }
+  issues.push({
+    code: SERVICE_AUDIT_CODES.gatewayPasswordEmbedded,
+    message: "Gateway service embeds OPENCLAW_GATEWAY_PASSWORD and should be reinstalled.",
+    detail: "Rotate the password after reinstalling because the service definition exposed it.",
+    level: "recommended",
+  });
+}
+
+function auditInlineServiceEnvironment(
+  command: GatewayServiceCommand,
+  issues: ServiceConfigIssue[],
+  kind: "managed" | "proxy",
+  expectedManagedServiceEnvKeys?: Iterable<string>,
+) {
+  const managed = kind === "managed";
+  const inlineKeys = managed
+    ? collectInlineManagedServiceEnvKeys(
+        resolveManagedGatewayServiceCommand(command),
+        expectedManagedServiceEnvKeys,
+      )
+    : collectInlineServiceEnvKeys(command, SERVICE_PROXY_ENV_KEYS);
+  if (inlineKeys.length === 0) {
+    return;
+  }
+  issues.push({
+    code: managed
+      ? SERVICE_AUDIT_CODES.gatewayManagedEnvEmbedded
+      : SERVICE_AUDIT_CODES.gatewayProxyEnvEmbedded,
+    message: managed
+      ? "Gateway service embeds managed environment values that should load at runtime."
+      : "Gateway service embeds proxy environment values that should not be persisted.",
+    detail: `inline keys: ${inlineKeys.join(", ")}`,
+    environmentKeys: managed
+      ? inlineKeys
+      : Object.entries(command?.environment ?? {})
+          .filter(
+            ([key, value]) =>
+              value.trim() &&
+              SERVICE_PROXY_ENV_KEYS.some((proxyKey) => proxyKey === key) &&
+              hasInlineEnvironmentSource(
+                readEnvironmentValueSource(command?.environmentValueSources, key),
+              ),
+          )
+          .map(([key]) => key)
+          .toSorted(),
+    level: "recommended",
+  });
+}
+
 export function readEmbeddedGatewayToken(command: GatewayServiceCommand): string | undefined {
   if (!command) {
     return undefined;
   }
-  if (command.environmentValueSources?.OPENCLAW_GATEWAY_TOKEN === "file") {
+  if (isEnvironmentFileOnlySource(command.environmentValueSources?.OPENCLAW_GATEWAY_TOKEN)) {
     return undefined;
   }
-  return command.environment?.OPENCLAW_GATEWAY_TOKEN?.trim() || undefined;
-}
-
-function getPathModule(platform: NodeJS.Platform) {
-  return platform === "win32" ? path.win32 : path.posix;
-}
-
-function normalizePathEntry(entry: string, platform: NodeJS.Platform): string {
-  const pathModule = getPathModule(platform);
-  const normalized = pathModule.normalize(entry).replaceAll("\\", "/");
-  if (platform === "win32") {
-    return normalized.toLowerCase();
-  }
-  return normalized;
+  return normalizeOptionalString(command.environment?.OPENCLAW_GATEWAY_TOKEN);
 }
 
 function auditGatewayServicePath(
@@ -261,11 +266,12 @@ function auditGatewayServicePath(
   issues: ServiceConfigIssue[],
   env: Record<string, string | undefined>,
   platform: NodeJS.Platform,
+  expectedServicePath?: string,
 ) {
-  if (platform === "win32") {
+  if (!command || platform === "win32") {
     return;
   }
-  const servicePath = command?.environment?.PATH;
+  const servicePath = command.environment?.PATH;
   if (!servicePath) {
     issues.push({
       code: SERVICE_AUDIT_CODES.gatewayPathMissing,
@@ -275,16 +281,37 @@ function auditGatewayServicePath(
     return;
   }
 
-  const expected = getMinimalServicePathPartsFromEnv({ platform, env });
-  const parts = servicePath
-    .split(getPathModule(platform).delimiter)
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-  const normalizedParts = new Set(parts.map((entry) => normalizePathEntry(entry, platform)));
-  const normalizedExpected = new Set(expected.map((entry) => normalizePathEntry(entry, platform)));
+  const expected = expectedServicePath?.trim()
+    ? normalizeStringEntries(expectedServicePath.split(path.posix.delimiter))
+    : getMinimalServicePathPartsFromEnv({
+        platform,
+        env,
+        includeMissingUserBinDefaults: false,
+      });
+  const parts = normalizeStringEntries(servicePath.split(path.posix.delimiter));
+  const normalizedParts = new Set(parts.map((entry) => normalizeServicePathEntry(entry, platform)));
+  const normalizedExpected = new Set(
+    expected.map((entry) => normalizeServicePathEntry(entry, platform)),
+  );
   const missing = expected.filter((entry) => {
-    const normalized = normalizePathEntry(entry, platform);
-    return !normalizedParts.has(normalized);
+    const normalized = normalizeServicePathEntry(entry, platform);
+    if (normalizedParts.has(normalized)) {
+      return false;
+    }
+    if (platform !== "linux") {
+      return true;
+    }
+    const equivalent = entry.endsWith("/aliases/default/bin")
+      ? `${entry.slice(0, -"/aliases/default/bin".length)}/current/bin`
+      : entry.endsWith("/current/bin")
+        ? `${entry.slice(0, -"/current/bin".length)}/aliases/default/bin`
+        : undefined;
+    const normalizedEquivalent = equivalent && normalizeServicePathEntry(equivalent, platform);
+    return !(
+      normalizedEquivalent &&
+      normalizedExpected.has(normalizedEquivalent) &&
+      normalizedParts.has(normalizedEquivalent)
+    );
   });
   if (missing.length > 0) {
     issues.push({
@@ -295,23 +322,11 @@ function auditGatewayServicePath(
   }
 
   const nonMinimal = parts.filter((entry) => {
-    const normalized = normalizePathEntry(entry, platform);
+    const normalized = normalizeServicePathEntry(entry, platform);
     if (normalizedExpected.has(normalized)) {
       return false;
     }
-    return (
-      normalized.includes("/.nvm/") ||
-      normalized.includes("/.fnm/") ||
-      normalized.includes("/.volta/") ||
-      normalized.includes("/.asdf/") ||
-      normalized.includes("/.n/") ||
-      normalized.includes("/.nodenv/") ||
-      normalized.includes("/.nodebrew/") ||
-      normalized.includes("/nvs/") ||
-      normalized.includes("/.local/share/pnpm/") ||
-      normalized.includes("/pnpm/") ||
-      normalized.endsWith("/pnpm")
-    );
+    return isNonMinimalServicePathEntry(normalized, platform);
   });
   if (nonMinimal.length > 0) {
     issues.push({
@@ -324,74 +339,18 @@ function auditGatewayServicePath(
   }
 }
 
-async function auditGatewayRuntime(
-  env: Record<string, string | undefined>,
-  command: GatewayServiceCommand,
-  issues: ServiceConfigIssue[],
-  platform: NodeJS.Platform,
-) {
-  const execPath = command?.programArguments?.[0];
-  if (!execPath) {
-    return;
-  }
-
-  if (isBunRuntime(execPath)) {
-    issues.push({
-      code: SERVICE_AUDIT_CODES.gatewayRuntimeBun,
-      message: "Gateway service uses Bun; Bun is incompatible with WhatsApp + Telegram channels.",
-      detail: execPath,
-      level: "recommended",
-    });
-    return;
-  }
-
-  if (!isNodeRuntime(execPath)) {
-    return;
-  }
-
-  if (isVersionManagedNodePath(execPath, platform)) {
-    issues.push({
-      code: SERVICE_AUDIT_CODES.gatewayRuntimeNodeVersionManager,
-      message: "Gateway service uses Node from a version manager; it can break after upgrades.",
-      detail: execPath,
-      level: "recommended",
-    });
-    if (!isSystemNodePath(execPath, env, platform)) {
-      const systemNode = await resolveSystemNodePath(env, platform);
-      if (!systemNode) {
-        issues.push({
-          code: SERVICE_AUDIT_CODES.gatewayRuntimeNodeSystemMissing,
-          message:
-            "System Node 22+ not found; install it before migrating away from version managers.",
-          level: "recommended",
-        });
-      }
-    }
-  }
-}
-
-/**
- * Check if the service's embedded token differs from the config file token.
- * Returns an issue if drift is detected (service will use old token after restart).
- */
 export function checkTokenDrift(params: {
   serviceToken: string | undefined;
   configToken: string | undefined;
 }): ServiceConfigIssue | null {
-  const serviceToken = params.serviceToken?.trim() || undefined;
-  const configToken = params.configToken?.trim() || undefined;
+  const serviceToken = normalizeOptionalString(params.serviceToken);
+  const configToken = normalizeOptionalString(params.configToken);
 
-  // Tokenless service units are canonical; no drift to report.
-  if (!serviceToken) {
-    return null;
-  }
-
-  if (configToken && serviceToken !== configToken) {
+  if (serviceToken && configToken && serviceToken !== configToken) {
     return {
       code: SERVICE_AUDIT_CODES.gatewayTokenDrift,
       message:
         "Config token differs from service token. The daemon will use the old token after restart.",
-      detail: "Run `openclaw gateway install --force` to sync the token.",
       level: "recommended",
     };
   }
@@ -399,25 +358,196 @@ export function checkTokenDrift(params: {
   return null;
 }
 
+export function checkManagedServiceEnvDrift(params: {
+  command: GatewayServiceCommand;
+  durableEnvironment: Record<string, string | undefined> | undefined;
+  secretRefKeys?: Iterable<string>;
+  platform?: NodeJS.Platform;
+}): ServiceConfigIssue | null {
+  const { command, durableEnvironment } = params;
+  if (
+    !command?.environment ||
+    !durableEnvironment ||
+    ((params.platform ?? process.platform) === "linux" &&
+      detectRespawnSupervisor(command.environment, "linux") === "systemd")
+  ) {
+    return null;
+  }
+  const normalizeEnvironment = (environment: Record<string, string | undefined>) => {
+    const values = new Map<string, string | undefined>();
+    for (const [rawKey, value] of Object.entries(environment)) {
+      const key = normalizeServiceEnvKey(rawKey);
+      if (key && !values.has(key)) {
+        values.set(key, value);
+      }
+    }
+    return values;
+  };
+  const installed = normalizeEnvironment(command.environment);
+  const durable = normalizeEnvironment(durableEnvironment);
+  const excluded = new Set([
+    "OPENCLAW_GATEWAY_TOKEN",
+    "OPENCLAW_SERVICE_VERSION",
+    "OPENCLAW_SERVICE_MANAGED_ENV_KEYS",
+  ]);
+  const secretRefs = normalizeServiceEnvKeys(params.secretRefKeys ?? []);
+  const driftedKeys = [...readManagedServiceEnvKeysFromEnvironment(command.environment)]
+    .filter(
+      (key) =>
+        !excluded.has(key) &&
+        installed.get(key) !== undefined &&
+        !(durable.get(key) === undefined && secretRefs.has(key)) &&
+        installed.get(key) !== durable.get(key),
+    )
+    .toSorted();
+  return driftedKeys.length === 0
+    ? null
+    : {
+        code: SERVICE_AUDIT_CODES.gatewayEnvDrift,
+        message: `Durable service environment differs from service definition for managed keys (${driftedKeys.join(", ")}). The daemon will use the old environment after restart.`,
+        detail: `drifted keys: ${driftedKeys.join(", ")}`,
+        environmentKeys: driftedKeys,
+        level: "recommended",
+      };
+}
+
 export async function auditGatewayServiceConfig(params: {
   env: Record<string, string | undefined>;
   command: GatewayServiceCommand;
+  windowsTaskAutoStartSuspended?: boolean;
+  expectedCommand?: GatewayServiceExpectedCommand;
   platform?: NodeJS.Platform;
   expectedGatewayToken?: string;
+  expectedManagedServiceEnvKeys?: Iterable<string>;
+  expectedServicePath?: string;
+  expectedPort?: number;
+  expectedDurableEnvironment?: Record<string, string | undefined>;
+  timeoutMs?: number;
 }): Promise<ServiceConfigAudit> {
   const issues: ServiceConfigIssue[] = [];
+  const definitionDrift: ServiceDefinitionDrift[] = [];
+  let definitionDriftError: string | undefined;
+  let definitionUnmanaged = false;
   const platform = params.platform ?? process.platform;
-
-  auditGatewayCommand(params.command?.programArguments, issues);
-  auditGatewayToken(params.command, issues, params.expectedGatewayToken);
-  auditGatewayServicePath(params.command, issues, params.env, platform);
-  await auditGatewayRuntime(params.env, params.command, issues, platform);
-
-  if (platform === "linux") {
-    await auditSystemdUnit(params.env, issues);
-  } else if (platform === "darwin") {
-    await auditLaunchdPlist(params.env, issues);
+  if (params.expectedCommand) {
+    auditGatewayInstallPreservation(
+      params.command,
+      params.expectedCommand,
+      platform,
+      definitionDrift,
+    );
   }
 
-  return { ok: issues.length === 0, issues };
+  const environment = params.command?.environment ?? {};
+  const egressKeys = Object.keys(environment).filter((key) =>
+    isSecretEgressProxyEnv(environment, key, platform),
+  );
+  if (egressKeys.length > 0) {
+    issues.push({
+      code: SERVICE_AUDIT_CODES.gatewayEgressProxyEnvEmbedded,
+      message:
+        "Gateway service contains temporary secret egress proxy environment values; reinstall to remove them.",
+      environmentKeys: egressKeys,
+      level: "recommended",
+    });
+    for (const key of egressKeys) {
+      definitionDrift.push({
+        kind: "outdated",
+        key: `Environment.${key}`,
+        current: "<process-owned>",
+        expected: "<removed>",
+        sourcePath: params.command?.sourcePath,
+        message: `Gateway service Environment.${key} belongs to a temporary secret egress proxy.`,
+      });
+    }
+  }
+
+  auditGatewayCommand(params.command?.programArguments, issues);
+  auditGatewayServicePort({
+    programArguments: params.command?.programArguments,
+    issues,
+    expectedPort: params.expectedPort,
+  });
+  auditInlineServiceEnvironment(
+    params.command,
+    issues,
+    "managed",
+    params.expectedManagedServiceEnvKeys,
+  );
+  auditInlineServiceEnvironment(params.command, issues, "proxy");
+  auditGatewayToken(params.command, issues, params.expectedGatewayToken);
+  auditGatewayPassword(params.command, issues);
+  auditGatewayServicePath(params.command, issues, params.env, platform, params.expectedServicePath);
+  const envDrift = checkManagedServiceEnvDrift({
+    command: params.command,
+    durableEnvironment: params.expectedDurableEnvironment,
+    platform,
+  });
+  if (envDrift) {
+    issues.push(envDrift);
+  }
+  const runtimeNote = await auditGatewayRuntime(
+    params.env,
+    params.command,
+    issues,
+    platform,
+    params.timeoutMs,
+  );
+  if (params.command) {
+    const nodeVersionChange = await auditGatewayNodeVersionChange({
+      nodePath: params.command.programArguments[0],
+      entrypointPath: resolveServiceEntrypoint(params.command),
+    });
+    if (nodeVersionChange) {
+      issues.push(nodeVersionChange);
+    }
+  }
+
+  if (platform === "linux") {
+    definitionDriftError = await auditSystemdUnit(
+      params.env,
+      issues,
+      params.timeoutMs,
+      params.command,
+      definitionDrift,
+      Boolean(params.expectedCommand),
+    );
+    definitionUnmanaged = isUnmanagedSystemdDefinition(params.env, params.command);
+  }
+
+  try {
+    if (platform === "darwin") {
+      await auditLaunchdDefinition(
+        params.env,
+        issues,
+        definitionDrift,
+        params.timeoutMs,
+        Boolean(params.expectedCommand),
+      );
+    } else if (
+      platform === "win32" &&
+      params.command &&
+      probeScheduledTaskExists(resolveTaskName(params.env), params.timeoutMs) !== false
+    ) {
+      await auditScheduledTaskDefinition(
+        params.env,
+        definitionDrift,
+        params.timeoutMs,
+        params.expectedCommand,
+        undefined,
+        params.windowsTaskAutoStartSuspended,
+      );
+    }
+  } catch {
+    definitionDriftError = "Service definition inspection could not be completed.";
+  }
+
+  return {
+    ok: issues.length === 0,
+    issues,
+    ...(runtimeNote ? { runtimeNote } : {}),
+    ...(definitionDrift.length ? { definitionDrift } : {}),
+    ...(definitionDriftError ? { definitionDriftError } : {}),
+    ...(definitionUnmanaged ? { definitionUnmanaged: true as const } : {}),
+  };
 }

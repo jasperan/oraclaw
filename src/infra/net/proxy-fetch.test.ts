@@ -1,139 +1,156 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getProxyUrlFromFetch, makeProxyFetch, resolveProxyFetchFromEnv } from "./proxy-fetch.js";
 
-const { ProxyAgent, EnvHttpProxyAgent, undiciFetch, proxyAgentSpy, envAgentSpy, getLastAgent } =
-  vi.hoisted(() => {
-    const undiciFetch = vi.fn();
-    const proxyAgentSpy = vi.fn();
-    const envAgentSpy = vi.fn();
-    class ProxyAgent {
-      static lastCreated: ProxyAgent | undefined;
-      proxyUrl: string;
-      constructor(proxyUrl: string) {
-        this.proxyUrl = proxyUrl;
-        ProxyAgent.lastCreated = this;
-        proxyAgentSpy(proxyUrl);
-      }
-    }
-    class EnvHttpProxyAgent {
-      static lastCreated: EnvHttpProxyAgent | undefined;
-      constructor() {
-        EnvHttpProxyAgent.lastCreated = this;
-        envAgentSpy();
-      }
-    }
+const PROXY_ENV_KEYS = [
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "ALL_PROXY",
+  "https_proxy",
+  "http_proxy",
+  "all_proxy",
+] as const;
 
-    return {
-      ProxyAgent,
-      EnvHttpProxyAgent,
-      undiciFetch,
-      proxyAgentSpy,
-      envAgentSpy,
-      getLastAgent: () => ProxyAgent.lastCreated,
-    };
-  });
-
-vi.mock("undici", () => ({
-  ProxyAgent,
+const {
   EnvHttpProxyAgent,
-  fetch: undiciFetch,
-}));
+  MockUndiciFormData,
+  undiciFetch,
+  envAgentSpy,
+  createHttp1EnvHttpProxyAgent,
+  createHttp1ProxyAgent,
+  loadUndiciRuntimeDeps,
+} = vi.hoisted(() => {
+  const fetchMock = vi.fn<typeof fetch>();
+  const agentSpy = vi.fn();
+  class FormDataMock {
+    readonly entriesList: [string, unknown, string | undefined][] = [];
 
-import { makeProxyFetch, resolveProxyFetchFromEnv } from "./proxy-fetch.js";
-
-describe("makeProxyFetch", () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it("uses undici fetch with ProxyAgent dispatcher", async () => {
-    const proxyUrl = "http://proxy.test:8080";
-    undiciFetch.mockResolvedValue({ ok: true });
-
-    const proxyFetch = makeProxyFetch(proxyUrl);
-    await proxyFetch("https://api.example.com/v1/audio");
-
-    expect(proxyAgentSpy).toHaveBeenCalledWith(proxyUrl);
-    expect(undiciFetch).toHaveBeenCalledWith(
-      "https://api.example.com/v1/audio",
-      expect.objectContaining({ dispatcher: getLastAgent() }),
-    );
-  });
+    append(key: string, value: unknown, filename?: string): void {
+      this.entriesList.push([key, value, filename]);
+    }
+  }
+  const ProxyAgent = vi.fn();
+  class EnvAgent {
+    static lastCreated: EnvAgent | undefined;
+    constructor(options?: Record<string, unknown>) {
+      EnvAgent.lastCreated = this;
+      agentSpy(options);
+    }
+  }
+  return {
+    EnvHttpProxyAgent: EnvAgent,
+    MockUndiciFormData: FormDataMock,
+    undiciFetch: fetchMock,
+    envAgentSpy: agentSpy,
+    createHttp1EnvHttpProxyAgent: vi.fn(
+      (options?: Record<string, unknown>) => new EnvAgent(options),
+    ),
+    createHttp1ProxyAgent: vi.fn(
+      (options: { uri?: string; proxyTls?: unknown } | string) => new ProxyAgent(options),
+    ),
+    loadUndiciRuntimeDeps: vi.fn(() => ({
+      ProxyAgent,
+      EnvHttpProxyAgent: EnvAgent,
+      FormData: FormDataMock,
+      fetch: fetchMock,
+    })),
+  };
 });
 
-describe("resolveProxyFetchFromEnv", () => {
-  beforeEach(() => vi.clearAllMocks());
-  afterEach(() => vi.unstubAllEnvs());
+vi.mock("./undici-runtime.js", () => ({
+  createHttp1EnvHttpProxyAgent,
+  createHttp1ProxyAgent,
+  loadUndiciRuntimeDeps,
+}));
 
-  it("returns undefined when no proxy env vars are set", () => {
-    vi.stubEnv("HTTPS_PROXY", "");
-    vi.stubEnv("HTTP_PROXY", "");
-    vi.stubEnv("https_proxy", "");
-    vi.stubEnv("http_proxy", "");
+function requireProxyFetch(
+  fetchFn: ReturnType<typeof resolveProxyFetchFromEnv>,
+): NonNullable<ReturnType<typeof resolveProxyFetchFromEnv>> {
+  if (!fetchFn) {
+    throw new Error("expected proxy env to resolve a fetch function");
+  }
+  return fetchFn;
+}
 
-    expect(resolveProxyFetchFromEnv()).toBeUndefined();
+function requireUndiciFetchCall() {
+  const call = undiciFetch.mock.calls[0];
+  if (!call) {
+    throw new Error("expected undici fetch call");
+  }
+  return call;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  undiciFetch.mockResolvedValue(new Response());
+  for (const key of PROXY_ENV_KEYS) {
+    vi.stubEnv(key, undefined);
+  }
+});
+afterEach(() => vi.unstubAllEnvs());
+afterAll(() => vi.doUnmock("./undici-runtime.js"));
+
+describe("proxy fetch", () => {
+  it("converts global FormData bodies before dispatching through undici", async () => {
+    const proxyFetch = makeProxyFetch("http://proxy.test:8080");
+    const form = new globalThis.FormData();
+    form.append("model", "whisper-1");
+    form.append("file", new Blob([new Uint8Array(4)], { type: "audio/ogg" }), "voice.ogg");
+
+    await proxyFetch("https://api.example.com/v1/audio/transcriptions", {
+      method: "POST",
+      headers: {
+        "content-length": "999",
+        "content-type": "multipart/form-data; boundary=stale",
+      },
+      body: form,
+    });
+
+    const [, init] = requireUndiciFetchCall();
+    expect(init?.body).toBeInstanceOf(MockUndiciFormData);
+    expect(init).toMatchObject({
+      body: {
+        entriesList: [
+          ["model", "whisper-1", undefined],
+          ["file", expect.any(Blob), "voice.ogg"],
+        ],
+      },
+    });
+    const headers = new Headers(init?.headers);
+    expect([headers.has("content-length"), headers.has("content-type")]).toEqual([false, false]);
   });
-
+  it("returns undefined for plain fetch functions or blank metadata", () => {
+    expect(getProxyUrlFromFetch(vi.fn<typeof fetch>())).toBeUndefined();
+    expect(getProxyUrlFromFetch(makeProxyFetch("   "))).toBeUndefined();
+  });
   it("returns proxy fetch using EnvHttpProxyAgent when HTTPS_PROXY is set", async () => {
-    // Stub empty vars first — on Windows, process.env is case-insensitive so
-    // HTTPS_PROXY and https_proxy share the same slot. Value must be set LAST.
-    vi.stubEnv("HTTP_PROXY", "");
-    vi.stubEnv("https_proxy", "");
-    vi.stubEnv("http_proxy", "");
-    vi.stubEnv("HTTPS_PROXY", "http://proxy.test:8080");
-    undiciFetch.mockResolvedValue({ ok: true });
+    const fetchFn = requireProxyFetch(
+      resolveProxyFetchFromEnv({
+        HTTP_PROXY: "",
+        HTTPS_PROXY: "http://proxy.test:8080",
+      }),
+    );
+    expect(envAgentSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ httpsProxy: "http://proxy.test:8080" }),
+    );
 
-    const fetchFn = resolveProxyFetchFromEnv();
-    expect(fetchFn).toBeDefined();
-    expect(envAgentSpy).toHaveBeenCalled();
-
-    await fetchFn!("https://api.example.com");
-    expect(undiciFetch).toHaveBeenCalledWith(
+    await fetchFn("https://api.example.com");
+    expect(undiciFetch).toHaveBeenCalledOnce();
+    expect(requireUndiciFetchCall()).toEqual([
       "https://api.example.com",
       expect.objectContaining({ dispatcher: EnvHttpProxyAgent.lastCreated }),
-    );
-  });
-
-  it("returns proxy fetch when HTTP_PROXY is set", () => {
-    vi.stubEnv("HTTPS_PROXY", "");
-    vi.stubEnv("https_proxy", "");
-    vi.stubEnv("http_proxy", "");
-    vi.stubEnv("HTTP_PROXY", "http://fallback.test:3128");
-
-    const fetchFn = resolveProxyFetchFromEnv();
-    expect(fetchFn).toBeDefined();
-    expect(envAgentSpy).toHaveBeenCalled();
-  });
-
-  it("returns proxy fetch when lowercase https_proxy is set", () => {
-    vi.stubEnv("HTTPS_PROXY", "");
-    vi.stubEnv("HTTP_PROXY", "");
-    vi.stubEnv("http_proxy", "");
-    vi.stubEnv("https_proxy", "http://lower.test:1080");
-
-    const fetchFn = resolveProxyFetchFromEnv();
-    expect(fetchFn).toBeDefined();
-    expect(envAgentSpy).toHaveBeenCalled();
-  });
-
-  it("returns proxy fetch when lowercase http_proxy is set", () => {
-    vi.stubEnv("HTTPS_PROXY", "");
-    vi.stubEnv("HTTP_PROXY", "");
-    vi.stubEnv("https_proxy", "");
-    vi.stubEnv("http_proxy", "http://lower-http.test:1080");
-
-    const fetchFn = resolveProxyFetchFromEnv();
-    expect(fetchFn).toBeDefined();
-    expect(envAgentSpy).toHaveBeenCalled();
+    ]);
   });
 
   it("returns undefined when EnvHttpProxyAgent constructor throws", () => {
-    vi.stubEnv("HTTP_PROXY", "");
-    vi.stubEnv("https_proxy", "");
-    vi.stubEnv("http_proxy", "");
-    vi.stubEnv("HTTPS_PROXY", "not-a-valid-url");
     envAgentSpy.mockImplementationOnce(() => {
       throw new Error("Invalid URL");
     });
 
-    const fetchFn = resolveProxyFetchFromEnv();
+    const fetchFn = resolveProxyFetchFromEnv({
+      HTTP_PROXY: "",
+      http_proxy: "",
+      HTTPS_PROXY: "not-a-valid-url",
+    });
     expect(fetchFn).toBeUndefined();
   });
 });

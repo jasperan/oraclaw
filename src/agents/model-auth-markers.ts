@@ -1,10 +1,24 @@
-import type { SecretRefSource } from "../config/types.secrets.js";
-import { listKnownProviderEnvApiKeyNames } from "./model-auth-env-vars.js";
+import { normalizeTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
+import type { ModelProviderConfig } from "../config/types.models.js";
+import type { Model, ModelRequestHeaders } from "../llm/types.js";
+import {
+  listKnownProviderAuthEnvVarNamesRuntime as listKnownProviderEnvApiKeyNames,
+  listOpenClawPluginManifestMetadataRuntime as listOpenClawPluginManifestMetadata,
+} from "../plugins/plugin-metadata-snapshot-required.js";
+import { getCurrentPluginMetadataSnapshotRuntime } from "../plugins/plugin-metadata-snapshot.runtime.js";
+import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
+import { NON_ENV_SECRETREF_MARKER } from "../secrets/provider-credential-values.js";
+import type { ResolvedProviderAuth } from "./model-auth-runtime-shared.js";
 
+/** @deprecated MiniMax provider-owned marker; do not use from third-party plugins. */
 export const MINIMAX_OAUTH_MARKER = "minimax-oauth";
-export const QWEN_OAUTH_MARKER = "qwen-oauth";
-export const OLLAMA_LOCAL_AUTH_MARKER = "ollama-local";
-export const NON_ENV_SECRETREF_MARKER = "secretref-managed"; // pragma: allowlist secret
+const OAUTH_API_KEY_MARKER_PREFIX = "oauth:";
+const OLLAMA_LOCAL_AUTH_MARKER = "ollama-local";
+/** @deprecated Bundled local-provider marker; do not use from third-party plugins. */
+export const CUSTOM_LOCAL_AUTH_MARKER = "custom-local";
+/** @deprecated Codex provider-owned marker; do not use from third-party plugins. */
+export const CODEX_APP_SERVER_AUTH_MARKER = "codex-app-server";
+export const GCP_VERTEX_CREDENTIALS_MARKER = "gcp-vertex-credentials";
 export const SECRETREF_ENV_HEADER_MARKER_PREFIX = "secretref-env:"; // pragma: allowlist secret
 
 const AWS_SDK_ENV_MARKERS = new Set([
@@ -12,8 +26,21 @@ const AWS_SDK_ENV_MARKERS = new Set([
   "AWS_ACCESS_KEY_ID",
   "AWS_PROFILE",
 ]);
+const CORE_NON_SECRET_API_KEY_MARKERS = [
+  CUSTOM_LOCAL_AUTH_MARKER,
+  CODEX_APP_SERVER_AUTH_MARKER,
+  GCP_VERTEX_CREDENTIALS_MARKER,
+  OLLAMA_LOCAL_AUTH_MARKER,
+  NON_ENV_SECRETREF_MARKER,
+] as const;
+type MarkerCache = {
+  snapshot?: PluginMetadataSnapshot;
+  env?: Set<string>;
+  nonSecret?: Set<string>;
+};
+const ambientMarkers: MarkerCache = {};
+const preparedMarkers = new WeakMap<PluginMetadataSnapshot, MarkerCache>();
 
-// Legacy marker names kept for backward compatibility with existing models.json files.
 const LEGACY_ENV_API_KEY_MARKERS = [
   "GOOGLE_API_KEY",
   "DEEPSEEK_API_KEY",
@@ -25,22 +52,62 @@ const LEGACY_ENV_API_KEY_MARKERS = [
   "MINIMAX_CODE_PLAN_KEY",
 ];
 
-const KNOWN_ENV_API_KEY_MARKERS = new Set([
-  ...listKnownProviderEnvApiKeyNames(),
-  ...LEGACY_ENV_API_KEY_MARKERS,
-  ...AWS_SDK_ENV_MARKERS,
-]);
+function getMarkerPolicy() {
+  const snapshot = getCurrentPluginMetadataSnapshotRuntime({
+    requireDefaultDiscoveryContext: true,
+  });
+  if (!snapshot || snapshot.pluginIds !== undefined) {
+    return ambientMarkers;
+  }
+  let cache = preparedMarkers.get(snapshot);
+  if (!cache) {
+    cache = { snapshot };
+    preparedMarkers.set(snapshot, cache);
+  }
+  return cache;
+}
 
-export function isAwsSdkAuthMarker(value: string): boolean {
+function listKnownEnvApiKeyMarkers(cache: MarkerCache) {
+  const { snapshot } = cache;
+  return (cache.env ??= new Set([
+    ...listKnownProviderEnvApiKeyNames(snapshot ? { metadataSnapshot: snapshot } : undefined),
+    ...LEGACY_ENV_API_KEY_MARKERS,
+    ...AWS_SDK_ENV_MARKERS,
+  ]));
+}
+
+function listKnownNonSecretApiKeyMarkers(cache: MarkerCache) {
+  const { snapshot } = cache;
+  return (cache.nonSecret ??= new Set([
+    ...CORE_NON_SECRET_API_KEY_MARKERS,
+    ...(snapshot
+      ? [
+          ...snapshot.plugins,
+          ...(snapshot.bundledManifestRegistry?.plugins ?? []).filter(
+            (p) => !snapshot.byPluginId.has(p.id),
+          ),
+        ].flatMap((p) => (p.origin === "bundled" ? (p.nonSecretAuthMarkers ?? []) : []))
+      : listOpenClawPluginManifestMetadata().flatMap(({ origin, manifest }) =>
+          origin === "bundled" ? normalizeTrimmedStringList(manifest.nonSecretAuthMarkers) : [],
+        )),
+  ]));
+}
+
+function isAwsSdkAuthMarker(value: string): boolean {
   return AWS_SDK_ENV_MARKERS.has(value.trim());
 }
 
-export function resolveNonEnvSecretRefApiKeyMarker(_source: SecretRefSource): string {
-  return NON_ENV_SECRETREF_MARKER;
+export function isKnownEnvApiKeyMarker(value: string): boolean {
+  const trimmed = value.trim();
+  return listKnownEnvApiKeyMarkers(getMarkerPolicy()).has(trimmed) && !isAwsSdkAuthMarker(trimmed);
 }
 
-export function resolveNonEnvSecretRefHeaderValueMarker(_source: SecretRefSource): string {
-  return NON_ENV_SECRETREF_MARKER;
+export function resolveOAuthApiKeyMarker(providerId: string): string {
+  return `${OAUTH_API_KEY_MARKER_PREFIX}${providerId.trim()}`;
+}
+
+export function isOAuthApiKeyMarker(value: string): boolean {
+  return value.trim().startsWith(OAUTH_API_KEY_MARKER_PREFIX);
 }
 
 export function resolveEnvSecretRefHeaderValueMarker(envVarName: string): string {
@@ -62,19 +129,68 @@ export function isNonSecretApiKeyMarker(
   if (!trimmed) {
     return false;
   }
+  const policy = getMarkerPolicy();
   const isKnownMarker =
-    trimmed === MINIMAX_OAUTH_MARKER ||
-    trimmed === QWEN_OAUTH_MARKER ||
-    trimmed === OLLAMA_LOCAL_AUTH_MARKER ||
-    trimmed === NON_ENV_SECRETREF_MARKER ||
-    isAwsSdkAuthMarker(trimmed);
+    isOAuthApiKeyMarker(trimmed) ||
+    listKnownNonSecretApiKeyMarkers(policy).has(trimmed) ||
+    isAwsSdkAuthMarker(trimmed) ||
+    isSecretRefHeaderValueMarker(trimmed);
   if (isKnownMarker) {
     return true;
   }
   if (opts?.includeEnvVarName === false) {
     return false;
   }
-  // Do not treat arbitrary ALL_CAPS values as markers; only recognize the
-  // known env-var markers we intentionally persist for compatibility.
-  return KNOWN_ENV_API_KEY_MARKERS.has(trimmed);
+  return listKnownEnvApiKeyMarkers(policy).has(trimmed);
+}
+
+/** Only this adapter suppresses its SDK-generated Authorization header. */
+export function supportsExplicitNoAuthApi(api: string | undefined): boolean {
+  return api === "openai-completions";
+}
+
+export function resolveExplicitProviderNoAuth(params: {
+  provider: string;
+  providerConfig?: Pick<ModelProviderConfig, "auth" | "api">;
+  modelApi?: string;
+}): ResolvedProviderAuth | null {
+  if (params.providerConfig?.auth !== "none") {
+    return null;
+  }
+  if (!supportsExplicitNoAuthApi(params.modelApi ?? params.providerConfig.api)) {
+    throw new Error(
+      `Provider "${params.provider}" with auth: "none" requires the openai-completions adapter. Select that adapter or configure an API key.`,
+    );
+  }
+  return {
+    apiKey: CUSTOM_LOCAL_AUTH_MARKER,
+    source: `models.providers.${params.provider} (synthetic local key)`,
+    mode: "api-key",
+  };
+}
+
+export function applyLocalNoAuthHeaders(
+  api: string | undefined,
+  apiKey: string | undefined,
+  headers: ModelRequestHeaders | undefined,
+): ModelRequestHeaders | undefined {
+  if (apiKey !== CUSTOM_LOCAL_AUTH_MARKER || api !== "openai-completions") {
+    return headers;
+  }
+  const next: ModelRequestHeaders = Object.fromEntries(
+    Object.entries(headers ?? {}).map(([name, value]) => [
+      name,
+      name.toLowerCase() === "authorization" ? null : value,
+    ]),
+  );
+  next.Authorization = null;
+  return next;
+}
+
+export function applyLocalNoAuthHeaderOverride<T extends Model>(
+  model: T,
+  auth: Pick<ResolvedProviderAuth, "apiKey"> | null | undefined,
+): Omit<T, "headers"> & Pick<Model, "headers"> {
+  const headers = applyLocalNoAuthHeaders(model.api, auth?.apiKey, model.headers);
+  return headers === model.headers ? model : { ...model, headers };
 }

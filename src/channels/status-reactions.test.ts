@@ -4,464 +4,159 @@ import {
   createStatusReactionController,
   DEFAULT_EMOJIS,
   DEFAULT_TIMING,
-  CODING_TOOL_TOKENS,
-  WEB_TOOL_TOKENS,
   type StatusReactionAdapter,
 } from "./status-reactions.js";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Mock Adapter
-// ─────────────────────────────────────────────────────────────────────────────
-
-const createMockAdapter = () => {
-  const calls: { method: string; emoji: string }[] = [];
-  return {
-    adapter: {
-      setReaction: vi.fn(async (emoji: string) => {
-        calls.push({ method: "set", emoji });
-      }),
-      removeReaction: vi.fn(async (emoji: string) => {
-        calls.push({ method: "remove", emoji });
-      }),
-    } as StatusReactionAdapter,
-    calls,
-  };
-};
-
 const createEnabledController = (
   overrides: Partial<Parameters<typeof createStatusReactionController>[0]> = {},
+  singleSlot = false,
 ) => {
-  const { adapter, calls } = createMockAdapter();
+  const calls: string[] = [];
+  const record = (method: string) =>
+    vi.fn(async (emoji: string) => {
+      calls.push(`${method}${emoji}`);
+    });
+  const adapter: StatusReactionAdapter = {
+    setReaction: record("+"),
+    ...(singleSlot
+      ? {
+          clearReaction: vi.fn(async () => {
+            calls.push("clear");
+          }),
+        }
+      : { removeReaction: record("-") }),
+  };
   const controller = createStatusReactionController({
     enabled: true,
     adapter,
     initialEmoji: "👀",
     ...overrides,
   });
-  return { adapter, calls, controller };
-};
-
-const createSetOnlyController = () => {
-  const calls: { method: string; emoji: string }[] = [];
-  const adapter: StatusReactionAdapter = {
-    setReaction: vi.fn(async (emoji: string) => {
-      calls.push({ method: "set", emoji });
-    }),
-  };
-  const controller = createStatusReactionController({
-    enabled: true,
-    adapter,
-    initialEmoji: "👀",
-  });
   return { calls, controller };
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Tests
-// ─────────────────────────────────────────────────────────────────────────────
-
+const collectEmojisForMethod = (calls: string[], method = "+") =>
+  calls.filter((entry) => entry.startsWith(method)).map((entry) => entry.slice(1));
+async function advance(action: () => unknown, ms = DEFAULT_TIMING.debounceMs) {
+  void action();
+  await vi.advanceTimersByTimeAsync(ms);
+}
 describe("resolveToolEmoji", () => {
-  const cases: Array<{
-    name: string;
-    tool: string | undefined;
-    expected: string;
-  }> = [
-    { name: "returns coding emoji for exec tool", tool: "exec", expected: DEFAULT_EMOJIS.coding },
-    {
-      name: "returns coding emoji for process tool",
-      tool: "process",
-      expected: DEFAULT_EMOJIS.coding,
-    },
-    {
-      name: "returns web emoji for web_search tool",
-      tool: "web_search",
-      expected: DEFAULT_EMOJIS.web,
-    },
-    { name: "returns web emoji for browser tool", tool: "browser", expected: DEFAULT_EMOJIS.web },
-    {
-      name: "returns tool emoji for unknown tool",
-      tool: "unknown_tool",
-      expected: DEFAULT_EMOJIS.tool,
-    },
-    { name: "returns tool emoji for empty string", tool: "", expected: DEFAULT_EMOJIS.tool },
-    { name: "returns tool emoji for undefined", tool: undefined, expected: DEFAULT_EMOJIS.tool },
-    { name: "is case-insensitive", tool: "EXEC", expected: DEFAULT_EMOJIS.coding },
-    {
-      name: "matches tokens within tool names",
-      tool: "my_exec_wrapper",
-      expected: DEFAULT_EMOJIS.coding,
-    },
-  ];
+  it.each(["unknown_tool", undefined])("uses the fallback emoji for %s", (tool) => {
+    expect(resolveToolEmoji(tool, DEFAULT_EMOJIS)).toBe(DEFAULT_EMOJIS.tool);
+  });
 
-  for (const testCase of cases) {
-    it(`should ${testCase.name}`, () => {
-      expect(resolveToolEmoji(testCase.tool, DEFAULT_EMOJIS)).toBe(testCase.expected);
-    });
-  }
+  it("preserves explicit status emoji overrides before exact tool display emojis", () => {
+    const overrides = { coding: "🧪", web: "🛰️", tool: "🔧" };
+    const emojis = { ...DEFAULT_EMOJIS, ...overrides };
+    expect(resolveToolEmoji("exec", emojis, overrides)).toBe("🧪");
+    expect(resolveToolEmoji("web_search", emojis, overrides)).toBe("🛰️");
+    expect(resolveToolEmoji("message", emojis, overrides)).toBe("🔧");
+  });
 });
 
 describe("createStatusReactionController", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
+  beforeEach(() => vi.useFakeTimers());
 
   afterEach(() => {
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
-  it("should not call adapter when disabled", async () => {
-    const { adapter, calls } = createMockAdapter();
-    const controller = createStatusReactionController({
-      enabled: false,
-      adapter,
-      initialEmoji: "👀",
-    });
-
-    void controller.setQueued();
-    void controller.setThinking();
-    await vi.advanceTimersByTimeAsync(1000);
-
-    expect(calls).toHaveLength(0);
-  });
-
-  it("should call setReaction with initialEmoji for setQueued immediately", async () => {
+  it.each([
+    ["setDone", DEFAULT_EMOJIS.done, DEFAULT_TIMING.doneHoldMs],
+    ["setError", DEFAULT_EMOJIS.error, DEFAULT_TIMING.errorHoldMs],
+  ] as const)("holds %s before an immediately queued restore", async (method, expected, holdMs) => {
     const { calls, controller } = createEnabledController();
-
-    void controller.setQueued();
-    await vi.runAllTimersAsync();
-
-    expect(calls).toContainEqual({ method: "set", emoji: "👀" });
+    await advance(controller.setQueued, 0);
+    const settled = vi.fn();
+    const terminalPromise = controller[method]().then(settled);
+    const restorePromise = controller.restoreInitial().then(settled);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toEqual(["+👀", `+${expected}`, "-👀"]);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(holdMs - 1);
+    expect(collectEmojisForMethod(calls)).toEqual(["👀", expected]);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([terminalPromise, restorePromise]);
+    expect(calls).toEqual(["+👀", `+${expected}`, "-👀", "+👀", `-${expected}`]);
   });
-
-  it("should debounce setThinking and eventually call adapter", async () => {
-    const { calls, controller } = createEnabledController();
-
-    void controller.setThinking();
-
-    // Before debounce period
-    await vi.advanceTimersByTimeAsync(500);
-    expect(calls).toHaveLength(0);
-
-    // After debounce period
-    await vi.advanceTimersByTimeAsync(300);
-    expect(calls).toContainEqual({ method: "set", emoji: DEFAULT_EMOJIS.thinking });
-  });
-
-  it("should classify tool name and debounce", async () => {
-    const { calls, controller } = createEnabledController();
-
-    void controller.setTool("exec");
-    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-
-    expect(calls).toContainEqual({ method: "set", emoji: DEFAULT_EMOJIS.coding });
-  });
-
-  const immediateTerminalCases = [
-    {
-      name: "setDone",
-      run: (controller: ReturnType<typeof createStatusReactionController>) => controller.setDone(),
-      expected: DEFAULT_EMOJIS.done,
-    },
-    {
-      name: "setError",
-      run: (controller: ReturnType<typeof createStatusReactionController>) => controller.setError(),
-      expected: DEFAULT_EMOJIS.error,
-    },
-  ] as const;
-
-  for (const testCase of immediateTerminalCases) {
-    it(`should execute ${testCase.name} immediately without debounce`, async () => {
-      const { calls, controller } = createEnabledController();
-
-      await testCase.run(controller);
-      await vi.runAllTimersAsync();
-
-      expect(calls).toContainEqual({ method: "set", emoji: testCase.expected });
-    });
-  }
-
-  const terminalIgnoreCases = [
-    {
-      name: "ignore setThinking after setDone (terminal state)",
-      terminal: (controller: ReturnType<typeof createStatusReactionController>) =>
-        controller.setDone(),
-      followup: (controller: ReturnType<typeof createStatusReactionController>) => {
-        void controller.setThinking();
-      },
-    },
-    {
-      name: "ignore setTool after setError (terminal state)",
-      terminal: (controller: ReturnType<typeof createStatusReactionController>) =>
-        controller.setError(),
-      followup: (controller: ReturnType<typeof createStatusReactionController>) => {
-        void controller.setTool("exec");
-      },
-    },
-  ] as const;
-
-  for (const testCase of terminalIgnoreCases) {
-    it(`should ${testCase.name}`, async () => {
-      const { calls, controller } = createEnabledController();
-
-      await testCase.terminal(controller);
-      const callsAfterTerminal = calls.length;
-      testCase.followup(controller);
-      await vi.advanceTimersByTimeAsync(1000);
-
-      expect(calls.length).toBe(callsAfterTerminal);
-    });
-  }
 
   it("should only fire last state when rapidly changing (debounce)", async () => {
     const { calls, controller } = createEnabledController();
-
-    void controller.setThinking();
-    await vi.advanceTimersByTimeAsync(100);
-
-    void controller.setTool("web_search");
-    await vi.advanceTimersByTimeAsync(100);
-
-    void controller.setTool("exec");
-    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-
-    // Should only have the last one (exec → coding)
-    const setEmojis = calls.filter((c) => c.method === "set").map((c) => c.emoji);
-    expect(setEmojis).toEqual([DEFAULT_EMOJIS.coding]);
+    await advance(controller.setThinking, 100);
+    await advance(() => controller.setTool("web_search"), 100);
+    await advance(() => controller.setTool("exec"));
+    expect(collectEmojisForMethod(calls)).toEqual(["🛠️"]);
   });
 
-  it("should deduplicate same emoji calls", async () => {
+  it("should cancel a pending compacting emoji before resuming thinking", async () => {
     const { calls, controller } = createEnabledController();
-
-    void controller.setThinking();
-    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-
-    const callsAfterFirst = calls.length;
-
-    void controller.setThinking();
-    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-
-    // Should not add another call
-    expect(calls.length).toBe(callsAfterFirst);
+    await advance(controller.setCompacting, DEFAULT_TIMING.debounceMs - 1);
+    controller.cancelPending();
+    await advance(controller.setThinking);
+    expect(collectEmojisForMethod(calls)).toEqual([DEFAULT_EMOJIS.thinking]);
   });
 
-  it("should call removeReaction when adapter supports it and emoji changes", async () => {
-    const { calls, controller } = createEnabledController();
-
+  it("uses clearReaction only for explicit clear on single-slot adapters", async () => {
+    const { calls, controller } = createEnabledController({}, true);
     void controller.setQueued();
     await vi.runAllTimersAsync();
-
-    void controller.setThinking();
-    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-
-    // Should set thinking, then remove queued
-    expect(calls).toContainEqual({ method: "set", emoji: DEFAULT_EMOJIS.thinking });
-    expect(calls).toContainEqual({ method: "remove", emoji: "👀" });
-  });
-
-  it("should only call setReaction when adapter lacks removeReaction", async () => {
-    const { calls, controller } = createSetOnlyController();
-
-    void controller.setQueued();
-    await vi.runAllTimersAsync();
-
-    void controller.setThinking();
-    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-
-    // Should only have set calls, no remove
-    const removeCalls = calls.filter((c) => c.method === "remove");
-    expect(removeCalls).toHaveLength(0);
-    expect(calls.filter((c) => c.method === "set").length).toBeGreaterThan(0);
-  });
-
-  it("should clear all known emojis when adapter supports removeReaction", async () => {
-    const { calls, controller } = createEnabledController();
-
-    void controller.setQueued();
-    await vi.runAllTimersAsync();
-
-    await controller.clear();
-
-    // Should have removed multiple emojis
-    const removeCalls = calls.filter((c) => c.method === "remove");
-    expect(removeCalls.length).toBeGreaterThan(0);
-  });
-
-  it("should handle clear gracefully when adapter lacks removeReaction", async () => {
-    const { calls, controller } = createSetOnlyController();
-
-    await controller.clear();
-
-    // Should not throw, no remove calls
-    const removeCalls = calls.filter((c) => c.method === "remove");
-    expect(removeCalls).toHaveLength(0);
-  });
-
-  it("should restore initial emoji", async () => {
-    const { calls, controller } = createEnabledController();
-
-    void controller.setThinking();
-    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-
+    await advance(controller.setThinking);
+    const donePromise = controller.setDone();
+    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.doneHoldMs);
+    await donePromise;
     await controller.restoreInitial();
-
-    expect(calls).toContainEqual({ method: "set", emoji: "👀" });
+    expect(calls).toEqual(["+👀", "+⏳", "+⚠️", "+🧠", "+✅", "+👀"]);
+    await controller.clear();
+    expect(calls.at(-1)).toBe("clear");
   });
 
-  it("should use custom emojis when provided", async () => {
-    const { calls, controller } = createEnabledController({
-      emojis: {
-        thinking: "🤔",
-        done: "🎉",
-      },
-    });
-
-    void controller.setThinking();
-    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-
-    expect(calls).toContainEqual({ method: "set", emoji: "🤔" });
-
-    await controller.setDone();
-    await vi.runAllTimersAsync();
-    expect(calls).toContainEqual({ method: "set", emoji: "🎉" });
+  it("should cancel a terminal hold when explicitly cleared", async () => {
+    const { calls, controller } = createEnabledController();
+    await advance(controller.setQueued, 0);
+    const terminalResolved = vi.fn();
+    const terminalPromise = controller.setError().then(terminalResolved);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(collectEmojisForMethod(calls)).toContain(DEFAULT_EMOJIS.error);
+    expect(terminalResolved).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+    const clearPromise = controller.clear();
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.all([terminalPromise, clearPromise]);
+    expect(terminalResolved).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(collectEmojisForMethod(calls, "-")).toEqual(["👀", DEFAULT_EMOJIS.error]);
   });
 
-  it("should use custom timing when provided", async () => {
-    const { calls, controller } = createEnabledController({
-      timing: {
-        debounceMs: 100,
-      },
-    });
+  it.each(["phase change", "repeated same-phase updates"])(
+    "resets stall timers on %s",
+    async (update) => {
+      const { calls, controller } = createEnabledController();
+      await advance(controller.setThinking);
 
-    void controller.setThinking();
-
-    // Should not fire at 50ms
-    await vi.advanceTimersByTimeAsync(50);
-    expect(calls).toHaveLength(0);
-
-    // Should fire at 100ms
-    await vi.advanceTimersByTimeAsync(60);
-    expect(calls).toContainEqual({ method: "set", emoji: DEFAULT_EMOJIS.thinking });
-  });
-
-  const stallCases = [
-    {
-      name: "soft stall timer after stallSoftMs",
-      delayMs: DEFAULT_TIMING.stallSoftMs,
-      expected: DEFAULT_EMOJIS.stallSoft,
-    },
-    {
-      name: "hard stall timer after stallHardMs",
-      delayMs: DEFAULT_TIMING.stallHardMs,
-      expected: DEFAULT_EMOJIS.stallHard,
-    },
-  ] as const;
-
-  const createControllerAfterThinking = async () => {
-    const state = createEnabledController();
-    void state.controller.setThinking();
-    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-    return state;
-  };
-
-  for (const testCase of stallCases) {
-    it(`should trigger ${testCase.name}`, async () => {
-      const { calls } = await createControllerAfterThinking();
-      await vi.advanceTimersByTimeAsync(testCase.delayMs);
-
-      expect(calls).toContainEqual({ method: "set", emoji: testCase.expected });
-    });
-  }
-
-  const stallResetCases = [
-    {
-      name: "phase change",
-      runUpdate: (controller: ReturnType<typeof createStatusReactionController>) => {
-        void controller.setTool("exec");
-        return vi.advanceTimersByTimeAsync(DEFAULT_TIMING.debounceMs);
-      },
-    },
-    {
-      name: "repeated same-phase updates",
-      runUpdate: (controller: ReturnType<typeof createStatusReactionController>) => {
-        void controller.setThinking();
-        return Promise.resolve();
-      },
-    },
-  ] as const;
-
-  for (const testCase of stallResetCases) {
-    it(`should reset stall timers on ${testCase.name}`, async () => {
-      const { calls, controller } = await createControllerAfterThinking();
-
-      // Advance halfway to soft stall.
+      await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.stallSoftMs / 2);
+      if (update === "phase change") {
+        await advance(() => controller.setTool("exec"));
+      } else {
+        await controller.setThinking();
+      }
       await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.stallSoftMs / 2);
 
-      await testCase.runUpdate(controller);
-
-      // Advance another halfway - should not trigger stall yet.
-      await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.stallSoftMs / 2);
-
-      const stallCalls = calls.filter((c) => c.emoji === DEFAULT_EMOJIS.stallSoft);
-      expect(stallCalls).toHaveLength(0);
-    });
-  }
+      expect(calls).not.toContain(`+${DEFAULT_EMOJIS.stallSoft}`);
+      expect(calls).not.toContain(`-${DEFAULT_EMOJIS.stallSoft}`);
+    },
+  );
 
   it("should call onError callback when adapter throws", async () => {
     const onError = vi.fn();
-    const adapter: StatusReactionAdapter = {
-      setReaction: vi.fn(async () => {
-        throw new Error("Network error");
-      }),
-    };
-
-    const controller = createStatusReactionController({
-      enabled: true,
-      adapter,
-      initialEmoji: "👀",
-      onError,
-    });
-
+    const setReaction = vi
+      .fn<StatusReactionAdapter["setReaction"]>()
+      .mockRejectedValue(new Error("Network error"));
+    const { controller } = createEnabledController({ adapter: { setReaction }, onError });
     void controller.setQueued();
     await vi.runAllTimersAsync();
-
     expect(onError).toHaveBeenCalled();
-  });
-});
-
-describe("constants", () => {
-  it("should export CODING_TOOL_TOKENS", () => {
-    for (const token of ["exec", "read", "write"]) {
-      expect(CODING_TOOL_TOKENS).toContain(token);
-    }
-  });
-
-  it("should export WEB_TOOL_TOKENS", () => {
-    for (const token of ["web_search", "browser"]) {
-      expect(WEB_TOOL_TOKENS).toContain(token);
-    }
-  });
-
-  it("should export DEFAULT_EMOJIS with all required keys", () => {
-    const emojiKeys = [
-      "queued",
-      "thinking",
-      "tool",
-      "coding",
-      "web",
-      "done",
-      "error",
-      "stallSoft",
-      "stallHard",
-    ] as const;
-    for (const key of emojiKeys) {
-      expect(DEFAULT_EMOJIS).toHaveProperty(key);
-    }
-  });
-
-  it("should export DEFAULT_TIMING with all required keys", () => {
-    for (const key of ["debounceMs", "stallSoftMs", "stallHardMs", "doneHoldMs", "errorHoldMs"]) {
-      expect(DEFAULT_TIMING).toHaveProperty(key);
-    }
   });
 });

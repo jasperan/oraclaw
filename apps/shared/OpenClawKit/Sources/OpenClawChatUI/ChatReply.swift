@@ -1,0 +1,130 @@
+import Foundation
+
+public struct OpenClawChatReplyTarget: Equatable, Sendable {
+    public let selectionID: UUID
+    public let messageID: UUID
+    public let text: String
+    public let senderLabel: String
+    /// The original's transcript ID. With it the reply is sent linked to the original
+    /// (`chat.send` `replyToId`); without it the reply quotes the original's text.
+    public let sourceMessageID: String?
+
+    public init(
+        selectionID: UUID = UUID(),
+        messageID: UUID,
+        text: String,
+        senderLabel: String,
+        sourceMessageID: String? = nil)
+    {
+        self.selectionID = selectionID
+        self.messageID = messageID
+        self.text = text
+        self.senderLabel = senderLabel
+        self.sourceMessageID = ChatPayloadDecoding.trimmedNonEmptyString(sourceMessageID)
+    }
+}
+
+enum ChatReplyQuote {
+    static let targetTextUTF16Limit = 500
+    static let previewUTF16Limit = 120
+
+    static func targetText(_ text: String) -> String {
+        self.truncateUTF16Safe(text.trimmingCharacters(in: .whitespacesAndNewlines), limit: self.targetTextUTF16Limit)
+    }
+
+    static func previewText(_ text: String) -> (text: String, isTruncated: Bool) {
+        let truncated = self.truncateUTF16Safe(text, limit: self.previewUTF16Limit)
+        return (truncated, text.utf16.count > self.previewUTF16Limit)
+    }
+
+    static func prepend(message: String, replyTarget: OpenClawChatReplyTarget) -> String {
+        let senderLabel = replyTarget.senderLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = self.escapeMarkdownInline(senderLabel.isEmpty ? "User" : senderLabel)
+        let text = replyTarget.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // LF-only detection matches the web encoder (chat-send.ts
+        // prependReplyQuote) byte-for-byte; normalizing CR here would make
+        // native quotes diverge from web transcripts for identical targets.
+        if !text.contains("\n") {
+            return "> **\(label):** \(text)\n\n\(message)"
+        }
+        let quoted = text
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        return "> **\(label):**\n\(quoted)\n\n\(message)"
+    }
+
+    static func truncateUTF16Safe(_ text: String, limit: Int) -> String {
+        guard limit >= 0, text.utf16.count > limit else { return text }
+        let utf16 = text.utf16
+        var end = utf16.index(utf16.startIndex, offsetBy: limit)
+        if end > utf16.startIndex,
+           end < utf16.endIndex,
+           (0xD800...0xDBFF).contains(utf16[utf16.index(before: end)]),
+           (0xDC00...0xDFFF).contains(utf16[end])
+        {
+            end = utf16.index(before: end)
+        }
+        return String(decoding: utf16[..<end], as: UTF16.self)
+    }
+
+    private static func escapeMarkdownInline(_ value: String) -> String {
+        let escaped = CharacterSet(charactersIn: "\\`*_{}[]()#+-.!|>")
+        return value.unicodeScalars.reduce(into: "") { result, scalar in
+            if escaped.contains(scalar) { result.append("\\") }
+            result.unicodeScalars.append(scalar)
+        }
+    }
+}
+
+extension OpenClawChatViewModel {
+    func isLocalChatSend(_ messageID: UUID) -> Bool {
+        self.optimisticSendMessageID == messageID || self.outboxState(for: messageID) != nil ||
+            self.pendingLocalUserEchoMessageIDsByRunID.values.contains(messageID)
+    }
+
+    public func clearReplyTarget() {
+        self.replyTarget = nil
+    }
+
+    func setReplyTarget(_ message: OpenClawChatMessage, assistantName: String?) {
+        let role = message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let name = assistantName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sender = message.chatSender
+        var fallbackLabel = role != "assistant" ? String(localized: "You")
+            : name.isEmpty ? String(localized: "Assistant") : name
+        #if os(iOS)
+        if role == "user", sender == nil, !self.isLocalChatSend(message.id) {
+            fallbackLabel = ChatPeerAuthor.unattributed.name
+        }
+        #endif
+        self.setReplyTarget(
+            messageID: message.id,
+            text: ChatMessageVisibleText.visibleText(in: message),
+            senderLabel: sender?.name ?? fallbackLabel,
+            sourceMessageID: message.transcriptMessageID)
+    }
+
+    func setReplyTarget(messageID: UUID, text: String, senderLabel: String, sourceMessageID: String? = nil) {
+        let text = ChatReplyQuote.targetText(text)
+        guard !text.isEmpty else { return }
+        self.replyTarget = OpenClawChatReplyTarget(
+            messageID: messageID,
+            text: text,
+            senderLabel: senderLabel.trimmingCharacters(in: .whitespacesAndNewlines),
+            sourceMessageID: sourceMessageID)
+    }
+
+    /// Accepted sends consume the chip even if newer text was typed meanwhile:
+    /// the quote was delivered with the submitted message, and web behaves the
+    /// same (chat-send.ts clears chatReplyTarget on accept by messageId alone).
+    /// Selection identity is already stricter: a re-selected target survives.
+    func consumeReplyTarget(_ target: OpenClawChatReplyTarget?, sessionKey: String) {
+        guard let target else { return }
+        if self.replyTarget == target {
+            self.replyTarget = nil
+        } else if self.savedReplyTargetsBySession[sessionKey] == target {
+            self.savedReplyTargetsBySession.removeValue(forKey: sessionKey)
+        }
+    }
+}

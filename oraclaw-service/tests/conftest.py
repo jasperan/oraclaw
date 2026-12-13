@@ -228,7 +228,69 @@ def make_mock_transcript_service():
         "created_at": "2026-01-01 00:00:00",
     })
     svc.delete_session = AsyncMock(return_value={"deleted": 3, "session_id": "sess-1"})
+    svc.append_batch = AsyncMock(side_effect=lambda **kw: {
+        "session_id": kw.get("session_id", "sess-1"),
+        "appended": len(kw.get("events", [])),
+        "duplicates": 0,
+    })
 
+    return svc
+
+
+def make_mock_object_service():
+    """In-memory stand-in for ObjectService with the same write-once semantics."""
+    from oraclaw_service.services.object_service import ObjectExistsError, ObjectSizeError
+
+    store: dict[tuple[str, str], bytes] = {}
+    svc = AsyncMock()
+    svc._store = store
+
+    async def put(container, key, body, size_bytes=None):
+        if (container, key) in store:
+            raise ObjectExistsError(key)
+        data = b"".join([chunk async for chunk in body])
+        if size_bytes is not None and len(data) != size_bytes:
+            raise ObjectSizeError(f"Storage object {key} does not match its declared size.")
+        store[(container, key)] = data
+        return {"container": container, "key": key, "size_bytes": len(data)}
+
+    async def open_read(container, key, chunk_size=4):
+        data = store.get((container, key))
+        if data is None:
+            return None
+
+        async def stream():
+            for i in range(0, len(data), chunk_size):
+                yield data[i:i + chunk_size]
+
+        return len(data), stream()
+
+    async def stat(container, key):
+        data = store.get((container, key))
+        if data is None:
+            return None
+        return {"key": key, "size_bytes": len(data), "modified_at": 1_700_000_000_000}
+
+    async def list_objects(container, prefix=""):
+        return [
+            {"key": k, "size_bytes": len(v), "modified_at": 1_700_000_000_000}
+            for (c, k), v in sorted(store.items())
+            if c == container and k.startswith(prefix)
+        ]
+
+    async def delete(container, key):
+        return {"deleted": 1 if store.pop((container, key), None) is not None else 0}
+
+    async def probe(container):
+        used = sum(len(v) for (c, _), v in store.items() if c == container)
+        return {"object_count": len(store), "used_bytes": used}
+
+    svc.put = AsyncMock(side_effect=put)
+    svc.open_read = AsyncMock(side_effect=open_read)
+    svc.stat = AsyncMock(side_effect=stat)
+    svc.list_objects = AsyncMock(side_effect=list_objects)
+    svc.delete = AsyncMock(side_effect=delete)
+    svc.probe = AsyncMock(side_effect=probe)
     return svc
 
 
@@ -277,6 +339,7 @@ async def app_no_db():
     app.state.memory_service = None
     app.state.session_service = None
     app.state.transcript_service = None
+    app.state.object_service = None
     yield app
 
 
@@ -291,6 +354,7 @@ async def app_with_mocks():
     app.state.memory_service = make_mock_memory_service()
     app.state.session_service = make_mock_session_service()
     app.state.transcript_service = make_mock_transcript_service()
+    app.state.object_service = make_mock_object_service()
     yield app
 
 

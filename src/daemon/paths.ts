@@ -1,18 +1,19 @@
 import path from "node:path";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { resolveGatewayProfileSuffix } from "./constants.js";
 
 const windowsAbsolutePath = /^[a-zA-Z]:[\\/]/;
 const windowsUncPath = /^\\\\/;
 
-export function resolveHomeDir(env: Record<string, string | undefined>): string {
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim();
+export function resolveDaemonHomeDir(env: Record<string, string | undefined>): string {
+  const home = normalizeOptionalString(env.HOME) || normalizeOptionalString(env.USERPROFILE);
   if (!home) {
     throw new Error("Missing HOME");
   }
   return home;
 }
 
-export function resolveUserPathWithHome(input: string, home?: string): string {
+function resolveUserPathWithHome(input: string, home?: string): string {
   const trimmed = input.trim();
   if (!trimmed) {
     return trimmed;
@@ -21,7 +22,7 @@ export function resolveUserPathWithHome(input: string, home?: string): string {
     if (!home) {
       throw new Error("Missing HOME");
     }
-    const expanded = trimmed.replace(/^~(?=$|[\\/])/, home);
+    const expanded = trimmed.replace(/^~(?=$|[\\/])/, () => home);
     return path.resolve(expanded);
   }
   if (windowsAbsolutePath.test(trimmed) || windowsUncPath.test(trimmed)) {
@@ -31,12 +32,26 @@ export function resolveUserPathWithHome(input: string, home?: string): string {
 }
 
 export function resolveGatewayStateDir(env: Record<string, string | undefined>): string {
-  const override = env.OPENCLAW_STATE_DIR?.trim();
+  const override = normalizeOptionalString(env.OPENCLAW_STATE_DIR);
   if (override) {
-    const home = override.startsWith("~") ? resolveHomeDir(env) : undefined;
+    const home = override.startsWith("~") ? resolveDaemonHomeDir(env) : undefined;
     return resolveUserPathWithHome(override, home);
   }
-  const home = resolveHomeDir(env);
+  const home = resolveDaemonHomeDir(env);
   const suffix = resolveGatewayProfileSuffix(env.OPENCLAW_PROFILE);
   return path.join(home, `.openclaw${suffix}`);
+}
+
+export function resolveGatewayTaskScriptPath(env: Record<string, string | undefined>): string {
+  const override = normalizeOptionalString(env.OPENCLAW_TASK_SCRIPT);
+  if (override) {
+    return override;
+  }
+  const scriptName = normalizeOptionalString(env.OPENCLAW_TASK_SCRIPT_NAME) || "gateway.cmd";
+  if (/[/\\]|\.\./.test(scriptName)) {
+    throw new Error(
+      `OPENCLAW_TASK_SCRIPT_NAME must be a file name only, not a path: ${scriptName}`,
+    );
+  }
+  return path.join(resolveGatewayStateDir(env), scriptName);
 }

@@ -1,73 +1,147 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { resolveOutboundTarget } from "../../infra/outbound/targets.js";
-import { setActivePluginRegistry } from "../../plugins/runtime.js";
-import { createTestRegistry } from "../../test-utils/channel-plugins.js";
-import { sendHandlers } from "./send.js";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ErrorCodes,
+  GatewayErrorDetailCodes,
+} from "../../../packages/gateway-protocol/src/index.js";
+import { createDeferred } from "../../../test/helpers/promise.js";
+import { jsonResult } from "../../agents/tools/common.js";
+import type { ChannelPlugin } from "../../channels/plugins/types.public.js";
+import { createChannelPartialDeliveryError } from "../../channels/turn/delivery-result.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
+import type { SessionTranscriptAppendResult } from "../../config/sessions/transcript.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { OutboundDeliveryError } from "../../infra/outbound/deliver-types.js";
+import { resolveOutboundTargetWithPlugin } from "../../infra/outbound/targets-resolve-shared.js";
+import { buildOutboundMediaLoadOptions } from "../../media/load-options.js";
+import { loadWebMediaRaw } from "../../media/web-media.js";
+import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../../plugins/runtime.js";
+import { AGENT_HARNESS_SESSION_KEY_RESERVED_MESSAGE } from "../../sessions/agent-harness-session-key.js";
+import { chatRef } from "../../sessions/chat-ref.js";
+import { prepareUserProfileCatalog } from "../../state/user-profile-list.js";
+import { ensureProfileForEmail } from "../../state/user-profiles.js";
+import {
+  createChannelTestPluginBase,
+  createTestRegistry,
+} from "../../test-utils/channel-plugins.js";
+import { captureEnv, setTestEnvValue } from "../../test-utils/env.js";
+import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+import { bindInProcessSessionDeliveryGeneration } from "../in-process-session-delivery.js";
+import { DEDUPE_MAX, DEDUPE_TTL_MS } from "../server-constants.js";
+import { startGatewayMaintenanceTimers } from "../server-maintenance.js";
+import { gatewayProfile } from "../server/client-fixtures.test-support.js";
+import { createGatewayMaintenanceStateForTest } from "../test-helpers.maintenance-state.js";
+import { registerSendDeliveryAttemptTests } from "./send.delivery-attempt.test-support.js";
+import { registerMessageActionProvenanceTests } from "./send.message-action-provenance.test-support.js";
+import { registerSendSessionRoutingTests } from "./send.session-routing.test-support.js";
+import {
+  agentRuntimeClientForTests as agentRuntimeClient,
+  createTelegramSourceSendRequest,
+  directCliClientForTests as directCliClient,
+  firstRespondCall,
+  messageActionClientForTests,
+  resolveAgentIdFromSessionKeyForTests,
+} from "./send.test-helpers.js";
+import {
+  createMessageMethodPluginFixtures,
+  createMessageMethodTestDriver,
+  makeContext,
+} from "./send.test-support.js";
+import { registerSendUploadPolicyTests } from "./send.upload-policy.test-support.js";
 import type { GatewayRequestContext } from "./types.js";
+
+type ResolveOutboundTarget = typeof import("../../infra/outbound/targets.js").resolveOutboundTarget;
+
+function transcriptResult(messageId: string): SessionTranscriptAppendResult {
+  return {
+    ok: true,
+    target: { sessionId: "x", sessionKey: "x", storePath: "/tmp/sessions.json" },
+    messageId,
+  };
+}
 
 const mocks = vi.hoisted(() => ({
   deliverOutboundPayloads: vi.fn(),
-  appendAssistantMessageToSessionTranscript: vi.fn(async () => ({ ok: true, sessionFile: "x" })),
+  appendAssistantMessageToSessionTranscript: vi.fn<() => Promise<SessionTranscriptAppendResult>>(
+    async () => transcriptResult("message-x"),
+  ),
   recordSessionMetaFromInbound: vi.fn(async () => ({ ok: true })),
-  resolveOutboundTarget: vi.fn(() => ({ ok: true, to: "resolved" })),
+  resolveOutboundTarget: vi.fn<ResolveOutboundTarget>(),
+  resolveOutboundSessionRoute: vi.fn(),
+  ensureOutboundSessionEntry: vi.fn(async () => undefined),
   resolveMessageChannelSelection: vi.fn(),
-  sendPoll: vi.fn(async () => ({ messageId: "poll-1" })),
+  dispatchChannelMessageAction: vi.fn(),
+  sendPoll: vi.fn<NonNullable<NonNullable<ChannelPlugin["outbound"]>["sendPoll"]>>(),
   getChannelPlugin: vi.fn(),
   loadOpenClawPlugins: vi.fn(),
+  loadSessionEntry:
+    vi.fn<
+      (sessionKey: string) => { canonicalKey: string; entry: { sessionId: string } | undefined }
+    >(),
 }));
 
-vi.mock("../../config/config.js", async () => {
-  const actual =
-    await vi.importActual<typeof import("../../config/config.js")>("../../config/config.js");
-  return {
-    ...actual,
-    loadConfig: () => ({}),
-  };
-});
+vi.mock("../../config/config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config/config.js")>()),
+  getRuntimeConfig: () => ({}),
+}));
 
 vi.mock("../../channels/plugins/index.js", () => ({
+  getLoadedChannelPlugin: mocks.getChannelPlugin,
   getChannelPlugin: mocks.getChannelPlugin,
   normalizeChannelId: (value: string) => (value === "webchat" ? null : value),
 }));
 
+vi.mock("../../channels/plugins/message-action-dispatch.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../channels/plugins/message-action-dispatch.js")>()),
+  dispatchChannelMessageAction: mocks.dispatchChannelMessageAction,
+  prepareExternalMessageActionTargetForResolution: (ctx: { params: Record<string, unknown> }) => ({
+    params: ctx.params,
+  }),
+  shouldDeferExternalMessageActionTargetResolution: () => false,
+}));
+
 const TEST_AGENT_WORKSPACE = "/tmp/openclaw-test-workspace";
+let sendHandlers: typeof import("./send.js").sendHandlers;
 
-function resolveAgentIdFromSessionKeyForTests(params: { sessionKey?: string }): string {
-  if (typeof params.sessionKey === "string") {
-    const match = params.sessionKey.match(/^agent:([^:]+)/i);
-    if (match?.[1]) {
-      return match[1];
-    }
-  }
-  return "main";
-}
-
-function passthroughPluginAutoEnable(config: unknown) {
-  return { config, changes: [] as unknown[] };
-}
-
-vi.mock("../../agents/agent-scope.js", () => ({
+vi.mock("../../agents/agent-scope.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../agents/agent-scope.js")>()),
   resolveSessionAgentId: ({
     sessionKey,
+    agentId,
   }: {
     sessionKey?: string;
     config?: unknown;
     agentId?: string;
-  }) => resolveAgentIdFromSessionKeyForTests({ sessionKey }),
+  }) => resolveAgentIdFromSessionKeyForTests({ sessionKey, agentId }),
+  resolveAgentConfig: () => undefined,
   resolveDefaultAgentId: () => "main",
   resolveAgentWorkspaceDir: () => TEST_AGENT_WORKSPACE,
 }));
 
-vi.mock("../../config/plugin-auto-enable.js", () => ({
-  applyPluginAutoEnable: ({ config }: { config: unknown }) => passthroughPluginAutoEnable(config),
-}));
-
 vi.mock("../../plugins/loader.js", () => ({
   loadOpenClawPlugins: mocks.loadOpenClawPlugins,
+  resolveRuntimePluginRegistry: vi.fn(),
+}));
+
+vi.mock("../../infra/outbound/channel-bootstrap.runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/outbound/channel-bootstrap.runtime.js")>()),
+  bootstrapOutboundChannelPlugin: vi.fn(),
+  bootstrapOutboundChannelPluginAsync: vi.fn(),
 }));
 
 vi.mock("../../infra/outbound/targets.js", () => ({
   resolveOutboundTarget: mocks.resolveOutboundTarget,
+}));
+
+vi.mock("../../infra/outbound/outbound-session.js", () => ({
+  resolveOutboundSessionRoute: mocks.resolveOutboundSessionRoute,
+  ensureOutboundSessionEntry: mocks.ensureOutboundSessionEntry,
 }));
 
 vi.mock("../../infra/outbound/channel-selection.js", () => ({
@@ -76,203 +150,613 @@ vi.mock("../../infra/outbound/channel-selection.js", () => ({
 
 vi.mock("../../infra/outbound/deliver.js", () => ({
   deliverOutboundPayloads: mocks.deliverOutboundPayloads,
+  deliverOutboundPayloadsInternal: mocks.deliverOutboundPayloads,
 }));
 
-vi.mock("../../config/sessions.js", async () => {
-  const actual = await vi.importActual<typeof import("../../config/sessions.js")>(
-    "../../config/sessions.js",
-  );
-  return {
-    ...actual,
-    appendAssistantMessageToSessionTranscript: mocks.appendAssistantMessageToSessionTranscript,
-    recordSessionMetaFromInbound: mocks.recordSessionMetaFromInbound,
-  };
-});
+vi.mock("../../config/sessions.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config/sessions.js")>()),
+  appendAssistantMessageToSessionTranscript: mocks.appendAssistantMessageToSessionTranscript,
+  recordSessionMetaFromInbound: mocks.recordSessionMetaFromInbound,
+}));
 
-const makeContext = (): GatewayRequestContext =>
-  ({
-    dedupe: new Map(),
-  }) as unknown as GatewayRequestContext;
+// mock-isolation: Send-method fixtures bind synthetic session rows without opening session storage.
+vi.mock("../session-utils-store-worker.js", () => ({
+  loadGatewaySessionEntryReadOnlyInWorker: async (params: { key: string }) =>
+    mocks.loadSessionEntry(params.key),
+}));
 
-async function runSend(params: Record<string, unknown>) {
-  const respond = vi.fn();
-  await sendHandlers.send({
-    params: params as never,
-    respond,
-    context: makeContext(),
-    req: { type: "req", id: "1", method: "send" },
-    client: null,
-    isWebchatConnect: () => false,
-  });
-  return { respond };
-}
+const {
+  invokeGatewayMessageMethod,
+  runSendWithClient: sendWithClient,
+  runPoll,
+  runMessageActionRequest: actionWithClient,
+  runTelegramTerminalAction: terminalAction,
+} = createMessageMethodTestDriver(() => sendHandlers);
 
-async function runPoll(params: Record<string, unknown>) {
-  const respond = vi.fn();
-  await sendHandlers.poll({
-    params: params as never,
-    respond,
-    context: makeContext(),
-    req: { type: "req", id: "1", method: "poll" },
-    client: null,
-    isWebchatConnect: () => false,
-  });
-  return { respond };
-}
+const terminalRequest = {
+  sessionId: "session-terminal",
+  idempotencyKey: "idem-terminal",
+  sourceTurnId: "channel-user:v1:terminal",
+  toolCallId: "tool-terminal",
+  message: "terminal reply",
+};
+const runTelegramTerminalAction = (params: Partial<Parameters<typeof terminalAction>[0]> = {}) =>
+  terminalAction({ ...terminalRequest, ...params });
 
-function expectDeliverySessionMirror(params: { agentId: string; sessionKey: string }) {
-  expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-    expect.objectContaining({
-      session: expect.objectContaining({
-        agentId: params.agentId,
-        key: params.sessionKey,
-      }),
-      mirror: expect.objectContaining({
-        sessionKey: params.sessionKey,
-        agentId: params.agentId,
-      }),
-    }),
+function runSendWithClient(...[params, ...args]: Parameters<typeof sendWithClient>) {
+  return sendWithClient(
+    {
+      to: "channel:C1",
+      message: "hello",
+      channel: "slack",
+      idempotencyKey: "send-test",
+      ...params,
+    },
+    ...args,
   );
 }
+const runSend = runSendWithClient;
+
+function runMessageActionRequest(...[params, ...args]: Parameters<typeof actionWithClient>) {
+  return actionWithClient(
+    { channel: "slack", action: "send", idempotencyKey: "action-test", ...params },
+    ...args,
+  );
+}
+
+function startRequest(
+  request: Record<string, unknown>,
+  options: Partial<Omit<Parameters<typeof invokeGatewayMessageMethod>[0], "request" | "respond">>,
+) {
+  const respond = vi.fn();
+  const promise = invokeGatewayMessageMethod({
+    method: "message.action",
+    ...options,
+    context: options.context ?? makeContext(),
+    request,
+    respond,
+  });
+  return { respond, promise };
+}
+
+async function withTempOpenClawStateDir<T>(test: (stateDir: string) => Promise<T>): Promise<T> {
+  const envSnapshot = captureEnv(["OPENCLAW_STATE_DIR"]);
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "gateway-send-state-"));
+  setTestEnvValue("OPENCLAW_STATE_DIR", stateDir);
+  try {
+    return await test(stateDir);
+  } finally {
+    envSnapshot.restore();
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+}
+
+function mockArgument(calls: unknown[][], index = 0): Record<string, any> | undefined {
+  return calls.at(index)?.[0] as ReturnType<typeof mockArgument>;
+}
+const deliveryCall = (index = 0) => mockArgument(mocks.deliverOutboundPayloads.mock.calls, index);
+const appendTranscriptCall = (index = 0) =>
+  mockArgument(mocks.appendAssistantMessageToSessionTranscript.mock.calls, index);
+const lastDispatchChannelMessageActionCall = () =>
+  mockArgument(mocks.dispatchChannelMessageAction.mock.calls, -1);
+const ensureSessionEntryCall = (index = 0) =>
+  mockArgument(mocks.ensureOutboundSessionEntry.mock.calls, index);
 
 function mockDeliverySuccess(messageId: string) {
   mocks.deliverOutboundPayloads.mockResolvedValue([{ messageId, channel: "slack" }]);
 }
 
-describe("gateway send mirroring", () => {
+const { registerMessageThreadAddressingPlugin, registerMessageActionPlugin, routePlugin } =
+  createMessageMethodPluginFixtures(mocks);
+
+async function expectRejectedSend(params: Record<string, unknown>, message: string) {
+  const { respond } = await runSend({ message: "hi", ...params });
+  const response = firstRespondCall(respond);
+  expect(response[0]).toBe(false);
+  expect(response[1]).toBeUndefined();
+  expect(response[2]?.message).toContain(message);
+  expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
+  return response;
+}
+
+function fixedStoreContext(): GatewayRequestContext {
+  return makeContext(() => ({
+    session: { store: "/tmp/shared-sessions.sqlite", scope: "global" },
+    agents: {
+      ownership: "explicit",
+      entries: { ops: {}, research: {} },
+      defaults: { sessionStore: { agentId: "ops" } },
+    },
+  }));
+}
+
+function mockMutableMessageRouteAccounts(resolveDefaultAccountId: (channel: string) => string) {
+  mocks.getChannelPlugin.mockImplementation((channel: string) =>
+    routePlugin(channel, {
+      listAccountIds: () => ["primary", "secondary"],
+      defaultAccountId: () => resolveDefaultAccountId(channel),
+    }),
+  );
+}
+
+function startDedupeMaintenance(context: GatewayRequestContext) {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-07-26T00:00:00Z"));
+  return startGatewayMaintenanceTimers({
+    ...createGatewayMaintenanceStateForTest(),
+    dedupe: context.dedupe,
+  });
+}
+
+function dedupeRouteFixture() {
+  let defaultAccountId = "primary";
+  mockMutableMessageRouteAccounts(() => defaultAccountId);
+  const context = makeContext(),
+    maintenance = startDedupeMaintenance(context);
+  return {
+    context,
+    invoke: (idempotencyKey: string) =>
+      startRequest(
+        {
+          channel: "slack",
+          action: "send",
+          params: { target: "channel:current", message: "hi" },
+          idempotencyKey,
+        },
+        { context },
+      ),
+    changeDefault: () => {
+      defaultAccountId = "secondary";
+    },
+    close: async () => {
+      await maintenance.stopPeriodicTasks();
+      await maintenance.skillUsageCleanup();
+      vi.useRealTimers();
+    },
+  };
+}
+
+function expectFailure(respond: ReturnType<typeof vi.fn>, error: Record<string, unknown>) {
+  const response = firstRespondCall(respond);
+  expect(response[0]).toBe(false);
+  expect(response[2]).toMatchObject(error);
+  return response;
+}
+
+function expectCall(mock: ReturnType<typeof vi.fn>, fields: Record<string, unknown>) {
+  expect(mock).toHaveBeenCalledWith(expect.objectContaining(fields));
+}
+
+const waitForCalls = (mock: ReturnType<typeof vi.fn>, count = 1) =>
+  vi.waitFor(() => expect(mock).toHaveBeenCalledTimes(count));
+
+function expectSuccess(respond: ReturnType<typeof vi.fn>, payload?: unknown, channel?: string) {
+  const response = firstRespondCall(respond);
+  expect(response[0]).toBe(true);
+  expect(response[2]).toBeUndefined();
+  if (payload !== undefined) {
+    expect(response[1]).toEqual(payload);
+  }
+  if (channel !== undefined) {
+    expect(response[3]?.channel).toBe(channel);
+  }
+  return response;
+}
+
+describe("gateway send conversation ownership", () => {
   let registrySeq = 0;
 
-  beforeEach(() => {
+  beforeAll(async () => {
+    ({ sendHandlers } = await import("./send.js"));
+    await import("../../infra/outbound/message-action-runner.js");
+  });
+
+  afterEach(() => {
+    clearRuntimeConfigSnapshot();
+    resetPluginRuntimeStateForTest();
+  });
+
+  beforeEach(async () => {
     vi.clearAllMocks();
     registrySeq += 1;
     setActivePluginRegistry(createTestRegistry([]), `send-test-${registrySeq}`);
-    mocks.resolveOutboundTarget.mockReturnValue({ ok: true, to: "resolved" });
-    mocks.resolveMessageChannelSelection.mockResolvedValue({
-      channel: "slack",
-      configured: ["slack"],
+    mocks.loadSessionEntry.mockImplementation((sessionKey: string) => ({
+      canonicalKey: sessionKey,
+      entry: undefined,
+    }));
+    mocks.resolveOutboundTarget.mockResolvedValue({ ok: true, to: "resolved" });
+    mocks.resolveOutboundSessionRoute.mockImplementation(
+      async ({ agentId, channel }: { agentId?: string; channel?: string }) => ({
+        sessionKey:
+          channel === "slack"
+            ? `agent:${agentId ?? "main"}:slack:channel:resolved`
+            : `agent:${agentId ?? "main"}:${channel ?? "main"}:resolved`,
+      }),
+    );
+    mocks.resolveMessageChannelSelection.mockImplementation(async ({ channel = "slack" }) => ({
+      channel,
+      plugin: mocks.getChannelPlugin(channel),
+      configured: [channel],
+    }));
+    mocks.dispatchChannelMessageAction.mockResolvedValue({
+      details: { action: "handled" },
     });
     mocks.sendPoll.mockResolvedValue({ messageId: "poll-1" });
-    mocks.getChannelPlugin.mockReturnValue({ outbound: { sendPoll: mocks.sendPoll } });
+    mocks.getChannelPlugin.mockImplementation((channel: string) => routePlugin(channel));
   });
 
-  it("accepts media-only sends without message", async () => {
-    mockDeliverySuccess("m-media");
+  it.each([
+    ["missing", "Unknown account"],
+    ["sut", "does not match"],
+  ] as const)(
+    "rejects message.action account %s before provider code",
+    async (accountId, expectedError) => {
+      const resolveAccountAsync = vi.fn(
+        async (_cfg: unknown, resolvedAccountId?: string | null) => ({
+          enabled: resolvedAccountId !== "disabled",
+        }),
+      );
+      mocks.getChannelPlugin.mockReturnValue(
+        routePlugin("slack", {
+          listAccountIds: () => ["default", "sut", "disabled"],
+          resolveAccountAsync,
+          resolveAccount: (_cfg: unknown, resolvedAccountId?: string | null) => ({
+            enabled: resolvedAccountId !== "disabled",
+          }),
+        }),
+      );
 
-    const { respond } = await runSend({
-      to: "channel:C1",
-      mediaUrl: "https://example.com/a.png",
+      const { respond } = await runMessageActionRequest({
+        accountId,
+        params: { target: "channel:current", message: "hi", accountId: "default" },
+      });
+      const response = firstRespondCall(respond);
+      expect(response[0]).toBe(false);
+      expect(response[2]?.code).toBe(ErrorCodes.INVALID_REQUEST);
+      expect(JSON.stringify(response[2])).toContain(expectedError);
+      expect(mocks.dispatchChannelMessageAction).not.toHaveBeenCalled();
+      if (accountId === "missing") {
+        expect(resolveAccountAsync).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("uses the resolved runtime config when the source snapshot matches", async () => {
+    const sourceAccount = {
+      token: { source: "env", provider: "default", id: "DISCORD_BOT_TOKEN_DRCLAW" },
+    } as const;
+    const sourceConfig = { channels: { discord: { accounts: { drclaw: sourceAccount } } } };
+    const runtimeAccount = { token: "resolved-token" };
+    const runtimeConfig = {
+      channels: { discord: { enabled: true, accounts: { drclaw: runtimeAccount } } },
+      plugins: { allow: ["discord"] },
+    };
+    setRuntimeConfigSnapshot(runtimeConfig, sourceConfig);
+    const { respond } = await runMessageActionRequest(
+      {
+        channel: "discord",
+        action: "channel-info",
+        params: { channelId: "123", accountId: "drclaw" },
+      },
+      null,
+      makeContext(() => sourceConfig),
+    );
+    expect(lastDispatchChannelMessageActionCall()?.cfg).toBe(runtimeConfig);
+    expect(firstRespondCall(respond)[0]).toBe(true);
+  });
+
+  it("does not share message.action idempotency results across authority origins", async () => {
+    const context = makeContext();
+    const controller = new AbortController();
+    const firstDeferred = createDeferred<{ details: { action: string } }>();
+    const secondDeferred = createDeferred<{ details: { action: string } }>();
+    mocks.dispatchChannelMessageAction
+      .mockReturnValueOnce(firstDeferred.promise)
+      .mockReturnValueOnce(secondDeferred.promise);
+    const params = {
       channel: "slack",
-      idempotencyKey: "idem-media-only",
+      action: "read",
+      params: { channelId: "C1", limit: 1 },
+      idempotencyKey: "idem-action-mixed-authority",
+    };
+    const sessionKey = "agent:main:slack:channel:C1";
+
+    const direct = startRequest(
+      { ...params, conversationReadOrigin: "direct-operator" },
+      {
+        context,
+        signal: controller.signal,
+        requestId: "direct",
+      },
+    );
+    const delegated = startRequest(
+      { ...params, sessionKey, agentId: "main", conversationReadOrigin: "direct-operator" },
+      {
+        context,
+        requestId: "delegated",
+        client: { ...directCliClient(), ...messageActionClientForTests(sessionKey) } as never,
+      },
+    );
+
+    await waitForCalls(mocks.dispatchChannelMessageAction, 2);
+    expect(mocks.dispatchChannelMessageAction.mock.calls[0]?.[0]).toMatchObject({
+      conversationReadOrigin: "direct-operator",
+      abortSignal: controller.signal,
+    });
+    expect(mocks.dispatchChannelMessageAction.mock.calls[1]?.[0]).toMatchObject({
+      conversationReadOrigin: "delegated",
     });
 
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
-        payloads: [{ text: "", mediaUrl: "https://example.com/a.png", mediaUrls: undefined }],
-      }),
-    );
-    expect(respond).toHaveBeenCalledWith(
-      true,
-      expect.objectContaining({ messageId: "m-media" }),
-      undefined,
-      expect.objectContaining({ channel: "slack" }),
-    );
+    firstDeferred.resolve({ details: { action: "direct" } });
+    secondDeferred.resolve({ details: { action: "delegated" } });
+    await Promise.all([direct.promise, delegated.promise]);
+    expect(firstRespondCall(direct.respond)?.[1]).toEqual({ action: "direct" });
+    expect(firstRespondCall(delegated.respond)?.[1]).toEqual({ action: "delegated" });
+    expect(mocks.appendAssistantMessageToSessionTranscript).not.toHaveBeenCalled();
   });
 
-  it("rejects empty sends when neither text nor media is present", async () => {
-    const { respond } = await runSend({
-      to: "channel:C1",
-      message: "   ",
+  it("dedupes omitted and explicit default message.action accounts", async () => {
+    const context = makeContext();
+    const actionDeferred = createDeferred<{ details: { action: string } }>();
+    mocks.dispatchChannelMessageAction.mockReturnValueOnce(actionDeferred.promise);
+
+    const request = {
       channel: "slack",
-      idempotencyKey: "idem-empty",
-    });
-
-    expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
-    expect(respond).toHaveBeenCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({
-        message: expect.stringContaining("text or media is required"),
-      }),
+      action: "send",
+      params: { target: "channel:current", message: "hi" },
+      idempotencyKey: "idem-action-effective-default",
+    };
+    const omitted = startRequest(request, { context, requestId: "omitted" });
+    const explicit = startRequest(
+      { ...request, accountId: "default" },
+      { context, requestId: "explicit" },
     );
+
+    await waitForCalls(mocks.dispatchChannelMessageAction);
+    actionDeferred.resolve({ details: { action: "handled" } });
+    await Promise.all([omitted.promise, explicit.promise]);
+
+    for (const [index, { respond }] of [omitted, explicit].entries()) {
+      expect(respond).toHaveBeenCalledOnce();
+      const response = firstRespondCall(respond);
+      expect(response.slice(0, 3)).toEqual([true, { action: "handled" }, undefined]);
+      expect(response[3]?.channel).toBe("slack");
+      expect(response[3]?.cached).toBe(index === 0 ? undefined : true);
+    }
+    expect(mocks.dispatchChannelMessageAction).toHaveBeenCalledTimes(1);
   });
 
-  it("returns actionable guidance when channel is internal webchat", async () => {
+  it("keeps a pending message.action route bound through maintenance and default changes", async () => {
+    const fixture = dedupeRouteFixture();
+    const { context } = fixture;
+    const actionDeferred = createDeferred<{ details: { action: string } }>();
+    mocks.dispatchChannelMessageAction.mockReturnValueOnce(actionDeferred.promise);
+    try {
+      const first = fixture.invoke("idem-action-pending-maintenance");
+      await waitForCalls(mocks.dispatchChannelMessageAction);
+      expect([...context.dedupe.keys()].some((key) => key.includes(":route-binding:"))).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(DEDUPE_TTL_MS + 60_000);
+      fixture.changeDefault();
+      const retry = fixture.invoke("idem-action-pending-maintenance");
+      await waitForCalls(mocks.dispatchChannelMessageAction);
+
+      actionDeferred.resolve({ details: { action: "handled" } });
+      await Promise.all([first.promise, retry.promise]);
+
+      expect(firstRespondCall(first.respond)?.[0]).toBe(true);
+      expect(firstRespondCall(retry.respond)?.[0]).toBe(true);
+      expect(firstRespondCall(retry.respond)?.[3]?.cached).toBe(true);
+      expect(mocks.dispatchChannelMessageAction).toHaveBeenCalledTimes(1);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("does not let settled route aliases evict canonical results before ttl", async () => {
+    const fixture = dedupeRouteFixture();
+    const { context } = fixture;
+    const operationCount = Math.floor(DEDUPE_MAX / 2) + 1;
+
+    try {
+      for (let index = 0; index < operationCount; index += 1) {
+        await fixture.invoke(`idem-action-capacity-${index}`).promise;
+      }
+
+      expect(mocks.dispatchChannelMessageAction).toHaveBeenCalledTimes(operationCount);
+      expect(context.dedupe.size).toBe(operationCount);
+      expect([...context.dedupe.keys()].some((key) => key.includes(":route-binding:"))).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      fixture.changeDefault();
+      const retry = fixture.invoke("idem-action-capacity-0");
+      await retry.promise;
+
+      expect(mocks.dispatchChannelMessageAction).toHaveBeenCalledTimes(operationCount);
+      expect(firstRespondCall(retry.respond)?.[0]).toBe(true);
+      expect(firstRespondCall(retry.respond)?.[3]?.cached).toBe(true);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  it("reports queue custody without advertising retryability", async () => {
+    const error = new OutboundDeliveryError("connect ECONNREFUSED", {
+      cause: new Error("connect ECONNREFUSED"),
+      stage: "platform_send",
+    });
+    error.queueCustody = "held";
+    mocks.dispatchChannelMessageAction.mockRejectedValueOnce(error);
+    const { respond } = await runMessageActionRequest(
+      {
+        params: { channelId: "C1", message: "hi" },
+      },
+      directCliClient(),
+    );
+    expect(firstRespondCall(respond)[2]).toMatchObject({
+      code: ErrorCodes.UNAVAILABLE,
+      details: { code: GatewayErrorDetailCodes.OUTBOUND_DELIVERY_QUEUED },
+    });
+    expect(firstRespondCall(respond)[2]?.retryable).toBeUndefined();
+  });
+
+  registerSendDeliveryAttemptTests({ mocks, invokeGatewayMessageMethod, mockDeliverySuccess });
+
+  it("keeps the first deferred send route when a retry sees newer defaults", async () => {
+    const firstSelection = createDeferred<{ channel: string; configured: string[] }>();
+    mocks.resolveMessageChannelSelection
+      .mockImplementationOnce(async () => await firstSelection.promise)
+      .mockResolvedValue({ channel: "discord", configured: ["discord"] });
+    mockMutableMessageRouteAccounts(() => "primary");
+
+    const providerDeferred = createDeferred<Array<{ messageId: string; channel: string }>>();
+    mocks.deliverOutboundPayloads.mockReturnValueOnce(providerDeferred.promise);
+    const request = { to: "channel:C1", message: "hi", idempotencyKey: "deferred-route-race" };
+
+    const context = makeContext();
+    const first = startRequest(request, { method: "send", context });
+    await waitForCalls(mocks.resolveMessageChannelSelection);
+
+    const retry = startRequest(request, { method: "send", context });
+    await Promise.resolve();
+    expect(mocks.resolveMessageChannelSelection).toHaveBeenCalledTimes(1);
+
+    firstSelection.resolve({ channel: "slack", configured: ["slack"] });
+    await waitForCalls(mocks.deliverOutboundPayloads);
+    providerDeferred.resolve([{ messageId: "m-race", channel: "slack" }]);
+    await Promise.all([first.promise, retry.promise]);
+
+    expect(mocks.resolveMessageChannelSelection).toHaveBeenCalledTimes(1);
+    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledTimes(1);
+    expect(firstRespondCall(first.respond)?.[0]).toBe(true);
+    expect(firstRespondCall(retry.respond)?.[0]).toBe(true);
+    expect(firstRespondCall(retry.respond)?.[3]?.cached).toBe(true);
+  });
+
+  it("preserves authored media captions and their selected agent session", async () => {
+    mockDeliverySuccess("m-whatsapp-media");
+
+    await runSend({
+      to: "+15551234567",
+      message: " \tcaption  \n\n",
+      mediaUrl: "file:///tmp/workspace/photo.png",
+      channel: "whatsapp",
+      agentId: "work",
+      replyToId: "media-parent",
+    });
+
+    expect(deliveryCall()).toMatchObject({
+      channel: "whatsapp",
+      replyToId: "media-parent",
+      session: { agentId: "work", policyKey: "agent:work:whatsapp:resolved" },
+    });
+    expect(deliveryCall()?.session?.key).toBeUndefined();
+    expect(deliveryCall()?.payloads).toEqual([
+      {
+        text: " \tcaption  \n\n",
+        mediaUrl: "file:///tmp/workspace/photo.png",
+        mediaUrls: undefined,
+      },
+    ]);
+  });
+
+  it("hands each internally bound session result to the durable queue with its original generation", async () => {
+    mockDeliverySuccess("m-session-result");
+    const generation = chatRef({
+      agentId: "main",
+      storePath: "/test/agents/main/sessions/sessions.json",
+      sessionKey: "agent:main:main",
+    });
+    const { respond } = await sendWithClient(
+      bindInProcessSessionDeliveryGeneration(
+        {
+          channel: "telegram",
+          to: "original-recipient",
+          message: "Task complete",
+          idempotencyKey: "sessions-send:accepted-run",
+        },
+        generation,
+      ),
+    );
+    expect(firstRespondCall(respond)[0]).toBe(true);
+    expect(deliveryCall()).toMatchObject({
+      sessionGeneration: generation,
+      deliveryIntentId: "sessions-send:accepted-run",
+      reusePendingDeliveryIntent: true,
+      queuePolicy: "required",
+      skipQueue: false,
+    });
+  });
+
+  registerSendUploadPolicyTests({
+    mocks,
+    runSendWithClient,
+    runMessageActionRequest,
+    registerMessageActionPlugin,
+    mockDeliverySuccess,
+  });
+
+  it("maps gateway asVoice sends onto outbound audioAsVoice payloads", async () => {
+    mockDeliverySuccess("m-voice");
+
     const { respond } = await runSend({
-      to: "x",
-      message: "hi",
-      channel: "webchat",
-      idempotencyKey: "idem-webchat",
+      message: "voice note",
+      mediaUrl: "file:///tmp/openclaw-voice.ogg",
+      asVoice: true,
     });
 
-    expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
-    expect(respond).toHaveBeenCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({
-        message: expect.stringContaining("unsupported channel: webchat"),
-      }),
-    );
-    expect(respond).toHaveBeenCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({
-        message: expect.stringContaining("Use `chat.send`"),
-      }),
-    );
-  });
-
-  it("auto-picks the single configured channel for send", async () => {
-    mockDeliverySuccess("m-single-send");
-
-    const { respond } = await runSend({
-      to: "x",
-      message: "hi",
-      idempotencyKey: "idem-missing-channel",
+    expect(deliveryCall()?.payloads?.[0]).toMatchObject({
+      text: "voice note",
+      mediaUrl: "file:///tmp/openclaw-voice.ogg",
+      audioAsVoice: true,
     });
-
-    expect(mocks.resolveMessageChannelSelection).toHaveBeenCalled();
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalled();
-    expect(respond).toHaveBeenCalledWith(
-      true,
-      expect.objectContaining({ messageId: "m-single-send" }),
-      undefined,
-      expect.objectContaining({ channel: "slack" }),
-    );
+    expectSuccess(respond, expect.objectContaining({ messageId: "m-voice" }), "slack");
   });
 
-  it("returns invalid request when send channel selection is ambiguous", async () => {
-    mocks.resolveMessageChannelSelection.mockRejectedValueOnce(
-      new Error("Channel is required when multiple channels are configured: telegram, slack"),
-    );
-
-    const { respond } = await runSend({
-      to: "x",
-      message: "hi",
-      idempotencyKey: "idem-missing-channel-ambiguous",
-    });
-
-    expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
-    expect(respond).toHaveBeenCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({
-        message: expect.stringContaining("Channel is required"),
-      }),
-    );
+  it.each([
+    ["slack", "   ", "text or media is required"],
+    ["webchat", "hi", "unsupported channel: webchat"],
+    [
+      "definitely-not-a-real-channel-xyz",
+      "hi",
+      "unsupported channel: definitely-not-a-real-channel-xyz",
+    ],
+    ["slack", "hi", "target not found"],
+  ])("rejects channel %s and message %j: %s", async (channel, message, error) => {
+    if (channel === "definitely-not-a-real-channel-xyz") {
+      mocks.getChannelPlugin.mockReturnValue(undefined);
+    }
+    if (error === "target not found") {
+      mocks.resolveOutboundTarget.mockResolvedValue({ ok: false, error: new Error(error) });
+    }
+    const response = await expectRejectedSend({ channel, message }, error);
+    if (channel === "webchat") {
+      expect(response[2]?.message).toContain("Use `chat.send`");
+    }
+    if (error === "target not found") {
+      expect(response[3]?.channel).toBe("slack");
+    }
   });
 
-  it("auto-picks the single configured channel for poll", async () => {
+  it("includes optional poll delivery identifiers in the gateway payload", async () => {
+    const result = {
+      messageId: "poll-rich",
+      channelId: "C123",
+      conversationId: "conv-1",
+      toJid: "jid-1",
+      pollId: "poll-meta-1",
+    };
+    mocks.sendPoll.mockResolvedValue(result);
+
     const { respond } = await runPoll({
-      to: "x",
+      to: "channel:C1",
       question: "Q?",
       options: ["A", "B"],
-      idempotencyKey: "idem-poll-missing-channel",
+      channel: "slack",
+      idempotencyKey: "idem-poll-rich",
     });
 
-    expect(mocks.resolveMessageChannelSelection).toHaveBeenCalled();
-    expect(respond).toHaveBeenCalledWith(true, expect.any(Object), undefined, {
-      channel: "slack",
-    });
+    expectSuccess(respond, { ...result, runId: "idem-poll-rich", channel: "slack" }, "slack");
   });
 
   it("returns invalid request when poll channel selection is ambiguous", async () => {
@@ -287,283 +771,603 @@ describe("gateway send mirroring", () => {
       idempotencyKey: "idem-poll-missing-channel-ambiguous",
     });
 
-    expect(respond).toHaveBeenCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({
-        message: expect.stringContaining("Channel is required"),
-      }),
-    );
+    const response = firstRespondCall(respond);
+    expect(response?.[0]).toBe(false);
+    expect(response?.[1]).toBeUndefined();
+    expect(response?.[2]?.message).toContain("Channel is required");
   });
 
-  it("does not mirror when delivery returns no results", async () => {
+  it("rejects outbound delivery without a result", async () => {
     mocks.deliverOutboundPayloads.mockResolvedValue([]);
 
-    await runSend({
-      to: "channel:C1",
+    const { respond } = await runSend({
       message: "hi",
-      channel: "slack",
-      idempotencyKey: "idem-1",
       sessionKey: "agent:main:main",
     });
 
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mirror: expect.objectContaining({
-          sessionKey: "agent:main:main",
-        }),
-      }),
-    );
+    expectFailure(respond, { code: ErrorCodes.UNAVAILABLE });
+    expect(deliveryCall()?.session?.policyKey).toBe("agent:main:main");
   });
 
-  it("mirrors media filenames when delivery succeeds", async () => {
-    mockDeliverySuccess("m1");
+  it("carries an authenticated creator's required sandbox into an outbound session", async () =>
+    await withOpenClawTestState({ scenario: "minimal" }, async () => {
+      const profile = ensureProfileForEmail("required-outbound@example.test");
+      using _ = { [Symbol.dispose]: (await prepareUserProfileCatalog()).release };
+      const cfg = {
+        gateway: {
+          roles: {
+            default: "guest",
+            definitions: {
+              guest: {
+                sessions: { others: "view" as const },
+                agents: "*" as const,
+                scopes: ["operator.write"],
+                sandbox: "required" as const,
+              },
+            },
+          },
+        },
+      } satisfies OpenClawConfig;
+      setRuntimeConfigSnapshot(cfg);
+      const context = makeContext(() => cfg);
+      const client = {
+        authenticatedUserProfile: gatewayProfile(
+          profile.id,
+          profile.displayName,
+          profile.updatedAt,
+        ),
+        connect: { scopes: ["operator.write"] },
+      };
+      mockDeliverySuccess("required-outbound-message");
 
-    await runSend({
-      to: "channel:C1",
-      message: "caption",
-      mediaUrl: "https://example.com/files/report.pdf?sig=1",
-      channel: "slack",
-      idempotencyKey: "idem-2",
-      sessionKey: "agent:main:main",
-    });
+      const { respond } = await runSendWithClient(
+        {
+          to: "channel:first-contact",
+        },
+        client,
+        context,
+      );
 
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mirror: expect.objectContaining({
-          sessionKey: "agent:main:main",
-          text: "caption",
-          mediaUrls: ["https://example.com/files/report.pdf?sig=1"],
-        }),
-      }),
-    );
+      expect(firstRespondCall(respond)[0]).toBe(true);
+      expect(ensureSessionEntryCall()?.creation).toEqual({
+        via: "operator",
+        actor: { type: "human", source: "profile", id: profile.id },
+        sandbox: "required",
+      });
+    }));
+
+  it("uses the persisted fixed-store owner for a bare send session key", async () => {
+    mockDeliverySuccess("m-persisted-owner");
+    const context = fixedStoreContext();
+
+    const { respond } = await runSendWithClient({ sessionKey: "global" }, null, context);
+
+    expect(firstRespondCall(respond)[0]).toBe(true);
+    expect(deliveryCall()?.session?.agentId).toBe("ops");
   });
 
-  it("mirrors MEDIA tags as attachments", async () => {
-    mockDeliverySuccess("m2");
+  it("rejects a missing reserved agent-harness session before persistence or delivery", async () => {
+    const sessionKey = "agent:main:harness:codex:supervision:missing";
 
-    await runSend({
-      to: "channel:C1",
-      message: "Here\nMEDIA:https://example.com/image.png",
-      channel: "slack",
-      idempotencyKey: "idem-3",
-      sessionKey: "agent:main:main",
+    const { respond } = await runSend({
+      sessionKey,
     });
 
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mirror: expect.objectContaining({
-          sessionKey: "agent:main:main",
-          text: "Here",
-          mediaUrls: ["https://example.com/image.png"],
-        }),
-      }),
-    );
+    const response = firstRespondCall(respond);
+    expect(response[0]).toBe(false);
+    expect(response[2]?.message).toBe(AGENT_HARNESS_SESSION_KEY_RESERVED_MESSAGE);
+    expect(mocks.ensureOutboundSessionEntry).not.toHaveBeenCalled();
+    expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
   });
 
-  it("lowercases provided session keys for mirroring", async () => {
-    mockDeliverySuccess("m-lower");
+  it("falls back to the provided sessionKey when outbound route lookup returns null", async () => {
+    mockDeliverySuccess("m-session-fallback");
+    mocks.resolveOutboundSessionRoute.mockResolvedValueOnce(null);
 
     await runSend({
-      to: "channel:C1",
-      message: "hi",
-      channel: "slack",
-      idempotencyKey: "idem-lower",
-      sessionKey: "agent:main:slack:channel:C123",
-    });
-
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mirror: expect.objectContaining({
-          sessionKey: "agent:main:slack:channel:c123",
-        }),
-      }),
-    );
-  });
-
-  it("derives a target session key when none is provided", async () => {
-    mockDeliverySuccess("m3");
-
-    await runSend({
-      to: "channel:C1",
-      message: "hello",
-      channel: "slack",
-      idempotencyKey: "idem-4",
-    });
-
-    expect(mocks.recordSessionMetaFromInbound).toHaveBeenCalled();
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mirror: expect.objectContaining({
-          sessionKey: "agent:main:slack:channel:resolved",
-          agentId: "main",
-        }),
-      }),
-    );
-  });
-
-  it("uses explicit agentId for delivery when sessionKey is not provided", async () => {
-    mockDeliverySuccess("m-agent");
-
-    await runSend({
-      to: "channel:C1",
-      message: "hello",
-      channel: "slack",
-      agentId: "work",
-      idempotencyKey: "idem-agent-explicit",
-    });
-
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
-        session: expect.objectContaining({
-          agentId: "work",
-          key: "agent:work:slack:channel:resolved",
-        }),
-        mirror: expect.objectContaining({
-          sessionKey: "agent:work:slack:channel:resolved",
-          agentId: "work",
-        }),
-      }),
-    );
-  });
-
-  it("uses sessionKey agentId when explicit agentId is omitted", async () => {
-    mockDeliverySuccess("m-session-agent");
-
-    await runSend({
-      to: "channel:C1",
-      message: "hello",
-      channel: "slack",
-      sessionKey: "agent:work:slack:channel:c1",
-      idempotencyKey: "idem-session-agent",
-    });
-
-    expectDeliverySessionMirror({
-      agentId: "work",
       sessionKey: "agent:work:slack:channel:c1",
     });
+
+    expect(mocks.ensureOutboundSessionEntry).not.toHaveBeenCalled();
+    expect(deliveryCall()).toMatchObject({
+      session: { agentId: "work", policyKey: "agent:work:slack:channel:c1" },
+    });
+    expect(deliveryCall()?.session?.key).toBeUndefined();
   });
 
-  it("prefers explicit agentId over sessionKey agent for delivery and mirror", async () => {
+  it("rejects an explicit agentId that conflicts with the session key owner", async () => {
     mockDeliverySuccess("m-agent-precedence");
 
-    await runSend({
-      to: "channel:C1",
-      message: "hello",
-      channel: "slack",
-      agentId: "work",
-      sessionKey: "agent:main:slack:channel:c1",
-      idempotencyKey: "idem-agent-precedence",
-    });
-
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
-        session: expect.objectContaining({
-          agentId: "work",
-          key: "agent:main:slack:channel:c1",
-        }),
-        mirror: expect.objectContaining({
-          sessionKey: "agent:main:slack:channel:c1",
-          agentId: "work",
-        }),
-      }),
+    const { respond } = await runSendWithClient(
+      {
+        agentId: "work",
+        sessionKey: "agent:main:slack:channel:c1",
+      },
+      null,
+      makeContext(() => ({ agents: { entries: { main: {}, work: {} } } })),
     );
-  });
 
-  it("ignores blank explicit agentId and falls back to sessionKey agent", async () => {
-    mockDeliverySuccess("m-agent-blank");
-
-    await runSend({
-      to: "channel:C1",
-      message: "hello",
-      channel: "slack",
-      agentId: "   ",
-      sessionKey: "agent:work:slack:channel:c1",
-      idempotencyKey: "idem-agent-blank",
-    });
-
-    expectDeliverySessionMirror({
-      agentId: "work",
-      sessionKey: "agent:work:slack:channel:c1",
-    });
-  });
-
-  it("forwards threadId to outbound delivery when provided", async () => {
-    mockDeliverySuccess("m-thread");
-
-    await runSend({
-      to: "channel:C1",
-      message: "hi",
-      channel: "slack",
-      threadId: "1710000000.9999",
-      idempotencyKey: "idem-thread",
-    });
-
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
-        threadId: "1710000000.9999",
-      }),
-    );
-  });
-
-  it("returns invalid request when outbound target resolution fails", async () => {
-    vi.mocked(resolveOutboundTarget).mockReturnValue({
-      ok: false,
-      error: new Error("target not found"),
-    });
-
-    const { respond } = await runSend({
-      to: "channel:C1",
-      message: "hi",
-      channel: "slack",
-      idempotencyKey: "idem-target-fail",
-    });
-
+    expectFailure(respond, { message: 'agent "work" does not match session key agent "main"' });
     expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
-    expect(respond).toHaveBeenCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({
-        message: expect.stringContaining("target not found"),
-      }),
-      expect.objectContaining({
-        channel: "slack",
-      }),
-    );
   });
 
-  it("recovers cold plugin resolution for telegram threaded sends", async () => {
-    mocks.resolveOutboundTarget.mockReturnValue({ ok: true, to: "123" });
-    mocks.deliverOutboundPayloads.mockResolvedValue([
-      { messageId: "m-telegram", channel: "telegram" },
-    ]);
-    const telegramPlugin = { outbound: { sendPoll: mocks.sendPoll } };
-    mocks.getChannelPlugin
-      .mockReturnValueOnce(undefined)
-      .mockReturnValueOnce(telegramPlugin)
-      .mockReturnValue(telegramPlugin);
+  registerSendSessionRoutingTests({
+    mocks,
+    runSend,
+    mockDeliverySuccess,
+    registerMessageThreadAddressingPlugin,
+  });
 
-    const { respond } = await runSend({
-      to: "123",
-      message: "forum completion",
-      channel: "telegram",
-      threadId: "42",
-      idempotencyKey: "idem-cold-telegram-thread",
+  it("rejects a message action whose bare key conflicts with the persisted owner", async () => {
+    registerMessageActionPlugin({
+      id: "whatsapp",
+      action: "send",
+    });
+    const context = fixedStoreContext();
+
+    const { respond } = await runMessageActionRequest(
+      {
+        channel: "whatsapp",
+        params: { to: "alice", message: "hello" },
+        sessionKey: "global",
+        agentId: "research",
+      },
+      agentRuntimeClient("global", "research"),
+      context,
+    );
+
+    expectFailure(respond, { message: 'agent "research" does not match session key agent "ops"' });
+    expect(mocks.dispatchChannelMessageAction).not.toHaveBeenCalled();
+  });
+
+  registerMessageActionProvenanceTests({
+    mocks,
+    registerMessageActionPlugin,
+    runMessageActionRequest,
+  });
+
+  it("uses the signed run session for gateway-owned source reply transcript mirrors", async () => {
+    registerMessageActionPlugin();
+    mocks.dispatchChannelMessageAction.mockResolvedValueOnce(
+      jsonResult({ ok: true, messageId: "tg-split-session" }),
+    );
+    const policySessionKey = "agent:main:telegram:default:direct:chat-123";
+    const runSessionKey = "agent:main:main";
+
+    const { respond } = await runTelegramTerminalAction({
+      sessionKey: policySessionKey,
+      sourceReplySessionKey: runSessionKey,
     });
 
-    expect(mocks.loadOpenClawPlugins).toHaveBeenCalledTimes(1);
-    expect(mocks.deliverOutboundPayloads).toHaveBeenCalledWith(
-      expect.objectContaining({
+    expect(firstRespondCall(respond)[0]).toBe(true);
+    expectCall(mocks.appendAssistantMessageToSessionTranscript, { sessionKey: runSessionKey });
+    expectCall(mocks.dispatchChannelMessageAction, {
+      sessionKey: policySessionKey,
+      deliveryRetryOwner: "caller",
+      skipQueue: true,
+    });
+  });
+
+  it("uses a distinct transcript receipt key after progress with the same send key", async () => {
+    mocks.dispatchChannelMessageAction
+      .mockResolvedValueOnce(jsonResult({ ok: true, messageId: "tg-progress" }))
+      .mockResolvedValueOnce(jsonResult({ ok: true, messageId: "tg-terminal" }));
+    const progress = await runTelegramTerminalAction({
+      message: "progress",
+      sourceReplyFinal: false,
+      toolCallId: "message-call-shared-progress",
+    });
+    const terminal = await runTelegramTerminalAction();
+    expect(mocks.appendAssistantMessageToSessionTranscript.mock.calls).toHaveLength(2);
+    expect(appendTranscriptCall(0)?.idempotencyKey).toBe("idem-terminal");
+    expect(appendTranscriptCall(1)?.idempotencyKey).toBe(
+      "idem-terminal:terminal-receipt:channel-user:v1:terminal",
+    );
+    for (const { respond } of [progress, terminal]) {
+      expect(firstRespondCall(respond)[0]).toBe(true);
+    }
+    expect(mocks.dispatchChannelMessageAction).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["transcript mirroring is rejected", "transcript mirroring throws"])(
+    "preserves a delivered terminal reply when %s",
+    async (failure) => {
+      mocks.dispatchChannelMessageAction.mockResolvedValueOnce(
+        jsonResult({ ok: true, messageId: "tg-2" }),
+      );
+      if (failure === "transcript mirroring is rejected") {
+        mocks.appendAssistantMessageToSessionTranscript.mockResolvedValueOnce({
+          ok: false,
+          code: "blocked",
+          reason: "transcript write rejected",
+        });
+      } else {
+        mocks.appendAssistantMessageToSessionTranscript.mockRejectedValueOnce(
+          new Error("transcript unavailable"),
+        );
+      }
+      const { respond } = await runTelegramTerminalAction();
+
+      expectSuccess(respond, { ok: true, messageId: "tg-2" });
+      expect(mocks.appendAssistantMessageToSessionTranscript).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("mirrors a Slack DM send after target resolution strips its user prefix", async () => {
+    registerMessageActionPlugin({
+      id: "slack",
+      threading: {
+        threadAddressing: "message",
+        matchesToolContextTarget: ({ target, toolContext }) =>
+          target.toLowerCase() ===
+          toolContext.currentMessagingTarget?.replace(/^user:/i, "").toLowerCase(),
+      },
+    });
+    mocks.dispatchChannelMessageAction.mockImplementationOnce(async ({ params }) => {
+      params.to = "U123";
+      return jsonResult({
+        ok: true,
+        result: {
+          messageId: "slack-1",
+          receipt: { threadId: "171.222" },
+        },
+      });
+    });
+
+    const { respond } = await runMessageActionRequest({
+      params: {
+        to: "user:U123",
+        message: "visible Slack DM reply",
+      },
+      sessionKey: "agent:main:slack:direct:U123:thread:171.222",
+      agentId: "main",
+      toolContext: {
+        currentChannelProvider: "slack",
+        currentChannelId: "D123",
+        currentMessagingTarget: "user:U123",
+        currentThreadTs: "171.222",
+        replyToMode: "all",
+      },
+      idempotencyKey: "idem-slack-dm-source-message-action",
+    });
+
+    expect(firstRespondCall(respond)[0]).toBe(true);
+    expect(mocks.appendAssistantMessageToSessionTranscript).toHaveBeenCalledWith({
+      agentId: "main",
+      sessionKey: "agent:main:slack:direct:U123:thread:171.222",
+      text: "visible Slack DM reply",
+      mediaUrls: undefined,
+      idempotencyKey: "idem-slack-dm-source-message-action",
+      config: {},
+    });
+  });
+
+  it("preserves source transcript mirror order before message.action responses", async () => {
+    const firstMirrorDeferred = createDeferred<SessionTranscriptAppendResult>();
+    registerMessageActionPlugin();
+    mocks.dispatchChannelMessageAction.mockResolvedValue(
+      jsonResult({ ok: true, messageId: "tg-ordered" }),
+    );
+    mocks.appendAssistantMessageToSessionTranscript
+      .mockReturnValueOnce(firstMirrorDeferred.promise)
+      .mockResolvedValueOnce(transcriptResult("message-second"));
+
+    const first = startRequest(
+      createTelegramSourceSendRequest(
+        "chat-123",
+        "first visible reply",
+        "idem-ordered-source-message-action-1",
+      ),
+      {
+        client: agentRuntimeClient("agent:main:telegram:direct:chat-123"),
+      },
+    );
+    await waitForCalls(mocks.appendAssistantMessageToSessionTranscript);
+    const second = startRequest(
+      createTelegramSourceSendRequest(
+        "chat-123",
+        "second visible reply",
+        "idem-ordered-source-message-action-2",
+      ),
+      {
+        requestId: "2",
+        client: agentRuntimeClient("agent:main:telegram:direct:chat-123"),
+      },
+    );
+
+    expect(mocks.appendAssistantMessageToSessionTranscript).toHaveBeenCalledTimes(1);
+    expect(first.respond).not.toHaveBeenCalled();
+    expect(second.respond).not.toHaveBeenCalled();
+    expect(appendTranscriptCall(0)).toMatchObject({ text: "first visible reply" });
+
+    firstMirrorDeferred.resolve(transcriptResult("message-first"));
+    await first.promise;
+    await second.promise;
+
+    expect(firstRespondCall(first.respond)[0]).toBe(true);
+    expect(firstRespondCall(second.respond)[0]).toBe(true);
+    expect(mocks.appendAssistantMessageToSessionTranscript).toHaveBeenCalledTimes(2);
+    expect(appendTranscriptCall(1)).toMatchObject({ text: "second visible reply" });
+  });
+
+  it.each(["unknown outcome", "partial delivery"] as const)(
+    "reports source reply delivery failures after %s",
+    async (failure) => {
+      const partial = failure === "partial delivery";
+      const cause = new Error(partial ? "upload failed" : "provider timeout");
+      mocks.dispatchChannelMessageAction.mockRejectedValueOnce(
+        partial
+          ? createChannelPartialDeliveryError(cause, {
+              messageIds: ["caption_msg"],
+              visibleReplySent: true,
+            })
+          : cause,
+      );
+      const { respond } = await runTelegramTerminalAction();
+      const response = firstRespondCall(respond);
+      expect(response[0]).toBe(false);
+      expect(response[2]?.code).toBe(ErrorCodes.UNAVAILABLE);
+      expect(response[2]?.retryable).toBe(partial ? false : undefined);
+      if (partial) {
+        expect(response[2]?.details).toMatchObject({
+          partialDelivery: { messageIds: ["caption_msg"], visibleReplySent: true },
+        });
+        expect(JSON.stringify(response[2])).toContain("caption_msg");
+        expect(mocks.appendAssistantMessageToSessionTranscript).not.toHaveBeenCalled();
+      } else {
+        expect(response[2]?.details).toBeUndefined();
+      }
+    },
+  );
+
+  describe("canonical outbound send", () => {
+    let plugin: ChannelPlugin;
+
+    beforeEach(() => {
+      plugin = {
+        ...createChannelTestPluginBase({
+          id: "twitch",
+          capabilities: { chatTypes: ["group"] },
+          config: {
+            listAccountIds: () => ["default", "secondary"],
+            resolveAccount: () => ({ enabled: true }),
+            isConfigured: () => true,
+            resolveDefaultTo: ({ accountId }) => `${accountId ?? "default"}-room`,
+          },
+        }),
+        actions: {
+          describeMessageTool: () => ({ actions: ["send"] }),
+        },
+        messaging: {
+          targetResolver: { looksLikeId: () => true, hint: "<room>" },
+        },
+        outbound: {
+          deliveryMode: "direct",
+          sendText: async () => ({ channel: "twitch", messageId: "core-send" }),
+        },
+      };
+      mocks.getChannelPlugin.mockReturnValue(plugin);
+      setActivePluginRegistry(
+        createTestRegistry([{ pluginId: "twitch", source: "test", plugin }]),
+        `send-test-canonical-${registrySeq}`,
+      );
+      mocks.resolveMessageChannelSelection.mockResolvedValue({ channel: "twitch", plugin });
+      mocks.resolveOutboundTarget.mockImplementation(async (target) =>
+        expectDefined(
+          await resolveOutboundTargetWithPlugin({ plugin, target }),
+          "registered plugin resolves outbound targets",
+        ),
+      );
+      mocks.dispatchChannelMessageAction.mockResolvedValue(null);
+      mocks.deliverOutboundPayloads.mockResolvedValue([
+        { channel: "twitch", messageId: "core-send" },
+      ]);
+    });
+
+    it.each(["sendText", "sendPayload"] as const)(
+      "routes the account default through one canonical gateway send with %s",
+      async (sendMethod) => {
+        plugin.outbound!.deliveryMode = "gateway";
+        if (sendMethod === "sendPayload") {
+          plugin.outbound!.sendText = undefined;
+          plugin.outbound!.sendPayload = async () => ({
+            channel: "twitch",
+            messageId: "core-send",
+          });
+        }
+        const { respond } = await runMessageActionRequest(
+          {
+            channel: "twitch",
+            params: { message: "hello" },
+            accountId: "secondary",
+          },
+          directCliClient(),
+        );
+        const response = firstRespondCall(respond);
+        expect(response[2]).toBeUndefined();
+        expect(response[0]).toBe(true);
+        expect(response[1]).toMatchObject({
+          channel: "twitch",
+          to: "secondary-room",
+          via: "gateway",
+          deliveryStatus: "sent",
+          result: { messageId: "core-send" },
+        });
+        expect(mocks.deliverOutboundPayloads).toHaveBeenCalledOnce();
+        expect(deliveryCall()).toMatchObject({
+          to: "secondary-room",
+          accountId: "secondary",
+          payloads: [expect.objectContaining({ text: "hello" })],
+        });
+        expect(lastDispatchChannelMessageActionCall()?.deliveryRetryOwner).toBeUndefined();
+        expect(lastDispatchChannelMessageActionCall()?.skipQueue).toBe(false);
+        expect(mocks.appendAssistantMessageToSessionTranscript).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects a channel without canonical outbound send capability", async () => {
+      plugin.outbound = undefined;
+      const { respond } = await runMessageActionRequest({
+        channel: "twitch",
+        params: { to: "explicit-room", message: "hello" },
+      });
+
+      expectFailure(respond, {
+        code: ErrorCodes.INVALID_REQUEST,
+        message: "Channel twitch does not support action send.",
+      });
+      expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
+    });
+
+    it("scopes reused idempotency keys to each message action", async () => {
+      plugin.actions = {
+        describeMessageTool: () => ({ actions: ["react"] }),
+        supportsAction: ({ action }) => action === "react",
+        handleAction: async () => jsonResult({ ok: true }),
+      };
+      plugin.outbound!.sendPoll = mocks.sendPoll;
+      mocks.dispatchChannelMessageAction.mockImplementation(async ({ action }) =>
+        action === "react" ? jsonResult({ ok: true, action }) : null,
+      );
+      const context = makeContext();
+      const idempotencyKey = "shared-action-idempotency";
+      const request = (action: string, params: Record<string, unknown>) =>
+        runMessageActionRequest(
+          { channel: "twitch", action, params, idempotencyKey },
+          directCliClient(),
+          context,
+        );
+
+      const send = await request("send", { to: "same-room", message: "hello" });
+      const poll = await request("poll", {
+        to: "same-room",
+        pollQuestion: "Ship it?",
+        pollOption: ["Yes", "No"],
+      });
+      const react = await request("react", {
+        to: "same-room",
+        messageId: "m-1",
+        emoji: "ok",
+      });
+
+      expect(firstRespondCall(send.respond)[1]).toMatchObject({ deliveryStatus: "sent" });
+      expect(firstRespondCall(poll.respond)[1]).toMatchObject({ question: "Ship it?" });
+      expect(firstRespondCall(react.respond)[1]).toEqual({ ok: true, action: "react" });
+      expect(mocks.deliverOutboundPayloads).toHaveBeenCalledOnce();
+      expect(mocks.sendPoll).toHaveBeenCalledOnce();
+      expect(mocks.dispatchChannelMessageAction).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  it("uses signed sender group policy without granting gateway send host reads", async () => {
+    const plugin = registerMessageActionPlugin({
+      chatType: "group",
+    });
+    const resolveToolPolicy = vi.fn(({ senderId }: { senderId?: string | null }) =>
+      senderId === "blocked-sender" ? { deny: ["read"] } : undefined,
+    );
+    plugin.groups = { resolveToolPolicy };
+    const sessionKey = "agent:work:telegram:group:ops";
+
+    const { respond } = await runMessageActionRequest(
+      {
         channel: "telegram",
-        to: "123",
-        threadId: "42",
+        params: { to: "ops", message: "chart", mediaUrl: "chart.png" },
+        requesterSenderId: "forged-allowed-sender",
+        sessionKey,
+        agentId: "work",
+      },
+      messageActionClientForTests(sessionKey, {
+        agentId: "work",
+        messageActionContext: {
+          expiresAtMs: Date.now() + 60_000,
+          requesterSenderId: "blocked-sender",
+        },
       }),
+      makeContext(() => ({
+        agents: { entries: { main: {}, work: {} } },
+        tools: { allow: ["read"] },
+      })),
     );
-    expect(respond).toHaveBeenCalledWith(
-      true,
-      expect.objectContaining({ messageId: "m-telegram" }),
-      undefined,
-      expect.objectContaining({ channel: "telegram" }),
-    );
+
+    expect(firstRespondCall(respond)[0]).toBe(true);
+    expectCall(resolveToolPolicy, { groupId: "ops", senderId: "blocked-sender" });
+    const actionCall = lastDispatchChannelMessageActionCall();
+    expect(actionCall?.requesterSenderId).toBe("blocked-sender");
+    expect(actionCall?.mediaAccess.workspaceDir).toBe(TEST_AGENT_WORKSPACE);
+    expect(actionCall?.mediaAccess).not.toHaveProperty("readFile");
+    expect(actionCall?.mediaReadFile).toBeUndefined();
+  });
+
+  it("applies signed sender aliases to gateway send media policy", async () => {
+    const action = "send";
+    const params = { to: "123", message: "chart" };
+    registerMessageActionPlugin({
+      action,
+    });
+    const sessionKey = "agent:work:telegram:direct:123";
+
+    await withTempOpenClawStateDir(async (stateDir) => {
+      const workspaceFile = path.join(
+        TEST_AGENT_WORKSPACE,
+        `gateway-alias-denied-${process.pid}.bin`,
+      );
+      const managedFile = path.join(stateDir, "media", "outbound", "managed.bin");
+      await fs.mkdir(TEST_AGENT_WORKSPACE, { recursive: true });
+      await fs.mkdir(path.dirname(managedFile), { recursive: true });
+      await fs.writeFile(workspaceFile, "private");
+      await fs.writeFile(managedFile, "managed");
+
+      try {
+        const { respond } = await runMessageActionRequest(
+          {
+            channel: "telegram",
+            action,
+            params: { ...params, mediaUrl: workspaceFile },
+            requesterSenderId: "forged-allowed-sender",
+            sessionKey,
+            agentId: "work",
+            idempotencyKey: `idem-message-action-signed-sender-alias-policy-${action}`,
+          },
+          messageActionClientForTests(sessionKey, {
+            agentId: "work",
+            messageActionContext: {
+              expiresAtMs: Date.now() + 60_000,
+              requesterSenderId: "allowed-id",
+              requesterSenderName: "Blocked Sender",
+              requesterSenderUsername: "blocked-user",
+              requesterSenderE164: "+15551234567",
+            },
+          }),
+          makeContext(() => ({
+            agents: { entries: { main: {}, work: {} } },
+            tools: {
+              allow: ["read"],
+              toolsBySender: { "username:blocked-user": { deny: ["read"] } },
+            },
+          })),
+        );
+
+        expect(firstRespondCall(respond)[0]).toBe(true);
+        const actionCall = lastDispatchChannelMessageActionCall();
+        expect(actionCall?.requesterSenderId).toBe("allowed-id");
+        // The runner consumes signed aliases into media policy before provider dispatch;
+        // prove the resulting access below rather than forwarding private identity fields.
+        expect(actionCall?.params).toMatchObject({ mediaUrl: workspaceFile });
+        expect(actionCall?.params).not.toHaveProperty("buffer");
+        const mediaAccess = actionCall?.mediaAccess;
+        expect(mediaAccess.localRoots).not.toContain(TEST_AGENT_WORKSPACE);
+        await expect(
+          loadWebMediaRaw(workspaceFile, buildOutboundMediaLoadOptions({ mediaAccess })),
+        ).rejects.toThrow(/not under an allowed directory/i);
+        const managed = await loadWebMediaRaw(
+          managedFile,
+          buildOutboundMediaLoadOptions({ mediaAccess }),
+        );
+        expect(managed.buffer.toString()).toBe("managed");
+      } finally {
+        await fs.rm(workspaceFile, { force: true });
+      }
+    });
   });
 });

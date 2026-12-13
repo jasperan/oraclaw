@@ -1,36 +1,85 @@
-export function isValidTimeZone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en", { timeZone: tz });
-    return true;
-  } catch {
-    return false;
+const validTimeZoneCache = new Map<string, boolean>();
+const timestampFormatterCache = new Map<string, Intl.DateTimeFormat>();
+let hostTimeZone: string | undefined;
+let lastTimestampParts:
+  | { second: number; timeZone: string; parts: Record<string, string> }
+  | undefined;
+
+function isValidTimeZone(tz: string): boolean {
+  const cached = validTimeZoneCache.get(tz);
+  if (cached !== undefined) {
+    return cached;
   }
+  let valid;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: tz }).format();
+    valid = true;
+  } catch {
+    valid = false;
+  }
+  validTimeZoneCache.set(tz, valid);
+  return valid;
 }
 
-export function formatLocalIsoWithOffset(now: Date, timeZone?: string): string {
+function resolveEffectiveTimeZone(timeZone?: string): string {
   const explicit = timeZone ?? process.env.TZ;
-  const tz =
-    explicit && isValidTimeZone(explicit)
-      ? explicit
-      : Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return explicit && isValidTimeZone(explicit)
+    ? explicit
+    : (hostTimeZone ??= Intl.DateTimeFormat().resolvedOptions().timeZone);
+}
 
-  const fmt = new Intl.DateTimeFormat("en", {
-    timeZone: tz,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-    fractionalSecondDigits: 3 as 1 | 2 | 3,
-    timeZoneName: "longOffset",
-  });
+export function formatDiagnosticFilenameTimestamp(date: Date): string {
+  return date.toISOString().replace(/[:.]/g, "-");
+}
 
-  const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
+function getTimestampParts(date: Date, timeZone?: string) {
+  const effectiveTimeZone = resolveEffectiveTimeZone(timeZone);
+  const second = Math.floor(date.getTime() / 1000);
+  if (lastTimestampParts?.second === second && lastTimestampParts.timeZone === effectiveTimeZone) {
+    return lastTimestampParts.parts;
+  }
+  let fmt = timestampFormatterCache.get(effectiveTimeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en", {
+      timeZone: effectiveTimeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+      fractionalSecondDigits: 3,
+      timeZoneName: "longOffset",
+    });
+    timestampFormatterCache.set(effectiveTimeZone, fmt);
+  }
 
+  const parts: Record<string, string> = {};
+  for (const part of fmt.formatToParts(date)) {
+    parts[part.type] = part.value;
+  }
+  lastTimestampParts = { second, timeZone: effectiveTimeZone, parts };
+  return parts;
+}
+
+export function formatTimestamp(
+  date: Date,
+  options?: { style?: "short" | "medium" | "long"; timeZone?: string },
+): string {
+  const style = options?.style ?? "medium";
+  const parts = getTimestampParts(date, options?.timeZone);
   const offsetRaw = parts.timeZoneName ?? "GMT";
   const offset = offsetRaw === "GMT" ? "+00:00" : offsetRaw.slice(3);
+  const milliseconds = String(date.getUTCMilliseconds()).padStart(3, "0");
 
-  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}.${parts.fractionalSecond}${offset}`;
+  switch (style) {
+    case "short":
+      return `${parts.hour}:${parts.minute}:${parts.second}${offset}`;
+    case "medium":
+      return `${parts.hour}:${parts.minute}:${parts.second}.${milliseconds}${offset}`;
+    case "long":
+      return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}.${milliseconds}${offset}`;
+  }
+  throw new Error("Unsupported timestamp style");
 }

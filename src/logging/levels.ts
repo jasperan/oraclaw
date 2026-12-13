@@ -10,6 +10,16 @@ export const ALLOWED_LOG_LEVELS = [
 
 export type LogLevel = (typeof ALLOWED_LOG_LEVELS)[number];
 
+const MIN_LEVEL_BY_LOG_LEVEL: Record<LogLevel, number> = {
+  trace: 1,
+  debug: 2,
+  info: 3,
+  warn: 4,
+  error: 5,
+  fatal: 6,
+  silent: Number.POSITIVE_INFINITY,
+};
+
 export function tryParseLogLevel(level?: string): LogLevel | undefined {
   if (typeof level !== "string") {
     return undefined;
@@ -23,15 +33,11 @@ export function normalizeLogLevel(level?: string, fallback: LogLevel = "info") {
 }
 
 export function levelToMinLevel(level: LogLevel): number {
-  // tslog level ordering: fatal=0, error=1, warn=2, info=3, debug=4, trace=5
-  const map: Record<LogLevel, number> = {
-    fatal: 0,
-    error: 1,
-    warn: 2,
-    info: 3,
-    debug: 4,
-    trace: 5,
-    silent: Number.POSITIVE_INFINITY,
-  };
-  return map[level];
+  return MIN_LEVEL_BY_LOG_LEVEL[level];
+}
+
+export function isLogLevelEnabled(level: LogLevel, minimum: LogLevel): boolean {
+  return (
+    level !== "silent" && minimum !== "silent" && levelToMinLevel(level) >= levelToMinLevel(minimum)
+  );
 }

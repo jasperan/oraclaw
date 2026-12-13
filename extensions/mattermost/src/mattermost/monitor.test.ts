@@ -1,133 +1,214 @@
-import type { OpenClawConfig } from "openclaw/plugin-sdk/mattermost";
-import { describe, expect, it, vi } from "vitest";
+import "./monitor-helpers.test-support.js";
+import "./monitor-onchar.test-support.js";
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/channel-test-helpers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { setMattermostRuntime } from "../runtime.js";
+import type { ResolvedMattermostAccount } from "./accounts.js";
 import { resolveMattermostAccount } from "./accounts.js";
 import {
-  evaluateMattermostMentionGate,
-  resolveMattermostReplyRootId,
-  type MattermostMentionGateInput,
-  type MattermostRequireMentionResolverInput,
-} from "./monitor.js";
+  authorizeMattermostCommandInvocation,
+  resolveMattermostMonitorInboundAccess,
+} from "./monitor-auth.js";
+import {
+  buildMattermostButtonInteractionMessageSid,
+  formatMattermostFinalDeliveryOutcomeLog,
+  resolveMattermostInteractionReplyRootId,
+  resolveMattermostThreadSessionContext,
+  shouldUpdateMattermostDraftToolProgress,
+} from "./monitor-context.js";
 
-function resolveRequireMentionForTest(params: MattermostRequireMentionResolverInput): boolean {
-  const root = params.cfg.channels?.mattermost;
-  const accountGroups = root?.accounts?.[params.accountId]?.groups;
-  const groups = accountGroups ?? root?.groups;
-  const groupConfig = params.groupId ? groups?.[params.groupId] : undefined;
-  const defaultGroupConfig = groups?.["*"];
-  const configMention =
-    typeof groupConfig?.requireMention === "boolean"
-      ? groupConfig.requireMention
-      : typeof defaultGroupConfig?.requireMention === "boolean"
-        ? defaultGroupConfig.requireMention
-        : undefined;
-  if (typeof configMention === "boolean") {
-    return configMention;
-  }
-  if (typeof params.requireMentionOverride === "boolean") {
-    return params.requireMentionOverride;
-  }
-  return true;
-}
+describe("Mattermost monitor context", () => {
+  it.each([
+    ["direct", "root", "interaction:post:approve", "root"],
+    ["channel", undefined, "other-post", "other-post"],
+    ["direct", undefined, "interaction:post:approve", undefined],
+  ] as const)(
+    "resolves %s interaction with root %s and reply %s",
+    (kind, threadRootId, replyToId, expected) => {
+      const interactionMessageSid = buildMattermostButtonInteractionMessageSid({
+        postId: "post",
+        actionId: "approve",
+      });
+      expect(interactionMessageSid).toBe("interaction:post:approve");
+      expect(
+        resolveMattermostInteractionReplyRootId({
+          kind,
+          threadRootId,
+          replyToId,
+          interactionMessageSid,
+          sourcePostId: "post",
+        }),
+      ).toBe(expected);
+    },
+  );
 
-function evaluateMentionGateForMessage(params: { cfg: OpenClawConfig; threadRootId?: string }) {
-  const account = resolveMattermostAccount({ cfg: params.cfg, accountId: "default" });
-  const resolver = vi.fn(resolveRequireMentionForTest);
-  const input: MattermostMentionGateInput = {
-    kind: "channel",
-    cfg: params.cfg,
-    accountId: account.accountId,
-    channelId: "chan-1",
-    threadRootId: params.threadRootId,
-    requireMentionOverride: account.requireMention,
-    resolveRequireMention: resolver,
-    wasMentioned: false,
-    isControlCommand: false,
-    commandAuthorized: false,
-    oncharEnabled: false,
-    oncharTriggered: false,
-    canDetectMention: true,
-  };
-  const decision = evaluateMattermostMentionGate(input);
-  return { account, resolver, decision };
-}
-
-describe("mattermost mention gating", () => {
-  it("accepts unmentioned root channel posts in onmessage mode", () => {
-    const cfg: OpenClawConfig = {
-      channels: {
-        mattermost: {
-          chatmode: "onmessage",
-          groupPolicy: "open",
-        },
-      },
-    };
-    const { resolver, decision } = evaluateMentionGateForMessage({ cfg });
-    expect(decision.dropReason).toBeNull();
-    expect(decision.shouldRequireMention).toBe(false);
-    expect(resolver).toHaveBeenCalledWith(
-      expect.objectContaining({
-        accountId: "default",
-        groupId: "chan-1",
-        requireMentionOverride: false,
+  it("starts direct threads without a parent session", () => {
+    expect(
+      resolveMattermostThreadSessionContext({
+        kind: "direct",
+        replyToMode: "first",
+        baseSessionKey: "base",
+        postId: "post",
       }),
-    );
-  });
-
-  it("accepts unmentioned thread replies in onmessage mode", () => {
-    const cfg: OpenClawConfig = {
-      channels: {
-        mattermost: {
-          chatmode: "onmessage",
-          groupPolicy: "open",
-        },
-      },
-    };
-    const { resolver, decision } = evaluateMentionGateForMessage({
-      cfg,
-      threadRootId: "thread-root-1",
+    ).toEqual({
+      effectiveReplyToId: "post",
+      sessionKey: "base:thread:post",
+      parentSessionKey: undefined,
     });
-    expect(decision.dropReason).toBeNull();
-    expect(decision.shouldRequireMention).toBe(false);
-    const resolverCall = resolver.mock.calls.at(-1)?.[0];
-    expect(resolverCall?.groupId).toBe("chan-1");
-    expect(resolverCall?.groupId).not.toBe("thread-root-1");
   });
 
-  it("rejects unmentioned channel posts in oncall mode", () => {
-    const cfg: OpenClawConfig = {
-      channels: {
-        mattermost: {
-          chatmode: "oncall",
-          groupPolicy: "open",
-        },
-      },
-    };
-    const { decision, account } = evaluateMentionGateForMessage({ cfg });
-    expect(account.requireMention).toBe(true);
-    expect(decision.shouldRequireMention).toBe(true);
-    expect(decision.dropReason).toBe("missing-mention");
+  it("disables tool progress when streaming is off", () => {
+    expect(
+      shouldUpdateMattermostDraftToolProgress(
+        account({
+          streaming: { mode: "off", progress: { toolProgress: true } },
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it.each([
+    ["media", { mediaUrl: "https://example.com/a.png" }, "delivered reply to channel:town-square"],
+    ["empty", { text: " \n\t " }, undefined],
+    [
+      "empty",
+      { text: "work result" },
+      "mattermost no-visible-reply: no-visible-reply-after-final-delivery to=channel:town-square accountId=default agentId=agent-1 outcome=empty finalTextLength=11 mediaUrlCount=0",
+    ],
+  ] as const)("reports %s delivery for %j", (outcome, payload, expected) => {
+    expect(
+      formatMattermostFinalDeliveryOutcomeLog({
+        outcome,
+        payload,
+        to: "channel:town-square",
+        accountId: "default",
+        agentId: "agent-1",
+      }),
+    ).toBe(expected);
   });
 });
 
-describe("resolveMattermostReplyRootId", () => {
-  it("uses replyToId for top-level replies", () => {
-    expect(
-      resolveMattermostReplyRootId({
-        replyToId: "inbound-post-123",
-      }),
-    ).toBe("inbound-post-123");
+const account = (config: ResolvedMattermostAccount["config"]) =>
+  resolveMattermostAccount({
+    cfg: {
+      channels: {
+        mattermost: { botToken: "bot-token", baseUrl: "https://chat.example.com", ...config },
+      },
+    },
+    accountId: "default",
+  });
+const channelInfo = { id: "chan-1", type: "O", name: "general", display_name: "General" };
+const command = {
+  cfg: {},
+  channelId: "chan-1",
+  channelInfo,
+  storeAllowFrom: [],
+  allowTextCommands: true,
+  hasControlCommand: true,
+  senderId: "trusted-user",
+  senderName: "Trusted User",
+};
+const inbound = {
+  cfg: {},
+  senderId: "trusted-user",
+  senderName: "Trusted User",
+  channelId: "chan-1",
+  groupPolicy: "allowlist" as const,
+  storeAllowFrom: ["user:attacker"],
+  allowTextCommands: false,
+  hasControlCommand: false,
+};
+
+describe("mattermost monitor authz", () => {
+  beforeEach(() => setMattermostRuntime(createPluginRuntimeMock()));
+
+  it.each([
+    ["direct", ["@group-owner"], ["trusted-user", "attacker"]],
+    ["channel", ["@group-owner"], ["group-owner"]],
+    ["channel", undefined, ["trusted-user"]],
+  ] as const)(
+    "isolates %s admission with group list %s",
+    async (kind, groupAllowFrom, expected) => {
+      const resolved = await resolveMattermostMonitorInboundAccess({
+        ...inbound,
+        storeAllowFrom: [...inbound.storeAllowFrom],
+        kind,
+        account: account({
+          allowFrom: ["@trusted-user"],
+          ...(groupAllowFrom ? { groupAllowFrom: [...groupAllowFrom] } : {}),
+        }),
+      });
+      expect(
+        kind === "direct"
+          ? resolved.senderAccess.effectiveAllowFrom
+          : resolved.senderAccess.effectiveGroupAllowFrom,
+      ).toEqual(expected);
+    },
+  );
+
+  it.each([
+    {
+      name: "denies unauthorized group command senders",
+      params: {
+        account: account({ groupPolicy: "allowlist", allowFrom: ["trusted-user"] }),
+        senderId: "attacker",
+        senderName: "attacker",
+      },
+      result: { ok: false, denyReason: "unauthorized", commandAuthorized: false },
+    },
+    {
+      name: "denies commands without trusted channel type",
+      params: {
+        channelId: "dm-1",
+        channelInfo: { id: "dm-1", name: "", display_name: "" },
+        account: account({ dmPolicy: "open", groupPolicy: "open", allowFrom: ["*"] }),
+      },
+      result: { ok: false, denyReason: "unknown-channel", commandAuthorized: false },
+    },
+    {
+      name: "authorizes group senders through static access groups",
+      params: {
+        channelInfo: { ...channelInfo, type: "g" },
+        account: account({ groupPolicy: "allowlist", groupAllowFrom: ["accessGroup:oncall"] }),
+        cfg: {
+          accessGroups: {
+            oncall: {
+              type: "message.senders" as const,
+              members: { mattermost: ["mattermost:trusted-user"] },
+            },
+          },
+        },
+      },
+      result: { ok: true, commandAuthorized: true },
+    },
+  ])("$name", async ({ params, result }) => {
+    expect(await authorizeMattermostCommandInvocation({ ...command, ...params })).toMatchObject(
+      result,
+    );
   });
 
-  it("keeps the thread root when replying inside an existing thread", () => {
+  it.each([
+    [
+      "DM commands in open mode",
+      { dmPolicy: "open" },
+      { allowTextCommands: true, hasControlCommand: true },
+      { ingress: { decision: "block" }, commandAccess: { authorized: false } },
+    ],
+    [
+      "direct reactions without pairing admission",
+      { dmPolicy: "pairing" },
+      { senderId: "new-user", senderName: "New User", eventKind: "reaction", mayPair: false },
+      { ingress: { decision: "block", reasonCode: "event_pairing_not_allowed" } },
+    ],
+  ] as const)("denies %s", async (_name, config, overrides, result) => {
     expect(
-      resolveMattermostReplyRootId({
-        threadRootId: "thread-root-456",
-        replyToId: "child-post-789",
+      await resolveMattermostMonitorInboundAccess({
+        ...inbound,
+        kind: "direct",
+        account: account(config),
+        storeAllowFrom: [],
+        ...overrides,
       }),
-    ).toBe("thread-root-456");
-  });
-
-  it("falls back to undefined when neither reply target is available", () => {
-    expect(resolveMattermostReplyRootId({})).toBeUndefined();
+    ).toMatchObject(result);
   });
 });

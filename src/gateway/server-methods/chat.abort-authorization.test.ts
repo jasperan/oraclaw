@@ -1,0 +1,534 @@
+import type { IncomingMessage } from "node:http";
+import { describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../../test/helpers/promise.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+import type { RpcSourceRef } from "../../sessions/session-controller.rpc-sources.js";
+import { rpcSourceTesting } from "../../sessions/session-lifecycle-admission.test-support.js";
+import { createRequestGatewayMethodRegistry } from "../server-methods.js";
+import { createContext } from "../server-plugin-in-process-dispatch.test-support.js";
+import { createGatewaySubagentRuntime } from "../server-plugin-subagent-runtime.js";
+import { createGatewayTestRegistry } from "../server/__tests__/test-utils.js";
+import { createGatewayPluginRequestHandler } from "../server/plugins-http.js";
+import { makeMockHttpResponse } from "../test-http-response.js";
+import { registerWorkerInferenceSessionControl } from "../worker-environments/inference-control-internal.js";
+import { createWorkerInferenceCancellationService } from "../worker-environments/inference-control.test-helpers.js";
+import type { AgentRunRequest } from "./agent-request-types.js";
+import {
+  handleChatAbortRequest,
+  handleChatAbortRequestWithLifecycle,
+} from "./chat-abort-handler.js";
+import {
+  createSingleAbortContext,
+  expectAbortPayload,
+  invokeAbort,
+  requireLastRespondCall,
+} from "./chat.abort-authorization.test-helpers.js";
+import {
+  createActiveRun as createUnscopedRun,
+  createChatAbortContext,
+  invokeChatAbortHandler,
+} from "./chat.abort.test-helpers.js";
+import { authorizeGatewayRequestPreDispatch } from "./request-authorization.js";
+
+vi.mock("../session-utils.js", async () => ({
+  ...(await vi.importActual<typeof import("../session-utils.js")>("../session-utils.js")),
+  loadGatewaySessionEntryReadOnlyInWorker: async () => ({
+    cfg: {},
+    entry: { sessionId: "main-session" },
+    storePath: "/synthetic/chat-abort/session-controller.sqlite",
+  }),
+}));
+
+const storeScope = "/synthetic/chat-abort/session-controller.sqlite";
+const singleContext = () => createSingleAbortContext({ storeScope });
+
+function expectResult(
+  respond: Awaited<ReturnType<typeof invokeAbort>>,
+  runIds: string[],
+  aborted = true,
+) {
+  expectAbortPayload(requireLastRespondCall(respond)[1], { aborted, runIds });
+}
+
+function invokeLifecycle(
+  context: Parameters<typeof invokeChatAbortHandler>[0]["context"],
+  request: Parameters<typeof invokeChatAbortHandler>[0]["request"] = { sessionKey: "main" },
+  options: Partial<Parameters<typeof invokeChatAbortHandler>[0]> = {},
+) {
+  return invokeChatAbortHandler({
+    handler: handleChatAbortRequestWithLifecycle,
+    context,
+    request,
+    client: { connect: { scopes: ["operator.admin"] } },
+    ...options,
+  });
+}
+
+function createActiveRun(...[sessionKey, options]: Parameters<typeof createUnscopedRun>) {
+  return createUnscopedRun(sessionKey, {
+    ...(sessionKey === "main" ? { agentId: "main" } : {}),
+    storeScope,
+    ...options,
+  });
+}
+
+function abortAsOwner(params: Omit<Parameters<typeof invokeAbort>[0], "connId" | "deviceId">) {
+  return invokeAbort({ ...params, connId: "conn-owner", deviceId: "dev-owner" });
+}
+
+function queuedTurn(owner?: string): RpcSourceRef {
+  return createActiveRun("main", {
+    queued: true,
+    owner:
+      owner === "none"
+        ? undefined
+        : { connId: `conn-${owner ?? "owner"}`, deviceId: `dev-${owner ?? "owner"}` },
+  });
+}
+
+function workerContext(
+  cancel: Parameters<typeof createWorkerInferenceCancellationService>[2],
+  runIds = ["worker-run"],
+  context = createChatAbortContext(),
+) {
+  context.workerEnvironmentService = createWorkerInferenceCancellationService(
+    "main-session",
+    runIds,
+    cancel,
+  );
+  return context;
+}
+
+function abortAsOther(params: Omit<Parameters<typeof invokeAbort>[0], "connId" | "deviceId">) {
+  return invokeAbort({ ...params, connId: "conn-other", deviceId: "dev-other" });
+}
+
+function abortAsAdmin(
+  params: Omit<Parameters<typeof invokeAbort>[0], "connId" | "deviceId" | "scopes">,
+) {
+  return invokeAbort({
+    ...params,
+    connId: "conn-admin",
+    deviceId: "dev-admin",
+    scopes: ["operator.admin"],
+  });
+}
+
+describe("chat.abort authorization", () => {
+  it.each([
+    { sessionKey: "main", runId: undefined, message: "requires an exact runId" },
+    {
+      sessionKey: "agent:main:dashboard:incognito-private",
+      runId: "run-1",
+      message: "unavailable in incognito sessions",
+    },
+  ])("requires an exact discard target ($sessionKey, $runId)", async (target) => {
+    const context = singleContext();
+    const active = rpcSourceTesting.get("run-1");
+    const respond = await invokeChatAbortHandler({
+      handler: handleChatAbortRequestWithLifecycle,
+      context,
+      request: {
+        sessionKey: target.sessionKey,
+        runId: target.runId,
+        discardPendingInput: true,
+      },
+      client: {
+        connId: "conn-owner",
+        connect: { device: { id: "dev-owner" }, scopes: ["operator.admin"] },
+      },
+    });
+    const [ok, , error] = requireLastRespondCall(respond);
+    expect(ok).toBe(false);
+    expect(error?.message).toContain(target.message);
+    expect(rpcSourceTesting.get("run-1")).toBe(active);
+    expect(active?.input.abortSignal.aborted).toBe(false);
+  });
+
+  it("cancels the admitted worker session after the selected store changes", async () => {
+    const cancel = vi.fn(() => ["worker-run"]);
+    const context = createChatAbortContext({
+      workerEnvironmentService: createWorkerInferenceCancellationService(
+        "original-worker-session",
+        ["worker-run"],
+        cancel,
+        {
+          agentId: "main",
+          sessionId: "original-worker-session",
+          sessionKey: "agent:main:main",
+          storePath: "/original-worker-store/sessions.json",
+        },
+      ),
+    });
+    expectResult(await abortAsAdmin({ context, runId: "worker-run" }), ["worker-run"]);
+    expect(cancel).toHaveBeenCalledWith({
+      sessionId: "original-worker-session",
+      runId: "worker-run",
+    });
+  });
+
+  it("rejects non-admin worker-only inference aborts", async () => {
+    const cancelInferenceForSession = vi.fn(() => ["worker-run"]);
+    const context = workerContext(cancelInferenceForSession);
+    for (const runId of [undefined, "worker-run"]) {
+      const respond = await abortAsOther({ context, runId });
+      expect(requireLastRespondCall(respond)[0]).toBe(false);
+      expect(requireLastRespondCall(respond)[2]?.message).toBe("unauthorized");
+    }
+    expect(cancelInferenceForSession).not.toHaveBeenCalled();
+
+    expectResult(await abortAsAdmin({ context, runId: "worker-run" }), ["worker-run"]);
+    expect(cancelInferenceForSession).toHaveBeenCalledWith({
+      sessionId: "main-session",
+      runId: "worker-run",
+    });
+  });
+
+  it("does not let a local run owner cancel worker inference", async () => {
+    for (const runId of [undefined, "run-1"]) {
+      const cancelInferenceForSession = vi.fn(() => ["run-1"]);
+      const context = workerContext(cancelInferenceForSession, ["run-1"], singleContext());
+      expectResult(await abortAsOwner({ context, runId }), ["run-1"]);
+      expect(cancelInferenceForSession).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    { requester: "other client", invoke: abortAsOther, allowed: false },
+    { requester: "operator.admin", invoke: abortAsAdmin, allowed: true },
+  ])("applies exact-run ownership to $requester", async ({ invoke, allowed }) => {
+    const respond = await invoke({ context: singleContext(), runId: "run-1" });
+    const [ok, payload, error] = requireLastRespondCall(respond);
+    expect(ok).toBe(allowed);
+    if (allowed) {
+      expectAbortPayload(payload, { aborted: true, runIds: ["run-1"] });
+    } else {
+      expect(payload).toBeUndefined();
+      expect(error).toMatchObject({ code: "INVALID_REQUEST", message: "unauthorized" });
+      expect(rpcSourceTesting.has("run-1")).toBe(true);
+    }
+  });
+
+  it("does not reveal a foreign hidden run to ordinary session aborts", async () => {
+    const hidden = createActiveRun("main", {
+      controlUiVisible: false,
+      owner: { connId: "conn-hidden", deviceId: "dev-hidden" },
+    });
+    const context = createChatAbortContext({ sources: [["run-hidden", hidden]] });
+
+    const respond = await abortAsOther({ context });
+
+    const [ok, payload] = requireLastRespondCall(respond);
+    expect(ok).toBe(true);
+    expectAbortPayload(payload, { aborted: false, runIds: [] });
+    expect(hidden.input.abortSignal.aborted).toBe(false);
+    expect(rpcSourceTesting.has("run-hidden")).toBe(true);
+  });
+});
+
+describe("chat.abort queued-turn contract", () => {
+  it("cancels queued inputs before active cancellation", async () => {
+    const order: string[] = [];
+    const queued = queuedTurn();
+    queued.input.abortSignal.addEventListener("abort", () => order.push("queued-abort"));
+    const active = createActiveRun("main", {
+      owner: { connId: "conn-owner", deviceId: "dev-owner" },
+    });
+    active.input.abortSignal.addEventListener("abort", () => order.push("active-abort"));
+    const context = createChatAbortContext({
+      sources: [
+        ["active-1", active],
+        ["queued-1", queued],
+      ],
+    });
+    const respond = await abortAsOwner({ context });
+    expect(requireLastRespondCall(respond)[0]).toBe(true);
+    expectResult(respond, ["queued-1", "active-1"]);
+    expect(order).toEqual(["queued-abort", "active-abort"]);
+  });
+
+  it("cancels a waiting channel input outside the RPC registry", async () => {
+    const waiting = createActiveRun("main", { queued: true });
+    expectResult(await abortAsAdmin({ context: createChatAbortContext() }), []);
+    expect(waiting.input.abortSignal.aborted).toBe(true);
+  });
+
+  it("aborts a queued turn by runId after active registration is gone", async () => {
+    const queued = queuedTurn();
+    const context = createChatAbortContext({ sources: [["queued-1", queued]] });
+
+    const respond = await abortAsOwner({ context, runId: "queued-1" });
+    const call = requireLastRespondCall(respond);
+    expect(call[0]).toBe(true);
+    expectAbortPayload(call[1], { aborted: true, runIds: ["queued-1"] });
+    expect(queued.input.abortSignal.aborted).toBe(true);
+    expect(rpcSourceTesting.has("queued-1")).toBe(false);
+  });
+
+  it.each([
+    { name: "explicit foreign run", runId: "queued-1" },
+    { name: "foreign session", runId: undefined },
+  ])("rejects $name without clearing queued input", async ({ runId }) => {
+    const queued = queuedTurn();
+    const context = createChatAbortContext({ sources: [["queued-1", queued]] });
+    const call = requireLastRespondCall(await abortAsOther({ context, runId }));
+    expect(call[0]).toBe(false);
+    expect(queued.input.abortSignal.aborted).toBe(false);
+    expect(rpcSourceTesting.has("queued-1")).toBe(true);
+  });
+
+  it("does not let another client stop a run named from another chat", async () => {
+    const queued = queuedTurn("none");
+    const context = createChatAbortContext({ sources: [["queued-1", queued]] });
+    const call = requireLastRespondCall(
+      await abortAsOther({ context, runId: "queued-1", sessionKey: "other" }),
+    );
+    expect(call[0]).toBe(true);
+    expectAbortPayload(call[1], { aborted: false, runIds: [] });
+    expect(queued.input.abortSignal.aborted).toBe(false);
+    expect(rpcSourceTesting.has("queued-1")).toBe(true);
+  });
+
+  it.each([
+    {
+      owner: undefined,
+      agentId: "research",
+      error: expect.stringContaining("has no explicit owner"),
+    },
+    { owner: "ops", agentId: "ops", error: undefined },
+    {
+      owner: "retired",
+      agentId: "research",
+      error: 'session key belongs to retired agent "retired"',
+    },
+  ])(
+    "resolves bare global abort with fixed-store owner $owner",
+    async ({ owner, agentId, error }) => {
+      const active = createActiveRun("global", { agentId });
+      const runId = `run-${agentId}`;
+      const context = createChatAbortContext({
+        sources: [[runId, active]],
+        getRuntimeConfig: () => ({
+          agents: {
+            ownership: "explicit",
+            ...(owner ? { defaults: { sessionStore: { agentId: owner } } } : {}),
+            entries: { ops: {}, research: {} },
+          },
+          session: { scope: "global", ...(owner ? { store: "/tmp/shared-sessions.sqlite" } : {}) },
+        }),
+      });
+      const respond = await invokeChatAbortHandler({
+        handler: handleChatAbortRequestWithLifecycle,
+        context,
+        request: { sessionKey: "global", runId },
+        // Agent routing is under test; the run records no owner, which only an admin may stop.
+        client: { connect: { scopes: ["operator.admin"] } },
+      });
+      if (error) {
+        expect(respond.mock.lastCall?.[2]).toMatchObject({
+          code: "INVALID_REQUEST",
+          message: error,
+        });
+      } else {
+        expect(respond.mock.lastCall?.[0]).toBe(true);
+      }
+      expect(active.input.abortSignal.aborted).toBe(!error);
+    },
+  );
+});
+
+function createDeferredWorkerCancellation() {
+  const cancelled = createDeferred();
+  const workerPersistence = createDeferred<string[]>();
+  const service = {};
+  registerWorkerInferenceSessionControl(service, {
+    hasSession: () => true,
+    reserveSessionDrain: () => {
+      throw new Error("unexpected drain reservation");
+    },
+    resolveSessionTargetForRunId: () => undefined,
+    captureSessionCancellation: () => ({
+      runIds: ["worker-run"],
+      settled: Promise.resolve(),
+      executing: false,
+      cancel: (control) => {
+        control?.assertCurrent?.();
+        control?.onCancelled?.("worker-run");
+        cancelled.resolve();
+        return workerPersistence.promise;
+      },
+    }),
+  });
+  return { cancelled, workerPersistence, service };
+}
+
+function setPendingRegistrations(
+  context: ReturnType<typeof createChatAbortContext>,
+  ts = 1,
+  attemptId?: string,
+) {
+  for (const prefix of ["agent", "pending-chat"]) {
+    context.dedupe.set(`${prefix}:pending`, {
+      ts,
+      ok: true,
+      payload: {
+        runId: "pending",
+        status: "accepted",
+        sessionKey: "main",
+        agentId: "main",
+        ...(attemptId ? { reservationId: attemptId, attemptId } : {}),
+      },
+    });
+  }
+}
+
+describe("chat.abort original authority and registration", () => {
+  it.each([undefined, "worker-run"])(
+    "waits for worker cancellation persistence before responding to Stop with runId=%s",
+    async (runId) => {
+      const { cancelled, workerPersistence, service } = createDeferredWorkerCancellation();
+      const respond = vi.fn();
+      const stopping = invokeLifecycle(
+        createChatAbortContext({ workerEnvironmentService: service }),
+        { sessionKey: "main", ...(runId ? { runId } : {}) },
+        { respond },
+      );
+      try {
+        await cancelled.promise;
+        expect(respond).not.toHaveBeenCalled();
+      } finally {
+        workerPersistence.resolve(["worker-run"]);
+        await stopping;
+      }
+      expectResult(respond, ["worker-run"]);
+    },
+  );
+
+  it("withdraws selected pending input without adopting reentrant replacement registrations", async () => {
+    const context = createChatAbortContext();
+    const first = createActiveRun("main");
+    const stale = createActiveRun("main", { queued: true });
+    let replacement: RpcSourceRef | undefined;
+    rpcSourceTesting.set("first", first);
+    rpcSourceTesting.set("reused", stale);
+    setPendingRegistrations(context, 1, "old");
+    let pending: Array<[string, unknown]> = [];
+    first.input.abortSignal.addEventListener(
+      "abort",
+      () => {
+        replacement = createActiveRun("main", { queued: true });
+        rpcSourceTesting.set("reused", replacement);
+        setPendingRegistrations(context, 2, "new");
+        pending = [...context.dedupe];
+      },
+      { once: true },
+    );
+    expectResult(await abortAsAdmin({ context }), ["reused", "first"]);
+    expect(stale.input.abortSignal.aborted).toBe(true);
+    expect(replacement).toBeDefined();
+    expect(replacement?.input.abortSignal.aborted).toBe(false);
+    expect(rpcSourceTesting.get("reused")).toBe(replacement);
+    expect([...context.dedupe]).toEqual(pending);
+  });
+
+  it("does not fall back to live worker queries without a registered capture owner", async () => {
+    const captureSessionCancellation = vi.fn(() => ({
+      runIds: ["worker-run"],
+      cancel: async () => ["worker-run"],
+    }));
+    const context = createChatAbortContext({
+      workerEnvironmentService: {
+        captureSessionCancellation,
+        hasSession: () => true,
+      },
+    });
+    for (const runId of [undefined, "worker-run"]) {
+      expectResult(await abortAsAdmin({ context, runId }), [], false);
+    }
+    expect(captureSessionCancellation).not.toHaveBeenCalled();
+  });
+
+  it("admits a subagent run a webhook handler starts and lets only an admin or the session's creator stop it", async () => {
+    let started: RpcSourceRef | undefined;
+    const gateway = createContext();
+    const createFacade = gateway.createAgentTurnFacade;
+    if (!createFacade) {
+      throw new Error("expected the Gateway agent turn facade");
+    }
+    // The facade's own pre-dispatch authorization decides admission; once admitted, the run
+    // records the dispatching client's connection and device as its owner, as the agent turn
+    // service does. Only model execution is left out.
+    gateway.createAgentTurnFacade = async (principal) => ({
+      ...(await createFacade(principal)),
+      dispatch: async <T>(request: AgentRunRequest) => {
+        const authorization = await authorizeGatewayRequestPreDispatch({
+          method: "agent",
+          requestParams: request,
+          client: principal.client,
+          context: gateway,
+          methodRegistry: createRequestGatewayMethodRegistry(),
+        });
+        authorization.sessionMutationAuthorization?.release?.();
+        authorization.sessionAccessAuthority?.release();
+        if (authorization.error) {
+          throw new Error(authorization.error.message);
+        }
+        const connId = principal.client?.connId;
+        const deviceId = principal.client?.connect.device?.id;
+        started = createActiveRun("main", {
+          owner: connId || deviceId ? { connId, deviceId } : undefined,
+        });
+        return { runId: "webhook-run", sessionKey: "main" } as T;
+      },
+    });
+    const subagent = createGatewaySubagentRuntime(() => gateway);
+    let outcome: unknown;
+    const handler = createGatewayPluginRequestHandler({
+      registry: createGatewayTestRegistry({
+        httpRoutes: [
+          {
+            pluginId: "webhook",
+            source: "webhook",
+            path: "/hook",
+            auth: "plugin",
+            match: "exact",
+            handler: async () => {
+              outcome = await subagent
+                .run({ sessionKey: "main", message: "summarize", deliver: false })
+                .catch((error: unknown) => `refused: ${String(error)}`);
+              return true;
+            },
+          },
+        ],
+      }),
+      log: createSubsystemLogger("test/chat-abort-webhook-run"),
+      getGatewayRequestContext: () => gateway,
+    });
+    const { res } = makeMockHttpResponse();
+    expect(await handler({ url: "/hook" } as IncomingMessage, res)).toBe(true);
+    expect(outcome).toMatchObject({ runId: "webhook-run" });
+    if (!started) {
+      throw new Error("expected the agent handler to start the run");
+    }
+    const context = createChatAbortContext({ sources: [["webhook-run", started]] });
+    // A member who neither created the session nor holds admin is refused; the run keeps going.
+    const member = {
+      connId: "conn-member",
+      connect: { device: { id: "dev-member" }, scopes: ["operator.write"] },
+      authenticatedUserProfile: { profileId: "member-profile" },
+    } as never;
+    const memberStop = await invokeChatAbortHandler({
+      handler: handleChatAbortRequest,
+      context,
+      request: { sessionKey: "main" },
+      client: member,
+    });
+    expect(requireLastRespondCall(memberStop)).toEqual([
+      false,
+      undefined,
+      { code: "INVALID_REQUEST", message: "unauthorized" },
+    ]);
+    expect(started.input.abortSignal.aborted).toBe(false);
+    expectResult(await abortAsAdmin({ context }), ["webhook-run"]);
+  });
+});

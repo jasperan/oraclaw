@@ -1,6 +1,6 @@
 import SwiftUI
 
-private enum GatewayTailscaleMode: String, CaseIterable, Identifiable {
+enum GatewayTailscaleMode: String, CaseIterable, Identifiable {
     case off
     case serve
     case funnel
@@ -29,14 +29,36 @@ private enum GatewayTailscaleMode: String, CaseIterable, Identifiable {
     }
 }
 
+struct GatewayTailscaleSettingsSnapshot: Equatable {
+    var mode: GatewayTailscaleMode
+    var requireCredentialsForServe: Bool
+    var password: String
+
+    init(mode: GatewayTailscaleMode, requireCredentialsForServe: Bool, password: String) {
+        self.mode = mode
+        self.requireCredentialsForServe = requireCredentialsForServe
+        self.password = password.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+struct GatewayTailscaleLoadedSettings {
+    var snapshot: GatewayTailscaleSettingsSnapshot
+    var displayPassword: String
+}
+
+enum GatewayTailscaleApplyResult: Equatable {
+    case unchanged
+    case invalid(String)
+    case saved
+    case failed(String)
+}
+
 struct TailscaleIntegrationSection: View {
     let connectionMode: AppState.ConnectionMode
     let isPaused: Bool
+    let isActive: Bool
 
     @Environment(TailscaleService.self) private var tailscaleService
-    #if DEBUG
-    private var testingService: TailscaleService?
-    #endif
 
     @State private var hasLoaded = false
     @State private var tailscaleMode: GatewayTailscaleMode = .serve
@@ -44,75 +66,79 @@ struct TailscaleIntegrationSection: View {
     @State private var password: String = ""
     @State private var statusMessage: String?
     @State private var validationMessage: String?
-    @State private var statusTimer: Timer?
+    @State private var lastAppliedSettings: GatewayTailscaleSettingsSnapshot?
 
-    init(connectionMode: AppState.ConnectionMode, isPaused: Bool) {
+    init(connectionMode: AppState.ConnectionMode, isPaused: Bool, isActive: Bool) {
         self.connectionMode = connectionMode
         self.isPaused = isPaused
-        #if DEBUG
-        self.testingService = nil
-        #endif
-    }
-
-    private var effectiveService: TailscaleService {
-        #if DEBUG
-        return self.testingService ?? self.tailscaleService
-        #else
-        return self.tailscaleService
-        #endif
+        self.isActive = isActive
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Tailscale (dashboard access)")
-                .font(.callout.weight(.semibold))
+        Section {
+            LabeledContent {
+                Button("Refresh") {
+                    Task { await self.tailscaleService.checkTailscaleStatus() }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(self.statusColor)
+                        .frame(width: 8, height: 8)
+                    Text(self.statusText)
+                }
+            }
 
-            self.statusRow
-
-            if !self.effectiveService.isInstalled {
-                self.installButtons
+            if !self.tailscaleService.isInstalled {
+                self.installRow
             } else {
-                self.modePicker
+                Picker("Exposure", selection: self.$tailscaleMode) {
+                    ForEach(GatewayTailscaleMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
                 if self.tailscaleMode != .off {
                     self.accessURLRow
                 }
                 if self.tailscaleMode == .serve {
-                    self.serveAuthSection
+                    Toggle("Require credentials", isOn: self.$requireCredentialsForServe)
+                    if self.requireCredentialsForServe {
+                        self.passwordRow
+                    }
                 }
                 if self.tailscaleMode == .funnel {
-                    self.funnelAuthSection
+                    self.passwordRow
                 }
             }
-
-            if self.connectionMode != .local {
-                Text("Local mode required. Update settings on the gateway host.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if let validationMessage {
-                Text(validationMessage)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            } else if let statusMessage {
-                Text(statusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        } header: {
+            Text("Tailscale")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if self.tailscaleService.isInstalled {
+                    Text(self.tailscaleModeFooter)
+                }
+                if self.connectionMode != .local {
+                    Text("Local mode required. Update settings on the gateway host.")
+                }
+                if let validationMessage {
+                    Text(validationMessage)
+                        .foregroundStyle(.orange)
+                } else if let statusMessage {
+                    Text(statusMessage)
+                }
             }
         }
-        .padding(12)
-        .background(Color.gray.opacity(0.08))
-        .cornerRadius(10)
         .disabled(self.connectionMode != .local)
-        .task {
-            guard !self.hasLoaded else { return }
-            await self.loadConfig()
-            self.hasLoaded = true
-            await self.effectiveService.checkTailscaleStatus()
-            self.startStatusTimer()
-        }
-        .onDisappear {
-            self.stopStatusTimer()
+        .task(id: self.isActive) {
+            guard self.isActive else { return }
+            if !self.hasLoaded {
+                await self.loadConfig()
+            }
+            guard !Task.isCancelled else { return }
+            // Connection tabs stay mounted; only the active tab owns polling.
+            repeat {
+                await self.tailscaleService.checkTailscaleStatus()
+            } while await SimpleTaskSupport.waitForNextOperation(interval: 5)
         }
         .onChange(of: self.tailscaleMode) { _, _ in
             Task { await self.applySettings() }
@@ -122,280 +148,229 @@ struct TailscaleIntegrationSection: View {
         }
     }
 
-    private var statusRow: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(self.statusColor)
-                .frame(width: 10, height: 10)
-            Text(self.statusText)
-                .font(.callout)
-            Spacer()
-            Button("Refresh") {
-                Task { await self.effectiveService.checkTailscaleStatus() }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+    private var tailscaleModeFooter: String {
+        switch self.tailscaleMode {
+        case .off, .funnel:
+            self.tailscaleMode.description
+        case .serve:
+            self.requireCredentialsForServe
+                ? self.tailscaleMode.description
+                : "\(self.tailscaleMode.description) Serve uses Tailscale identity headers; no password required."
         }
     }
 
     private var statusColor: Color {
-        if !self.effectiveService.isInstalled { return .yellow }
-        if self.effectiveService.isRunning { return .green }
+        if !self.tailscaleService.isInstalled { return .yellow }
+        if self.tailscaleService.isRunning { return .green }
         return .orange
     }
 
     private var statusText: String {
-        if !self.effectiveService.isInstalled { return "Tailscale is not installed" }
-        if self.effectiveService.isRunning { return "Tailscale is installed and running" }
+        if !self.tailscaleService.isInstalled { return "Tailscale is not installed" }
+        if self.tailscaleService.isRunning { return "Tailscale is installed and running" }
         return "Tailscale is installed but not running"
     }
 
-    private var installButtons: some View {
-        HStack(spacing: 12) {
-            Button("App Store") { self.effectiveService.openAppStore() }
-                .buttonStyle(.link)
-            Button("Direct Download") { self.effectiveService.openDownloadPage() }
-                .buttonStyle(.link)
-            Button("Setup Guide") { self.effectiveService.openSetupGuide() }
-                .buttonStyle(.link)
+    private var installRow: some View {
+        LabeledContent("Install Tailscale") {
+            HStack(spacing: 12) {
+                Button("App Store") { self.tailscaleService.openAppStore() }
+                Button("Direct Download") { self.tailscaleService.openDownloadPage() }
+                Button("Setup Guide") { self.tailscaleService.openSetupGuide() }
+            }
+            .buttonStyle(.link)
         }
-        .controlSize(.small)
     }
 
-    private var modePicker: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Exposure mode")
-                .font(.callout.weight(.semibold))
-            Picker("Exposure", selection: self.$tailscaleMode) {
-                ForEach(GatewayTailscaleMode.allCases) { mode in
-                    Text(mode.label).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            Text(self.tailscaleMode.description)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
+    static func dashboardURL(host: String, localBasePath: String? = nil) -> URL? {
+        guard let gatewayURL = URL(string: "wss://\(host)") else { return nil }
+        let config: GatewayConnection.Config = (gatewayURL, nil, nil)
+        return try? GatewayEndpointStore.dashboardURL(
+            for: config,
+            mode: .local,
+            localBasePath: localBasePath)
     }
 
     @ViewBuilder
     private var accessURLRow: some View {
-        if let host = self.effectiveService.tailscaleHostname {
-            let url = "https://\(host)/ui/"
-            HStack(spacing: 8) {
-                Text("Dashboard URL:")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if let link = URL(string: url) {
-                    Link(url, destination: link)
-                        .font(.system(.caption, design: .monospaced))
+        if let host = self.tailscaleService.tailscaleHostname {
+            LabeledContent("Web app URL") {
+                if let url = Self.dashboardURL(host: host) {
+                    Link(url.absoluteString, destination: url)
+                        .font(.callout.monospaced())
+                        .environment(\.openURL, AppActivation.shared.openURLAction)
                 } else {
-                    Text(url)
-                        .font(.system(.caption, design: .monospaced))
+                    Text(host)
+                        .font(.callout.monospaced())
                 }
             }
-        } else if !self.effectiveService.isRunning {
-            Text("Start Tailscale to get your tailnet hostname.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-
-        if self.effectiveService.isInstalled, !self.effectiveService.isRunning {
-            Button("Start Tailscale") { self.effectiveService.openTailscaleApp() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-        }
-    }
-
-    private var serveAuthSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle("Require credentials", isOn: self.$requireCredentialsForServe)
-                .toggleStyle(.checkbox)
-            if self.requireCredentialsForServe {
-                self.authFields
-            } else {
-                Text("Serve uses Tailscale identity headers; no password required.")
-                    .font(.caption)
+        } else if !self.tailscaleService.isRunning {
+            LabeledContent("Web app URL") {
+                Text("Start Tailscale to get your tailnet hostname.")
                     .foregroundStyle(.secondary)
+            }
+        }
+
+        if self.tailscaleService.isAppInstalled, !self.tailscaleService.isRunning {
+            LabeledContent("Tailscale app") {
+                Button("Start Tailscale") { self.tailscaleService.openTailscaleApp() }
             }
         }
     }
 
-    private var funnelAuthSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Funnel requires authentication.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            self.authFields
+    private var passwordRow: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                SecureField("Password", text: self.$password)
+                    .labelsHidden()
+                    .multilineTextAlignment(.leading)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 220)
+                    .onSubmit { Task { await self.applySettings() } }
+                Button("Update") { Task { await self.applySettings() } }
+            }
+        } label: {
+            Text("Password")
+            Text("Stored in ~/.openclaw/openclaw.json. Prefer OPENCLAW_GATEWAY_PASSWORD for production.")
         }
-    }
-
-    @ViewBuilder
-    private var authFields: some View {
-        SecureField("Password", text: self.$password)
-            .textFieldStyle(.roundedBorder)
-            .frame(maxWidth: 240)
-            .onSubmit { Task { await self.applySettings() } }
-        Text("Stored in ~/.openclaw/openclaw.json. Prefer OPENCLAW_GATEWAY_PASSWORD for production.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        Button("Update password") { Task { await self.applySettings() } }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
     }
 
     private func loadConfig() async {
-        let root = await ConfigStore.load()
-        let gateway = root["gateway"] as? [String: Any] ?? [:]
-        let tailscale = gateway["tailscale"] as? [String: Any] ?? [:]
-        let modeRaw = (tailscale["mode"] as? String) ?? "serve"
-        self.tailscaleMode = GatewayTailscaleMode(rawValue: modeRaw) ?? .off
-
-        let auth = gateway["auth"] as? [String: Any] ?? [:]
-        let authModeRaw = auth["mode"] as? String
-        let allowTailscale = auth["allowTailscale"] as? Bool
-
-        self.password = auth["password"] as? String ?? ""
-
-        if self.tailscaleMode == .serve {
-            let usesExplicitAuth = authModeRaw == "password"
-            if let allowTailscale, allowTailscale == false {
-                self.requireCredentialsForServe = true
-            } else {
-                self.requireCredentialsForServe = usesExplicitAuth
-            }
-        } else {
-            self.requireCredentialsForServe = false
-        }
+        let document = await ConfigStore.load()
+        guard !Task.isCancelled, document.isCurrent else { return }
+        let loaded = TailscaleIntegrationSection.loadedSettings(from: document.root)
+        self.tailscaleMode = loaded.snapshot.mode
+        self.requireCredentialsForServe = loaded.snapshot.requireCredentialsForServe
+        self.password = loaded.displayPassword
+        self.lastAppliedSettings = loaded.snapshot
+        self.hasLoaded = true
     }
 
     private func applySettings() async {
         guard self.hasLoaded else { return }
+        let currentSettings = GatewayTailscaleSettingsSnapshot(
+            mode: self.tailscaleMode,
+            requireCredentialsForServe: self.requireCredentialsForServe,
+            password: self.password)
+        let result = await Self.applySettingsIfChanged(
+            currentSettings: currentSettings,
+            lastAppliedSettings: self.lastAppliedSettings)
+        { settings in
+            await Self.saveTailscaleSettings(settings: settings, connectionMode: self.connectionMode)
+        }
         self.validationMessage = nil
         self.statusMessage = nil
-
-        let trimmedPassword = self.password.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requiresPassword = self.tailscaleMode == .funnel
-            || (self.tailscaleMode == .serve && self.requireCredentialsForServe)
-        if requiresPassword, trimmedPassword.isEmpty {
-            self.validationMessage = "Password required for this mode."
-            return
+        switch result {
+        case .unchanged:
+            break
+        case let .invalid(message):
+            self.validationMessage = message
+        case let .failed(message):
+            self.statusMessage = message
+        case .saved:
+            self.statusMessage = self.connectionMode == .local && !self.isPaused
+                ? "Saved to ~/.openclaw/openclaw.json. Restarting gateway…"
+                : "Saved to ~/.openclaw/openclaw.json. Restart the gateway to apply."
+            self.lastAppliedSettings = currentSettings
+            self.restartGatewayIfNeeded()
         }
-
-        let (success, errorMessage) = await TailscaleIntegrationSection.buildAndSaveTailscaleConfig(
-            tailscaleMode: self.tailscaleMode,
-            requireCredentialsForServe: self.requireCredentialsForServe,
-            password: trimmedPassword,
-            connectionMode: self.connectionMode,
-            isPaused: self.isPaused)
-
-        if !success, let errorMessage {
-            self.statusMessage = errorMessage
-            return
-        }
-
-        if self.connectionMode == .local, !self.isPaused {
-            self.statusMessage = "Saved to ~/.openclaw/openclaw.json. Restarting gateway…"
-        } else {
-            self.statusMessage = "Saved to ~/.openclaw/openclaw.json. Restart the gateway to apply."
-        }
-        self.restartGatewayIfNeeded()
     }
 
-    @MainActor
-    private static func buildAndSaveTailscaleConfig(
-        tailscaleMode: GatewayTailscaleMode,
-        requireCredentialsForServe: Bool,
-        password: String,
-        connectionMode: AppState.ConnectionMode,
-        isPaused: Bool) async -> (Bool, String?)
+    private static func buildTailscaleConfigRoot(
+        root originalRoot: [String: Any],
+        settings: GatewayTailscaleSettingsSnapshot) -> [String: Any]
     {
-        var root = await ConfigStore.load()
+        var root = originalRoot
         var gateway = root["gateway"] as? [String: Any] ?? [:]
         var tailscale = gateway["tailscale"] as? [String: Any] ?? [:]
-        tailscale["mode"] = tailscaleMode.rawValue
+        tailscale["mode"] = settings.mode.rawValue
         gateway["tailscale"] = tailscale
 
-        if tailscaleMode != .off {
+        if settings.mode != .off {
             gateway["bind"] = "loopback"
         }
 
-        if tailscaleMode == .off {
-            gateway.removeValue(forKey: "auth")
+        if settings.mode == .off {
+            // Only the Tailscale identity allowance belongs to this control; the shared token,
+            // password, and trusted-proxy settings keep authenticating every other client.
+            var auth = gateway["auth"] as? [String: Any] ?? [:]
+            auth.removeValue(forKey: "allowTailscale")
+            gateway["auth"] = auth.isEmpty ? nil : auth
         } else {
             var auth = gateway["auth"] as? [String: Any] ?? [:]
-            if tailscaleMode == .serve, !requireCredentialsForServe {
+            if settings.mode == .serve, !settings.requireCredentialsForServe {
                 auth["allowTailscale"] = true
                 auth.removeValue(forKey: "mode")
                 auth.removeValue(forKey: "password")
             } else {
                 auth["allowTailscale"] = false
                 auth["mode"] = "password"
-                auth["password"] = password
+                auth["password"] = settings.password
             }
 
-            if auth.isEmpty {
-                gateway.removeValue(forKey: "auth")
-            } else {
-                gateway["auth"] = auth
-            }
+            gateway["auth"] = auth
         }
 
-        if gateway.isEmpty {
-            root.removeValue(forKey: "gateway")
-        } else {
-            root["gateway"] = gateway
-        }
+        root["gateway"] = gateway
 
-        do {
-            try await ConfigStore.save(root)
-            return (true, nil)
-        } catch {
-            return (false, error.localizedDescription)
-        }
+        return root
     }
 
     private func restartGatewayIfNeeded() {
         guard self.connectionMode == .local, !self.isPaused else { return }
-        Task { await GatewayLaunchAgentManager.kickstart() }
+        Task { _ = await GatewayLaunchAgentManager.kickstart() }
     }
 
-    private func startStatusTimer() {
-        self.stopStatusTimer()
-        if ProcessInfo.processInfo.isRunningTests {
-            return
-        }
-        self.statusTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
-            Task { await self.effectiveService.checkTailscaleStatus() }
-        }
+    static func loadedSettings(from root: [String: Any]) -> GatewayTailscaleLoadedSettings {
+        let gateway = root["gateway"] as? [String: Any] ?? [:]
+        let tailscale = gateway["tailscale"] as? [String: Any] ?? [:]
+        let modeRaw = (tailscale["mode"] as? String) ?? "serve"
+        let mode = GatewayTailscaleMode(rawValue: modeRaw) ?? .off
+
+        let auth = gateway["auth"] as? [String: Any] ?? [:]
+        let authModeRaw = auth["mode"] as? String
+        let allowTailscale = auth["allowTailscale"] as? Bool
+        let password = auth["password"] as? String ?? ""
+        let requireCredentialsForServe = mode == .serve && (allowTailscale == false || authModeRaw == "password")
+
+        return GatewayTailscaleLoadedSettings(
+            snapshot: GatewayTailscaleSettingsSnapshot(
+                mode: mode,
+                requireCredentialsForServe: requireCredentialsForServe,
+                password: password),
+            displayPassword: password)
     }
 
-    private func stopStatusTimer() {
-        self.statusTimer?.invalidate()
-        self.statusTimer = nil
-    }
-}
-
-#if DEBUG
-extension TailscaleIntegrationSection {
-    mutating func setTestingState(
-        mode: String,
-        requireCredentials: Bool,
-        password: String = "secret",
-        statusMessage: String? = nil,
-        validationMessage: String? = nil)
+    static func applySettingsIfChanged(
+        currentSettings: GatewayTailscaleSettingsSnapshot,
+        lastAppliedSettings: GatewayTailscaleSettingsSnapshot?,
+        saveSettings: @MainActor (GatewayTailscaleSettingsSnapshot) async -> GatewayTailscaleApplyResult)
+        async -> GatewayTailscaleApplyResult
     {
-        if let mode = GatewayTailscaleMode(rawValue: mode) {
-            self.tailscaleMode = mode
+        guard currentSettings != lastAppliedSettings else { return .unchanged }
+        let requiresPassword = currentSettings.mode == .funnel
+            || (currentSettings.mode == .serve && currentSettings.requireCredentialsForServe)
+        if requiresPassword, currentSettings.password.isEmpty {
+            return .invalid("Password required for this mode.")
         }
-        self.requireCredentialsForServe = requireCredentials
-        self.password = password
-        self.statusMessage = statusMessage
-        self.validationMessage = validationMessage
+        return await saveSettings(currentSettings)
     }
 
-    mutating func setTestingService(_ service: TailscaleService?) {
-        self.testingService = service
+    @MainActor
+    static func saveTailscaleSettings(
+        settings: GatewayTailscaleSettingsSnapshot,
+        connectionMode: AppState.ConnectionMode) async -> GatewayTailscaleApplyResult
+    {
+        guard connectionMode == .local, AppStateStore.shared.connectionMode == .local else {
+            return .failed("Local mode required. Update settings on the gateway host.")
+        }
+        var document = await ConfigStore.load()
+        document.root = self.buildTailscaleConfigRoot(root: document.root, settings: settings)
+        do {
+            try await ConfigStore.save(document, allowGatewayAuthMutation: true)
+            return .saved
+        } catch {
+            return .failed(error.localizedDescription)
+        }
     }
 }
-#endif

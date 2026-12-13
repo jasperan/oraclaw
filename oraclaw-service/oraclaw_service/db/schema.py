@@ -2,7 +2,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "0.1.0"
+SCHEMA_VERSION = "0.2.0"
 
 DDL_STATEMENTS = [
     # ---- ORACLAW_META ----
@@ -89,6 +89,21 @@ DDL_STATEMENTS = [
         created_at   TIMESTAMP      DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    # ---- ORACLAW_OBJECTS ----
+    # Object store behind the OpenClaw "oracle" storage-location provider
+    # (backups, archives). Keys follow OpenClaw's portable storage-key rules
+    # (<= 512 bytes, /-separated); bodies arrive already encrypted by core
+    # storage when the location has a passphrase.
+    """
+    CREATE TABLE ORACLAW_OBJECTS (
+        container   VARCHAR2(200)  NOT NULL,
+        object_key  VARCHAR2(512)  NOT NULL,
+        size_bytes  NUMBER(20)     NOT NULL,
+        body        BLOB,
+        modified_at TIMESTAMP      DEFAULT SYS_EXTRACT_UTC(SYSTIMESTAMP),
+        CONSTRAINT PK_ORACLAW_OBJECTS PRIMARY KEY (container, object_key)
+    )
+    """,
     # ---- ORACLAW_CONFIG ----
     """
     CREATE TABLE ORACLAW_CONFIG (
@@ -133,6 +148,7 @@ ALL_TABLES = [
     "ORACLAW_SESSIONS",
     "ORACLAW_TRANSCRIPTS",
     "ORACLAW_CONFIG",
+    "ORACLAW_OBJECTS",
 ]
 
 

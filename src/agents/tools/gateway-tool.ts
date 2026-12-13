@@ -1,227 +1,369 @@
-import { Type } from "@sinclair/typebox";
-import { isRestartEnabled } from "../../config/commands.js";
-import type { OpenClawConfig } from "../../config/config.js";
-import { resolveConfigSnapshotHash } from "../../config/io.js";
-import { extractDeliveryInfo } from "../../config/sessions.js";
 import {
-  formatDoctorNonInteractiveHint,
-  type RestartSentinelPayload,
-  writeRestartSentinel,
-} from "../../infra/restart-sentinel.js";
-import { scheduleGatewaySigusr1Restart } from "../../infra/restart.js";
-import { createSubsystemLogger } from "../../logging/subsystem.js";
+  asOptionalObjectRecord,
+  asOptionalRecord,
+} from "@openclaw/normalization-core/record-coerce";
+import { readStringValue } from "@openclaw/normalization-core/string-coerce";
+import { Type } from "typebox";
+import type {
+  UsersListResult,
+  UsersSetRoleResult,
+} from "../../../packages/gateway-protocol/src/index.js";
+import { prepareCommandOwnerAuthority } from "../../auto-reply/command-owner-facts.js";
+import { formatCommandOwnerHint } from "../../commands/doctor-command-owner.js";
+import { GatewayClientRequestError } from "../../gateway/client.js";
+import { readOperatorToolRunAuthority } from "../../gateway/operator-invocation-authority.js";
+import { ADMIN_SCOPE, READ_SCOPE } from "../../gateway/operator-scopes.js";
+import {
+  DEFAULT_UPDATE_TIMEOUT_MS,
+  summarizeUpdateRunResponse,
+} from "../../gateway/update-run-summary.js";
+import { captureGatewayStateOwner } from "../../infra/gateway-state-owner.js";
+import { hasGatewayOwnerToolAuthority } from "../../security/dangerous-tools.js";
+import { parseConfigPathArrayIndex } from "../../shared/path-array-index.js";
+import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
+import { isInternalMessageChannel } from "../../utils/message-channel.js";
+import type { AdmittedRunOperatorAuthority } from "../admitted-run-context.js";
+import { getAdmittedRunSource } from "../admitted-run-context.js";
 import { stringEnum } from "../schema/typebox.js";
-import { type AnyAgentTool, jsonResult, readStringParam } from "./common.js";
+import {
+  type AnyAgentTool,
+  jsonResult,
+  readToolStringParam,
+  textResult,
+  ToolInputError,
+} from "./common.js";
+import { getGatewayToolCallerIdentity } from "./gateway-caller-context.js";
+import { gatewayCallOptionSchemaProperties } from "./gateway-schema.js";
 import { callGatewayTool, readGatewayCallOptions } from "./gateway.js";
+import { callInProcessGatewayTool, getInProcessGatewayToolContext } from "./in-process-gateway.js";
 
-const log = createSubsystemLogger("gateway-tool");
+// Keep complete JSON below the smallest default tool-result presentation budget.
+const MAX_GATEWAY_CONFIG_GET_TEXT_CHARS = 12_000;
+const CONFIG_SCHEMA_PATH_NOT_FOUND_MESSAGE = "config schema path not found";
 
-const DEFAULT_UPDATE_TIMEOUT_MS = 20 * 60_000;
-
-function resolveBaseHashFromSnapshot(snapshot: unknown): string | undefined {
-  if (!snapshot || typeof snapshot !== "object") {
+function resolveGatewayConfigGetPath(config: Record<string, unknown>, path: string): unknown {
+  const parts = path
+    .trim()
+    .replace(/\[(\d+)\]/g, ".$1")
+    .split(".")
+    .filter(Boolean);
+  if (parts.length === 0) {
     return undefined;
   }
-  const hashValue = (snapshot as { hash?: unknown }).hash;
-  const rawValue = (snapshot as { raw?: unknown }).raw;
-  const hash = resolveConfigSnapshotHash({
-    hash: typeof hashValue === "string" ? hashValue : undefined,
-    raw: typeof rawValue === "string" ? rawValue : undefined,
-  });
-  return hash ?? undefined;
+  let current: unknown = config;
+  for (const part of parts) {
+    if (!current || typeof current !== "object") {
+      return undefined;
+    }
+    if (Array.isArray(current)) {
+      const index = parseConfigPathArrayIndex(part);
+      if (index === undefined || index >= current.length) {
+        return undefined;
+      }
+      current = current[index];
+      continue;
+    }
+    if (!Object.hasOwn(current, part)) {
+      return undefined;
+    }
+    current = (current as Record<string, unknown>)[part];
+  }
+  return current;
 }
 
+function isConfigSchemaPathNotFoundError(error: unknown): boolean {
+  return (
+    error instanceof GatewayClientRequestError &&
+    error.gatewayCode === "INVALID_REQUEST" &&
+    error.message.includes(CONFIG_SCHEMA_PATH_NOT_FOUND_MESSAGE)
+  );
+}
+
+const MAINTENANCE_ACTIONS = ["update.run", "restart", "update.cleanup"] as const;
 const GATEWAY_ACTIONS = [
-  "restart",
   "config.get",
   "config.schema.lookup",
-  "config.apply",
-  "config.patch",
-  "update.run",
+  "users.getRole",
+  "users.setRole",
+  ...MAINTENANCE_ACTIONS,
 ] as const;
 
-// NOTE: Using a flattened object schema instead of Type.Union([Type.Object(...), ...])
-// because Claude API on Vertex AI rejects nested anyOf schemas as invalid JSON Schema.
-// The discriminator (action) determines which properties are relevant; runtime validates.
 const GatewayToolSchema = Type.Object({
   action: stringEnum(GATEWAY_ACTIONS),
-  // restart
-  delayMs: Type.Optional(Type.Number()),
-  reason: Type.Optional(Type.String()),
-  // config.get, config.schema.lookup, config.apply, update.run
-  gatewayUrl: Type.Optional(Type.String()),
-  gatewayToken: Type.Optional(Type.String()),
-  timeoutMs: Type.Optional(Type.Number()),
-  // config.schema.lookup
-  path: Type.Optional(Type.String()),
-  // config.apply, config.patch
-  raw: Type.Optional(Type.String()),
-  baseHash: Type.Optional(Type.String()),
-  // config.apply, config.patch, update.run
-  sessionKey: Type.Optional(Type.String()),
-  note: Type.Optional(Type.String()),
-  restartDelayMs: Type.Optional(Type.Number()),
+  ...gatewayCallOptionSchemaProperties(),
+  profileId: Type.Optional(
+    Type.String({ description: "Canonical target profile ID for users.getRole or users.setRole." }),
+  ),
+  email: Type.Optional(
+    Type.String({ description: "users.getRole: exact email alias instead of profileId." }),
+  ),
+  role: Type.Optional(
+    Type.Union([Type.String({ minLength: 1 }), Type.Null()], {
+      description: "users.setRole: configured role name, or explicit null to clear the assignment.",
+    }),
+  ),
+  note: Type.Optional(
+    Type.String({ description: "Short human note for the update or post-restart notice." }),
+  ),
+  dryRun: Type.Optional(
+    Type.Boolean({ description: "update.cleanup only: preview without removing recovery copies." }),
+  ),
+  path: Type.Optional(
+    Type.String({
+      description: "Required for config.schema.lookup; optional for config.get.",
+    }),
+  ),
 });
-// NOTE: We intentionally avoid top-level `allOf`/`anyOf`/`oneOf` conditionals here:
-// - OpenAI rejects tool schemas that include these keywords at the *top-level*.
-// - Claude/Vertex has other JSON Schema quirks.
-// Conditional requirements (like `raw` for config.apply) are enforced at runtime.
 
-export function createGatewayTool(opts?: {
-  agentSessionKey?: string;
-  config?: OpenClawConfig;
+const GatewayUpdateToolSchema = Type.Object({
+  action: stringEnum(MAINTENANCE_ACTIONS),
+  note: GatewayToolSchema.properties.note,
+  dryRun: GatewayToolSchema.properties.dryRun,
+});
+
+export function createGatewayTool(options?: {
+  allowManagementActions?: boolean;
+  senderIsOwner?: boolean;
+  operatorAuthority?: AdmittedRunOperatorAuthority;
+  requesterSenderId?: string | null;
 }): AnyAgentTool {
+  const allowManagementActions = options?.allowManagementActions !== false;
   return {
     label: "Gateway",
     name: "gateway",
-    ownerOnly: true,
-    description:
-      "Restart, inspect a specific config schema path, apply config, or update the gateway in-place (SIGUSR1). Use config.schema.lookup with a targeted dot path before config edits. Use config.patch for safe partial config updates (merges with existing). Use config.apply only when replacing entire config. Both trigger restart after writing. Always pass a human-readable completion message via the `note` parameter so the system can deliver it to the user after restart.",
-    parameters: GatewayToolSchema,
-    execute: async (_toolCallId, args) => {
+    description: allowManagementActions
+      ? "Read Gateway config/schema. Local profile roles: users.getRole; users.setRole assigns or clears (admin). Owner request/operator schedule: update.run, restart, update.cleanup."
+      : "Owner request/operator schedule: update.run, restart, update.cleanup. Cleanup permanently retires eligible rollback copies; dryRun previews.",
+    parameters: allowManagementActions ? GatewayToolSchema : GatewayUpdateToolSchema,
+    execute: async (_toolCallId, args, signal) => {
       const params = args as Record<string, unknown>;
-      const action = readStringParam(params, "action", { required: true });
-      if (action === "restart") {
-        if (!isRestartEnabled(opts?.config)) {
-          throw new Error("Gateway restart is disabled (commands.restart=false).");
-        }
-        const sessionKey =
-          typeof params.sessionKey === "string" && params.sessionKey.trim()
-            ? params.sessionKey.trim()
-            : opts?.agentSessionKey?.trim() || undefined;
-        const delayMs =
-          typeof params.delayMs === "number" && Number.isFinite(params.delayMs)
-            ? Math.floor(params.delayMs)
-            : undefined;
-        const reason =
-          typeof params.reason === "string" && params.reason.trim()
-            ? params.reason.trim().slice(0, 200)
-            : undefined;
-        const note =
-          typeof params.note === "string" && params.note.trim() ? params.note.trim() : undefined;
-        // Extract channel + threadId for routing after restart
-        // Supports both :thread: (most channels) and :topic: (Telegram)
-        const { deliveryContext, threadId } = extractDeliveryInfo(sessionKey);
-        const payload: RestartSentinelPayload = {
-          kind: "restart",
-          status: "ok",
-          ts: Date.now(),
-          sessionKey,
-          deliveryContext,
-          threadId,
-          message: note ?? reason ?? null,
-          doctorHint: formatDoctorNonInteractiveHint(),
-          stats: {
-            mode: "gateway.restart",
-            reason,
-          },
-        };
-        try {
-          await writeRestartSentinel(payload);
-        } catch {
-          // ignore: sentinel is best-effort
-        }
-        log.info(
-          `gateway tool: restart requested (delayMs=${delayMs ?? "default"}, reason=${reason ?? "none"})`,
+      const action = readToolStringParam(params, "action", { required: true });
+      if (action === "update.run" || action === "restart" || action === "update.cleanup") {
+        const caller = getGatewayToolCallerIdentity();
+        const operatorSchedule =
+          !options?.requesterSenderId &&
+          getAdmittedRunSource(caller?.approvalAuthority) === "operator-schedule";
+        const operatorAuthority = caller?.operatorAuthority ?? options?.operatorAuthority;
+        const ownerEligible = hasGatewayOwnerToolAuthority(
+          options?.senderIsOwner,
+          operatorAuthority,
         );
-        const scheduled = scheduleGatewaySigusr1Restart({
-          delayMs,
-          reason,
-        });
-        return jsonResult(scheduled);
-      }
-
-      const gatewayOpts = readGatewayCallOptions(params);
-
-      const resolveGatewayWriteMeta = (): {
-        sessionKey: string | undefined;
-        note: string | undefined;
-        restartDelayMs: number | undefined;
-      } => {
-        const sessionKey =
-          typeof params.sessionKey === "string" && params.sessionKey.trim()
-            ? params.sessionKey.trim()
-            : opts?.agentSessionKey?.trim() || undefined;
-        const note =
-          typeof params.note === "string" && params.note.trim() ? params.note.trim() : undefined;
-        const restartDelayMs =
-          typeof params.restartDelayMs === "number" && Number.isFinite(params.restartDelayMs)
-            ? Math.floor(params.restartDelayMs)
+        if (!ownerEligible && !(operatorSchedule && !operatorAuthority)) {
+          const hint = formatCommandOwnerHint({
+            channel: caller?.turnSourceChannel,
+            accountId: caller?.turnSourceAccountId,
+            id: options?.requesterSenderId,
+          });
+          return jsonResult({
+            ok: false,
+            code: "owner_required",
+            reason: "owner_required",
+            message: `No authenticated owner chat principal or operator-scheduled admission authorizes this update. ${hint}`,
+          });
+        }
+        if (action !== "update.run") {
+          const context = getInProcessGatewayToolContext();
+          if (!context) {
+            throw new Error(`Gateway instance unavailable for ${action}`);
+          }
+          const channel = caller?.turnSourceChannel;
+          const chat =
+            action === "update.cleanup" &&
+            !operatorSchedule &&
+            channel &&
+            !isInternalMessageChannel(channel);
+          const authority = chat
+            ? await prepareCommandOwnerAuthority(context.getRuntimeConfig(), {
+                channel,
+                accountId: caller?.turnSourceAccountId,
+                senderId: options?.requesterSenderId ?? undefined,
+              })
             : undefined;
-        return { sessionKey, note, restartDelayMs };
-      };
-
-      const resolveConfigWriteParams = async (): Promise<{
-        raw: string;
-        baseHash: string;
-        sessionKey: string | undefined;
-        note: string | undefined;
-        restartDelayMs: number | undefined;
-      }> => {
-        const raw = readStringParam(params, "raw", { required: true });
-        let baseHash = readStringParam(params, "baseHash");
-        if (!baseHash) {
-          const snapshot = await callGatewayTool("config.get", gatewayOpts, {});
-          baseHash = resolveBaseHashFromSnapshot(snapshot);
+          const assertCurrent = () => {
+            if (chat && !authority?.isCurrent(context.getRuntimeConfig())) {
+              throw new Error("Gateway maintenance requires a current owner principal.");
+            }
+          };
+          assertCurrent();
+          const owner =
+            action === "update.cleanup"
+              ? captureGatewayStateOwner(resolveOpenClawStateSqlitePath())
+              : undefined;
+          if (action === "update.cleanup" && owner?.role !== "gateway") {
+            throw new Error("Gateway does not own the selected state; nothing was removed.");
+          }
+          const result = await callInProcessGatewayTool(
+            action === "restart" ? "gateway.restart.request" : "update.recovery.cleanup",
+            action === "restart"
+              ? {
+                  reason: "gateway.restart.agent",
+                  requester: operatorSchedule
+                    ? undefined
+                    : {
+                        channel: caller?.turnSourceChannel,
+                        accountId: caller?.turnSourceAccountId,
+                        senderId: options?.requesterSenderId ?? undefined,
+                      },
+                  sessionKey: caller?.sessionKey,
+                  deliveryContext: caller
+                    ? {
+                        channel: caller.turnSourceChannel,
+                        to: caller.turnSourceTo,
+                        accountId: caller.turnSourceAccountId,
+                        threadId: caller.turnSourceThreadId,
+                      }
+                    : undefined,
+                  note: readToolStringParam(params, "note"),
+                }
+              : { expectedOwnerId: owner!.ownerId, dryRun: params.dryRun === true },
+            {
+              resolveGatewayContext: getInProcessGatewayToolContext,
+              sessionMutationCommitGuard: assertCurrent,
+              timeoutMs: DEFAULT_UPDATE_TIMEOUT_MS,
+              signal,
+            },
+          );
+          return jsonResult(result);
         }
-        if (!baseHash) {
-          throw new Error("Missing baseHash from config snapshot.");
+        // Routing comes from the admitted caller, never model-authored destinations or credentials.
+        const deliveryContext = caller
+          ? {
+              channel: caller.turnSourceChannel,
+              to: caller.turnSourceTo,
+              accountId: caller.turnSourceAccountId,
+              threadId: caller.turnSourceThreadId,
+            }
+          : undefined;
+        const result = await callInProcessGatewayTool(
+          "update.run",
+          {
+            // Scheduled delivery can target a chat without making it the update requester.
+            requester: operatorSchedule
+              ? undefined
+              : {
+                  channel: caller?.turnSourceChannel,
+                  accountId: caller?.turnSourceAccountId,
+                  senderId: options?.requesterSenderId ?? undefined,
+                },
+            sessionKey: caller?.sessionKey,
+            deliveryContext,
+            note: readToolStringParam(params, "note"),
+          },
+          {
+            // An explicit binding prevents the standalone client's remote fallback.
+            resolveGatewayContext: getInProcessGatewayToolContext,
+            timeoutMs: DEFAULT_UPDATE_TIMEOUT_MS,
+            signal,
+          },
+        );
+        return jsonResult(summarizeUpdateRunResponse(result));
+      }
+      if (!allowManagementActions) {
+        throw new ToolInputError(`Action not available: ${action}`);
+      }
+      if (action === "users.getRole" || action === "users.setRole") {
+        if (!readOperatorToolRunAuthority()) {
+          throw new ToolInputError("Profile roles require an authenticated Gateway operator.");
         }
-        return { raw, baseHash, ...resolveGatewayWriteMeta() };
-      };
+        const localGateway = { resolveGatewayContext: getInProcessGatewayToolContext, signal };
+        if (action === "users.getRole") {
+          const profileId = readToolStringParam(params, "profileId");
+          const email = readToolStringParam(params, "email")?.toLowerCase();
+          if (Boolean(profileId) === Boolean(email)) {
+            throw new ToolInputError("Specify exactly one profileId or email alias.");
+          }
+          const { profiles } = await callInProcessGatewayTool<UsersListResult>(
+            "users.list",
+            {},
+            localGateway,
+          );
+          const profile = profiles.find(
+            (entry) =>
+              !entry.mergedInto && (email ? entry.emails.includes(email) : entry.id === profileId),
+          );
+          if (!profile) {
+            throw new ToolInputError("No active profile matches that ID or email alias.");
+          }
+          return jsonResult({
+            profileId: profile.id,
+            role: profile.role ?? null,
+            effectiveRole: profile.effectiveRole ?? null,
+            roleSource: profile.roleSource ?? null,
+          });
+        }
+        if (params.email != null) {
+          throw new ToolInputError(
+            "Use users.getRole to resolve the email before assigning a role by profileId.",
+          );
+        }
+        const profileId = readToolStringParam(params, "profileId", { required: true });
+        const role =
+          params.role === null ? null : readToolStringParam(params, "role", { required: true });
+        const { profile } = await callInProcessGatewayTool<UsersSetRoleResult>(
+          "users.setRole",
+          { profileId, role },
+          localGateway,
+        );
+        return jsonResult({ profileId: profile.id, role: profile.role ?? null });
+      }
+      const gatewayOpts = readGatewayCallOptions(params);
+      const callConfigGateway = (method: string, requestParams: Record<string, unknown>) =>
+        callGatewayTool(method, gatewayOpts, requestParams, { signal });
 
       if (action === "config.get") {
-        const result = await callGatewayTool("config.get", gatewayOpts, {});
-        return jsonResult({ ok: true, result });
+        const path = readToolStringParam(params, "path");
+        // Owner turns read the redacted snapshot; a non-admin operator's turn keeps its own tier.
+        const snapshot = await callGatewayTool(
+          "config.get",
+          gatewayOpts,
+          {},
+          { signal, scopes: [READ_SCOPE, ADMIN_SCOPE] },
+        );
+        let result = snapshot;
+        if (path) {
+          const record = asOptionalObjectRecord(snapshot);
+          if (!record) {
+            throw new Error("config.get response is not an object.");
+          }
+          const config = asOptionalRecord(record.config);
+          if (!config) {
+            throw new Error("config.get response is missing a config object.");
+          }
+          const value = resolveGatewayConfigGetPath(config, path);
+          if (value === undefined) {
+            throw new ToolInputError(`config path not found: ${path}`);
+          }
+          const hash = readStringValue(record.hash);
+          result = { ...(hash ? { hash } : {}), path, config: value };
+        }
+        const payload = { ok: true, result };
+        const text = JSON.stringify(payload);
+        if (text.length > MAX_GATEWAY_CONFIG_GET_TEXT_CHARS) {
+          throw new ToolInputError(
+            "config.get response is too large; use path to request a narrower config subtree",
+          );
+        }
+        return textResult(text, payload);
       }
       if (action === "config.schema.lookup") {
-        const path = readStringParam(params, "path", {
+        const path = readToolStringParam(params, "path", {
           required: true,
-          label: "path",
         });
-        const result = await callGatewayTool("config.schema.lookup", gatewayOpts, { path });
-        return jsonResult({ ok: true, result });
+        try {
+          const result = await callConfigGateway("config.schema.lookup", { path });
+          return jsonResult({ ok: true, result });
+        } catch (error) {
+          if (isConfigSchemaPathNotFoundError(error)) {
+            return jsonResult({
+              ok: false,
+              code: "schema_path_not_found",
+              path,
+              message: CONFIG_SCHEMA_PATH_NOT_FOUND_MESSAGE,
+            });
+          }
+          throw error;
+        }
       }
-      if (action === "config.apply") {
-        const { raw, baseHash, sessionKey, note, restartDelayMs } =
-          await resolveConfigWriteParams();
-        const result = await callGatewayTool("config.apply", gatewayOpts, {
-          raw,
-          baseHash,
-          sessionKey,
-          note,
-          restartDelayMs,
-        });
-        return jsonResult({ ok: true, result });
-      }
-      if (action === "config.patch") {
-        const { raw, baseHash, sessionKey, note, restartDelayMs } =
-          await resolveConfigWriteParams();
-        const result = await callGatewayTool("config.patch", gatewayOpts, {
-          raw,
-          baseHash,
-          sessionKey,
-          note,
-          restartDelayMs,
-        });
-        return jsonResult({ ok: true, result });
-      }
-      if (action === "update.run") {
-        const { sessionKey, note, restartDelayMs } = resolveGatewayWriteMeta();
-        const updateTimeoutMs = gatewayOpts.timeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS;
-        const updateGatewayOpts = {
-          ...gatewayOpts,
-          timeoutMs: updateTimeoutMs,
-        };
-        const result = await callGatewayTool("update.run", updateGatewayOpts, {
-          sessionKey,
-          note,
-          restartDelayMs,
-          timeoutMs: updateTimeoutMs,
-        });
-        return jsonResult({ ok: true, result });
-      }
-
       throw new Error(`Unknown action: ${action}`);
     },
   };

@@ -1,20 +1,23 @@
 import { formatCliCommand } from "../cli/command-format.js";
+import { resolveDaemonContainerContext } from "./container-context.js";
+import {
+  classifySystemdUnavailableDetail,
+  type SystemdUnavailableKind,
+} from "./systemd-unavailable.js";
+
+type SystemdUnavailableHintOptions = {
+  wsl?: boolean;
+  kind?: SystemdUnavailableKind | null;
+  env?: Record<string, string | undefined>;
+};
 
 export function isSystemdUnavailableDetail(detail?: string): boolean {
-  if (!detail) {
-    return false;
-  }
-  const normalized = detail.toLowerCase();
-  return (
-    normalized.includes("systemctl --user unavailable") ||
-    normalized.includes("systemctl not available") ||
-    normalized.includes("not been booted with systemd") ||
-    normalized.includes("failed to connect to bus") ||
-    normalized.includes("systemd user services are required")
-  );
+  return classifySystemdUnavailableDetail(detail) !== null;
 }
 
-export function renderSystemdUnavailableHints(options: { wsl?: boolean } = {}): string[] {
+export function renderSystemdUnavailableHints(
+  options: SystemdUnavailableHintOptions = {},
+): string[] {
   if (options.wsl) {
     return [
       "WSL2 needs systemd enabled: edit /etc/wsl.conf with [boot]\\nsystemd=true",
@@ -24,6 +27,12 @@ export function renderSystemdUnavailableHints(options: { wsl?: boolean } = {}): 
   }
   return [
     "systemd user services are unavailable; install/enable systemd or run the gateway under your supervisor.",
-    `If you're in a container, run the gateway in the foreground instead of \`${formatCliCommand("openclaw gateway")}\`.`,
+    ...(resolveDaemonContainerContext(options.env) || options.kind !== "user_bus_unavailable"
+      ? []
+      : [
+          "On a headless server (SSH/no desktop session): run `sudo loginctl enable-linger $(whoami)` to persist your systemd user session across logins.",
+          "Also check that XDG_RUNTIME_DIR is set: `export XDG_RUNTIME_DIR=/run/user/$(id -u)`, then retry.",
+        ]),
+    `If you're in a container, run the gateway in the foreground instead of \`${formatCliCommand("openclaw gateway", options.env)}\`.`,
   ];
 }

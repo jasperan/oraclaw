@@ -4,6 +4,7 @@ export type OracleStorageConfig = {
   autoCapture: boolean;
   autoRecall: boolean;
   hybridSearch: boolean;
+  transcriptMirror: boolean;
   maxResults: number;
   minScore: number;
 };
@@ -11,6 +12,8 @@ export type OracleStorageConfig = {
 export const MEMORY_CATEGORIES = ["preference", "fact", "decision", "entity", "other"] as const;
 
 export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
+
+export const DEFAULT_SERVICE_URL = "http://localhost:8100";
 
 function resolveEnvVars(value: string): string {
   return value.replace(/\$\{([^}]+)\}/g, (_, envVar) => {
@@ -23,9 +26,14 @@ function resolveEnvVars(value: string): string {
 }
 
 export function parseConfig(raw: Record<string, unknown>): OracleStorageConfig {
-  const serviceUrl = typeof raw.serviceUrl === "string" ? raw.serviceUrl : "http://localhost:8100";
+  const serviceUrl =
+    typeof raw.serviceUrl === "string" && raw.serviceUrl.trim()
+      ? raw.serviceUrl.trim()
+      : process.env.ORACLAW_SERVICE_URL?.trim() || DEFAULT_SERVICE_URL;
   const serviceToken =
-    typeof raw.serviceToken === "string" ? resolveEnvVars(raw.serviceToken) : undefined;
+    typeof raw.serviceToken === "string"
+      ? resolveEnvVars(raw.serviceToken)
+      : process.env.ORACLAW_SERVICE_TOKEN?.trim() || undefined;
 
   return {
     serviceUrl,
@@ -33,6 +41,7 @@ export function parseConfig(raw: Record<string, unknown>): OracleStorageConfig {
     autoCapture: raw.autoCapture !== false,
     autoRecall: raw.autoRecall !== false,
     hybridSearch: raw.hybridSearch !== false,
+    transcriptMirror: raw.transcriptMirror !== false,
     maxResults: typeof raw.maxResults === "number" ? raw.maxResults : 6,
     minScore: typeof raw.minScore === "number" ? raw.minScore : 0.3,
   };
@@ -48,7 +57,7 @@ export const oracleConfigSchema = {
   uiHints: {
     serviceUrl: {
       label: "Service URL",
-      placeholder: "http://localhost:8100",
+      placeholder: DEFAULT_SERVICE_URL,
       help: "URL of the OracLaw Python sidecar service",
     },
     serviceToken: {
@@ -68,6 +77,10 @@ export const oracleConfigSchema = {
     hybridSearch: {
       label: "Hybrid Search",
       help: "Use hybrid keyword+vector search (vs pure vector)",
+    },
+    transcriptMirror: {
+      label: "Transcript Mirror",
+      help: "Mirror each completed agent run into ORACLAW_TRANSCRIPTS (idempotent, skips incognito sessions)",
     },
     maxResults: {
       label: "Max Results",

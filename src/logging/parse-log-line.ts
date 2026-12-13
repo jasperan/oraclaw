@@ -1,11 +1,17 @@
+import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+
 export type ParsedLogLine = {
   time?: string;
   level?: string;
   subsystem?: string;
   module?: string;
+  plugin?: string;
   message: string;
   raw: string;
 };
+type LogContext = Pick<ParsedLogLine, "subsystem" | "module" | "plugin">;
 
 function extractMessage(value: Record<string, unknown>): string {
   const parts: string[] = [];
@@ -23,27 +29,35 @@ function extractMessage(value: Record<string, unknown>): string {
   return parts.join(" ");
 }
 
-function parseMetaName(raw?: unknown): { subsystem?: string; module?: string } {
-  if (typeof raw !== "string") {
+function parseMetaName(raw?: unknown): LogContext {
+  const parsed = typeof raw === "string" ? safeParseJsonRecord(raw) : undefined;
+  if (!parsed) {
     return {};
   }
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    return {
-      subsystem: typeof parsed.subsystem === "string" ? parsed.subsystem : undefined,
-      module: typeof parsed.module === "string" ? parsed.module : undefined,
-    };
-  } catch {
-    return {};
-  }
+  return {
+    subsystem: typeof parsed.subsystem === "string" ? parsed.subsystem : undefined,
+    module: typeof parsed.module === "string" ? parsed.module : undefined,
+    plugin: typeof parsed.plugin === "string" ? parsed.plugin : undefined,
+  };
 }
 
 export function parseLogLine(raw: string): ParsedLogLine | null {
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const meta = parsed._meta as Record<string, unknown> | undefined;
-    const nameMeta = parseMetaName(meta?.name);
-    const levelRaw = typeof meta?.logLevelName === "string" ? meta.logLevelName : undefined;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) {
+      return null;
+    }
+    const meta = isRecord(parsed["_meta"]) ? parsed["_meta"] : undefined;
+    let context = parseMetaName(meta?.name);
+    if (meta?.name !== parsed["0"]) {
+      const positionalContext = parseMetaName(parsed["0"]);
+      context = {
+        subsystem: context.subsystem ?? positionalContext.subsystem,
+        module: context.module ?? positionalContext.module,
+        plugin: context.plugin ?? positionalContext.plugin,
+      };
+    }
+    const levelRaw = typeof meta?.logLevelName === "string" ? meta.logLevelName : parsed.level;
     return {
       time:
         typeof parsed.time === "string"
@@ -51,10 +65,12 @@ export function parseLogLine(raw: string): ParsedLogLine | null {
           : typeof meta?.date === "string"
             ? meta.date
             : undefined,
-      level: levelRaw ? levelRaw.toLowerCase() : undefined,
-      subsystem: nameMeta.subsystem,
-      module: nameMeta.module,
-      message: extractMessage(parsed),
+      level: normalizeOptionalLowercaseString(levelRaw),
+      subsystem:
+        context.subsystem ?? (typeof parsed.subsystem === "string" ? parsed.subsystem : undefined),
+      module: context.module,
+      plugin: context.plugin,
+      message: typeof parsed.message === "string" ? parsed.message : extractMessage(parsed),
       raw,
     };
   } catch {

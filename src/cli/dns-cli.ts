@@ -1,36 +1,68 @@
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { Command } from "commander";
-import { loadConfig } from "../config/config.js";
+import { terminalText } from "../../packages/terminal-core/src/safe-text.js";
+import {
+  getTerminalTableWidth,
+  renderTerminalSafeTable,
+} from "../../packages/terminal-core/src/table.js";
+import { theme } from "../../packages/terminal-core/src/theme.js";
+import { captureRuntimeConfigAsyncReader } from "../config/config.js";
+import { formatErrorMessage } from "../infra/errors.js";
 import { pickPrimaryTailnetIPv4, pickPrimaryTailnetIPv6 } from "../infra/tailnet.js";
-import { getWideAreaZonePath, resolveWideAreaDiscoveryDomain } from "../infra/widearea-dns.js";
+import {
+  getWideAreaZonePath,
+  normalizeWideAreaDomain,
+  replaceWideAreaZoneFile,
+  resolveWideAreaDiscoveryDomain,
+} from "../infra/widearea-dns.js";
 import { defaultRuntime } from "../runtime.js";
-import { formatDocsLink } from "../terminal/links.js";
-import { renderTable } from "../terminal/table.js";
-import { theme } from "../terminal/theme.js";
+import { throwExpectedCliError } from "./expected-cli-error.js";
+import { formatDocsHelp } from "./help-format.js";
 
-type RunOpts = { allowFailure?: boolean; inherit?: boolean };
+type RunOpts = { allowFailure?: boolean; inherit?: boolean; timeoutMs?: number };
+
+// Report a deadline kill or signal by name instead of a bare launch error or "exit unknown".
+function assertSpawnSucceeded(
+  label: string,
+  res: SpawnSyncReturns<string>,
+  opts?: Pick<RunOpts, "allowFailure" | "timeoutMs">,
+): void {
+  if (res.error) {
+    if (opts?.timeoutMs !== undefined && "code" in res.error && res.error.code === "ETIMEDOUT") {
+      throw new Error(
+        `${label} failed: timed out after ${opts.timeoutMs / 1000} seconds (signal ${res.signal ?? "SIGKILL"})`,
+        { cause: res.error },
+      );
+    }
+    throw res.error;
+  }
+  if (opts?.allowFailure || res.status === 0) {
+    return;
+  }
+  const stderr = typeof res.stderr === "string" ? res.stderr.trim() : "";
+  const reason = res.signal ? `signal ${res.signal}` : `exit ${res.status ?? "unknown"}`;
+  throw new Error(`${label} failed: ${stderr || reason}`);
+}
 
 function run(cmd: string, args: string[], opts?: RunOpts): string {
   const res = spawnSync(cmd, args, {
     encoding: "utf-8",
     stdio: opts?.inherit ? "inherit" : "pipe",
+    // Timeout stays opt-in: install/restart/sudo-write steps may legitimately run
+    // long, so only fast probes pass a deadline. SIGKILL guarantees a
+    // signal-resistant hung probe still dies at the deadline.
+    ...(opts?.timeoutMs === undefined
+      ? {}
+      : { timeout: opts.timeoutMs, killSignal: "SIGKILL" as const }),
   });
-  if (res.error) {
-    throw res.error;
-  }
-  if (!opts?.allowFailure && res.status !== 0) {
-    const errText =
-      typeof res.stderr === "string" && res.stderr.trim()
-        ? res.stderr.trim()
-        : `exit ${res.status ?? "unknown"}`;
-    throw new Error(`${cmd} ${args.join(" ")} failed: ${errText}`);
-  }
+  assertSpawnSucceeded(`${cmd} ${args.join(" ")}`, res, opts);
   return typeof res.stdout === "string" ? res.stdout : "";
 }
 
 function writeFileSudoIfNeeded(filePath: string, content: string): void {
+  // Zone/CoreDNS paths may be root-owned; fall back to sudo tee only after normal write fails.
   try {
     fs.writeFileSync(filePath, content, "utf-8");
     return;
@@ -46,12 +78,7 @@ function writeFileSudoIfNeeded(filePath: string, content: string): void {
     encoding: "utf-8",
     stdio: ["pipe", "ignore", "inherit"],
   });
-  if (res.error) {
-    throw res.error;
-  }
-  if (res.status !== 0) {
-    throw new Error(`sudo tee ${filePath} failed: exit ${res.status ?? "unknown"}`);
-  }
+  assertSpawnSucceeded(`sudo tee ${filePath}`, res);
 }
 
 function mkdirSudoIfNeeded(dirPath: string): void {
@@ -80,33 +107,11 @@ function zoneFileNeedsBootstrap(zonePath: string): boolean {
   }
 }
 
-function detectBrewPrefix(): string {
-  const out = run("brew", ["--prefix"]);
-  const prefix = out.trim();
-  if (!prefix) {
-    throw new Error("failed to resolve Homebrew prefix");
-  }
-  return prefix;
-}
-
-function ensureImportLine(corefilePath: string, importGlob: string): boolean {
-  const existing = fs.readFileSync(corefilePath, "utf-8");
-  if (existing.includes(importGlob)) {
-    return false;
-  }
-  const next = `${existing.replace(/\s*$/, "")}\n\nimport ${importGlob}\n`;
-  writeFileSudoIfNeeded(corefilePath, next);
-  return true;
-}
-
 export function registerDnsCli(program: Command) {
   const dns = program
     .command("dns")
     .description("DNS helpers for wide-area discovery (Tailscale + CoreDNS)")
-    .addHelpText(
-      "after",
-      () => `\n${theme.muted("Docs:")} ${formatDocsLink("/cli/dns", "docs.openclaw.ai/cli/dns")}\n`,
-    );
+    .addHelpText("after", () => formatDocsHelp("/cli/dns"));
 
   dns
     .command("setup")
@@ -120,23 +125,31 @@ export function registerDnsCli(program: Command) {
       false,
     )
     .action(async (opts) => {
-      const cfg = loadConfig();
+      const cfg = await captureRuntimeConfigAsyncReader()();
       const tailnetIPv4 = pickPrimaryTailnetIPv4();
       const tailnetIPv6 = pickPrimaryTailnetIPv6();
-      const wideAreaDomain = resolveWideAreaDiscoveryDomain({
-        configDomain: (opts.domain as string | undefined) ?? cfg.discovery?.wideArea?.domain,
-      });
+      const explicitDomain = (opts.domain as string | undefined) ?? cfg.discovery?.wideArea?.domain;
+      if (explicitDomain) {
+        // Throw on invalid CLI/config input before resolveWideAreaDiscoveryDomain
+        // silently swallows the validation error and falls back to env.
+        try {
+          normalizeWideAreaDomain(explicitDomain);
+        } catch (err) {
+          throwExpectedCliError(formatErrorMessage(err));
+        }
+      }
+      const wideAreaDomain = resolveWideAreaDiscoveryDomain({ configDomain: explicitDomain });
       if (!wideAreaDomain) {
-        throw new Error(
+        throwExpectedCliError(
           "No wide-area domain configured. Set discovery.wideArea.domain or pass --domain.",
         );
       }
       const zonePath = getWideAreaZonePath(wideAreaDomain);
 
-      const tableWidth = Math.max(60, (process.stdout.columns ?? 120) - 1);
+      const tableWidth = getTerminalTableWidth();
       defaultRuntime.log(theme.heading("DNS setup"));
       defaultRuntime.log(
-        renderTable({
+        renderTerminalSafeTable({
           width: tableWidth,
           columns: [
             { key: "Key", header: "Key", minWidth: 18 },
@@ -153,24 +166,26 @@ export function registerDnsCli(program: Command) {
         }).trimEnd(),
       );
       defaultRuntime.log("");
-      defaultRuntime.log(theme.heading("Recommended ~/.openclaw/openclaw.json:"));
       defaultRuntime.log(
-        JSON.stringify(
-          {
-            gateway: { bind: "auto" },
-            discovery: { wideArea: { enabled: true, domain: wideAreaDomain } },
-          },
-          null,
-          2,
+        theme.heading(
+          "Recommended config ($OPENCLAW_CONFIG_PATH, default ~/.openclaw/openclaw.json):",
         ),
       );
+      defaultRuntime.writeJson({
+        gateway: { bind: "auto" },
+        discovery: { wideArea: { domain: wideAreaDomain } },
+      });
       defaultRuntime.log("");
       defaultRuntime.log(theme.heading("Tailscale admin (DNS → Nameservers):"));
       defaultRuntime.log(
-        theme.muted(`- Add nameserver: ${tailnetIPv4 ?? "<this machine's tailnet IPv4>"}`),
+        theme.muted(
+          terminalText`- Add nameserver: ${tailnetIPv4 ?? "<this machine's tailnet IPv4>"}`,
+        ),
       );
       defaultRuntime.log(
-        theme.muted(`- Restrict to domain (Split DNS): ${wideAreaDomain.replace(/\.$/, "")}`),
+        theme.muted(
+          terminalText`- Restrict to domain (Split DNS): ${wideAreaDomain.replace(/\.$/, "")}`,
+        ),
       );
 
       if (!opts.apply) {
@@ -180,13 +195,20 @@ export function registerDnsCli(program: Command) {
       }
 
       if (process.platform !== "darwin") {
-        throw new Error("dns setup is currently supported on macOS only");
+        throwExpectedCliError("dns setup is currently supported on macOS only");
       }
       if (!tailnetIPv4 && !tailnetIPv6) {
-        throw new Error("no tailnet IP detected; ensure Tailscale is running on this machine");
+        throwExpectedCliError(
+          "no tailnet IP detected; check that Tailscale is running on this machine",
+        );
       }
 
-      const prefix = detectBrewPrefix();
+      // A hung brew shim can block setup indefinitely; bound only this fast probe.
+      const out = run("brew", ["--prefix"], { timeoutMs: 15_000 });
+      const prefix = out.trim();
+      if (!prefix) {
+        throw new Error("failed to resolve Homebrew prefix");
+      }
       const etcDir = path.join(prefix, "etc", "coredns");
       const corefilePath = path.join(etcDir, "Corefile");
       const confDir = path.join(etcDir, "conf.d");
@@ -204,7 +226,11 @@ export function registerDnsCli(program: Command) {
       if (!fs.existsSync(corefilePath)) {
         writeFileSudoIfNeeded(corefilePath, `import ${importGlob}\n`);
       } else {
-        ensureImportLine(corefilePath, importGlob);
+        const existing = fs.readFileSync(corefilePath, "utf-8");
+        if (!existing.includes(importGlob)) {
+          const next = `${existing.replace(/\s*$/, "")}\n\nimport ${importGlob}\n`;
+          writeFileSudoIfNeeded(corefilePath, next);
+        }
       }
 
       const bindArgs = [tailnetIPv4, tailnetIPv6].filter((v): v is string => Boolean(v?.trim()));
@@ -223,7 +249,6 @@ export function registerDnsCli(program: Command) {
       writeFileSudoIfNeeded(serverPath, server);
 
       // Ensure the gateway can write its zone file path.
-      await fs.promises.mkdir(path.dirname(zonePath), { recursive: true });
       if (zoneFileNeedsBootstrap(zonePath)) {
         const y = new Date().getUTCFullYear();
         const m = String(new Date().getUTCMonth() + 1).padStart(2, "0");
@@ -241,7 +266,7 @@ export function registerDnsCli(program: Command) {
           ``,
         ].filter((line): line is string => Boolean(line));
 
-        fs.writeFileSync(zonePath, zoneLines.join("\n"), "utf-8");
+        await replaceWideAreaZoneFile(zonePath, zoneLines.join("\n"));
       }
 
       defaultRuntime.log("");
@@ -250,11 +275,11 @@ export function registerDnsCli(program: Command) {
         inherit: true,
       });
 
-      if (cfg.discovery?.wideArea?.enabled !== true) {
+      if (!cfg.discovery?.wideArea?.domain?.trim()) {
         defaultRuntime.log("");
         defaultRuntime.log(
           theme.muted(
-            "Note: enable discovery.wideArea.enabled in ~/.openclaw/openclaw.json on the gateway and restart the gateway so it writes the DNS-SD zone.",
+            "Note: set discovery.wideArea.domain in the active OpenClaw config ($OPENCLAW_CONFIG_PATH, default ~/.openclaw/openclaw.json) on the gateway and restart the gateway so it writes the DNS-SD zone.",
           ),
         );
       }

@@ -1,135 +1,88 @@
-import { setCliSessionId } from "../../agents/cli-session.js";
-import {
-  deriveSessionTotalTokens,
-  hasNonzeroUsage,
-  type NormalizedUsage,
-} from "../../agents/usage.js";
-import {
-  type SessionSystemPromptReport,
-  type SessionEntry,
-  updateSessionStoreEntry,
-} from "../../config/sessions.js";
-import { logVerbose } from "../../globals.js";
+import { asNonNegativeFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import type { ModelRef } from "../../agents/model-ref-shared.js";
+import { hasBillableUsage, hasNonzeroUsage, type NormalizedUsage } from "../../agents/usage.js";
+import type { SessionEntryUsageUpdate } from "../../config/sessions/session-entry-usage.js";
+import type { SessionEntry, SessionSystemPromptReport } from "../../config/sessions/types.js";
 
-function applyCliSessionIdToSessionPatch(
-  params: {
-    providerUsed?: string;
-    cliSessionId?: string;
-  },
-  entry: SessionEntry,
-  patch: Partial<SessionEntry>,
-): Partial<SessionEntry> {
-  const cliProvider = params.providerUsed ?? entry.modelProvider;
-  if (params.cliSessionId && cliProvider) {
-    const nextEntry = { ...entry, ...patch };
-    setCliSessionId(nextEntry, cliProvider, params.cliSessionId);
-    return {
-      ...patch,
-      cliSessionIds: nextEntry.cliSessionIds,
-      claudeCliSessionId: nextEntry.claudeCliSessionId,
-    };
-  }
-  return patch;
-}
-
-export async function persistSessionUsageUpdate(params: {
-  storePath?: string;
-  sessionKey?: string;
+type SessionUsageUpdateParams = {
+  estimatedCostUsd?: number;
   usage?: NormalizedUsage;
   /**
-   * Usage from the last individual API call (not accumulated). When provided,
-   * this is used for `totalTokens` instead of the accumulated `usage` so that
-   * context-window utilization reflects the actual current context size rather
-   * than the sum of input tokens across all API calls in the run.
+   * Usage from the last individual API call (not accumulated). Supplies context
+   * only when no chronology-qualified currentContextSnapshot was observed.
    */
   lastCallUsage?: NormalizedUsage;
+  promptCacheExpiresAt?: number;
   modelUsed?: string;
   providerUsed?: string;
+  /** Session selection can differ from the response model used for billing. */
+  runtimeModelSelection?: ModelRef;
+  agentHarnessId?: string;
   contextTokensUsed?: number;
+  contextTokensSource?: SessionEntry["contextTokensSource"];
+  contextBudgetStatus?: SessionEntry["contextBudgetStatus"];
   promptTokens?: number;
   systemPromptReport?: SessionSystemPromptReport;
-  cliSessionId?: string;
-  logLabel?: string;
-}): Promise<void> {
-  const { storePath, sessionKey } = params;
-  if (!storePath || !sessionKey) {
-    return;
-  }
+  /** Presence overrides usage inference; undefined tokens explicitly mean current context is unknown. */
+  currentContextSnapshot?: { tokens: number | undefined };
+  preserveFreshTotalTokensOnStaleUsage?: boolean;
+  preserveRuntimeModel?: boolean;
+  preserveUserFacingSessionModelState?: boolean;
+};
 
-  const label = params.logLabel ? `${params.logLabel} ` : "";
+/** Prepare usage facts without choosing a persistence envelope. */
+export function prepareSessionUsageUpdate(params: SessionUsageUpdateParams) {
+  const modelSelection = params.runtimeModelSelection ?? {
+    provider: params.providerUsed,
+    model: params.modelUsed,
+  };
   const hasUsage = hasNonzeroUsage(params.usage);
+  const hasBilling = hasBillableUsage(params.usage);
   const hasPromptTokens =
-    typeof params.promptTokens === "number" &&
+    params.promptTokens !== undefined &&
     Number.isFinite(params.promptTokens) &&
     params.promptTokens > 0;
-  const hasFreshContextSnapshot = Boolean(params.lastCallUsage) || hasPromptTokens;
+  const hasUsableLastCallUsage =
+    Boolean(params.lastCallUsage) && params.lastCallUsage?.contextUsage?.state !== "unavailable";
+  const hasFreshContextSnapshot = hasUsableLastCallUsage || hasPromptTokens;
+  const hasCurrentContextSnapshot = params.currentContextSnapshot !== undefined;
 
-  if (hasUsage || hasFreshContextSnapshot) {
-    try {
-      await updateSessionStoreEntry({
-        storePath,
-        sessionKey,
-        update: async (entry) => {
-          const resolvedContextTokens = params.contextTokensUsed ?? entry.contextTokens;
-          // Use last-call usage for totalTokens when available. The accumulated
-          // `usage.input` sums input tokens from every API call in the run
-          // (tool-use loops, compaction retries), overstating actual context.
-          // `lastCallUsage` reflects only the final API call — the true context.
-          const usageForContext = params.lastCallUsage ?? (hasUsage ? params.usage : undefined);
-          const totalTokens = hasFreshContextSnapshot
-            ? deriveSessionTotalTokens({
-                usage: usageForContext,
-                contextTokens: resolvedContextTokens,
-                promptTokens: params.promptTokens,
-              })
-            : undefined;
-          const patch: Partial<SessionEntry> = {
-            modelProvider: params.providerUsed ?? entry.modelProvider,
-            model: params.modelUsed ?? entry.model,
-            contextTokens: resolvedContextTokens,
-            systemPromptReport: params.systemPromptReport ?? entry.systemPromptReport,
-            updatedAt: Date.now(),
-          };
-          if (hasUsage) {
-            patch.inputTokens = params.usage?.input ?? 0;
-            patch.outputTokens = params.usage?.output ?? 0;
-            // Cache counters should reflect the latest context snapshot when
-            // available, not accumulated per-call totals across a whole run.
-            const cacheUsage = params.lastCallUsage ?? params.usage;
-            patch.cacheRead = cacheUsage?.cacheRead ?? 0;
-            patch.cacheWrite = cacheUsage?.cacheWrite ?? 0;
-          }
-          // Missing a last-call snapshot (and promptTokens fallback) means
-          // context utilization is stale/unknown.
-          patch.totalTokens = totalTokens;
-          patch.totalTokensFresh = typeof totalTokens === "number";
-          return applyCliSessionIdToSessionPatch(params, entry, patch);
-        },
-      });
-    } catch (err) {
-      logVerbose(`failed to persist ${label}usage update: ${String(err)}`);
-    }
-    return;
+  // A monetary-only update must not invalidate the existing context observation.
+  const hasContextUpdate =
+    params.usage?.usageReport?.state === "unavailable" ||
+    hasUsage ||
+    hasFreshContextSnapshot ||
+    hasCurrentContextSnapshot ||
+    Boolean(modelSelection.model || params.contextTokensUsed);
+  if (!hasBilling && !hasContextUpdate) {
+    return undefined;
   }
-
-  if (params.modelUsed || params.contextTokensUsed) {
-    try {
-      await updateSessionStoreEntry({
-        storePath,
-        sessionKey,
-        update: async (entry) => {
-          const patch: Partial<SessionEntry> = {
-            modelProvider: params.providerUsed ?? entry.modelProvider,
-            model: params.modelUsed ?? entry.model,
-            contextTokens: params.contextTokensUsed ?? entry.contextTokens,
-            systemPromptReport: params.systemPromptReport ?? entry.systemPromptReport,
-            updatedAt: Date.now(),
-          };
-          return applyCliSessionIdToSessionPatch(params, entry, patch);
-        },
-      });
-    } catch (err) {
-      logVerbose(`failed to persist ${label}model/context update: ${String(err)}`);
-    }
-  }
+  const preserveUserFacingRunState = params.preserveUserFacingSessionModelState === true;
+  const currentContextTokens = asNonNegativeFiniteNumber(params.currentContextSnapshot?.tokens);
+  const update: SessionEntryUsageUpdate = {
+    usage: params.usage,
+    estimatedCostUsd:
+      preserveUserFacingRunState || !hasBilling
+        ? undefined
+        : asNonNegativeFiniteNumber(params.estimatedCostUsd),
+    lastCallUsage: params.lastCallUsage,
+    promptCacheExpiresAt: params.promptCacheExpiresAt,
+    modelSelection,
+    agentHarnessId: normalizeOptionalString(params.agentHarnessId),
+    contextTokensUsed: params.contextTokensUsed,
+    contextTokensSource: params.contextTokensSource,
+    contextBudgetStatus: params.contextBudgetStatus,
+    systemPromptReport: params.systemPromptReport,
+    promptTokens: params.promptTokens,
+    currentContextTokens:
+      currentContextTokens === undefined ? undefined : Math.floor(currentContextTokens),
+    hasContextUpdate,
+    hasFreshContextSnapshot,
+    hasCurrentContextSnapshot,
+    preserveSessionModelState: params.preserveRuntimeModel === true || preserveUserFacingRunState,
+    preserveUserFacingRunState,
+    preserveFreshTotalTokensOnStaleUsage: params.preserveFreshTotalTokensOnStaleUsage,
+  };
+  return update;
 }

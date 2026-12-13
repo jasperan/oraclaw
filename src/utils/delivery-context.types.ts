@@ -1,0 +1,16 @@
+import type { ChannelRouteTargetInput } from "../plugin-sdk/channel-route.js";
+
+export type DeliveryContext = Pick<
+  ChannelRouteTargetInput,
+  "accountId" | "channel" | "threadId" | "to"
+> & {
+  channel?: string;
+  to?: string;
+  accountId?: string;
+  threadId?: string | number;
+  deliveryIntent?: {
+    id: string;
+    kind: "outbound_queue";
+    queuePolicy?: "required" | "best_effort";
+  };
+};

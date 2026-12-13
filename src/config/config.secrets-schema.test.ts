@@ -1,24 +1,45 @@
 import { describe, expect, it } from "vitest";
+import { INVALID_EXEC_SECRET_REF_IDS } from "../test-utils/secret-ref-test-vectors.js";
 import { validateConfigObjectRaw } from "./validation.js";
 
-function validateOpenAiApiKeyRef(apiKey: unknown) {
-  return validateConfigObjectRaw({
-    models: {
-      providers: {
-        openai: {
-          baseUrl: "https://api.openai.com/v1",
-          apiKey,
-          models: [{ id: "gpt-5", name: "gpt-5" }],
-        },
-      },
-    },
-  });
+const provider = (fields: Record<string, unknown>) => ({
+  baseUrl: "https://api.openai.com/v1",
+  models: [{ id: "gpt-5", name: "gpt-5" }],
+  ...fields,
+});
+const validateProvider = (fields: Record<string, unknown>) =>
+  validateConfigObjectRaw({ models: { providers: { openai: provider(fields) } } });
+const validateOpenAiApiKeyRef = (apiKey: unknown) => validateProvider({ apiKey });
+const validateGithub = (github: Record<string, unknown>) =>
+  validateConfigObjectRaw({ tools: { github } });
+const secretRef = (source: string, id: string, providerId = "default") => ({
+  source,
+  provider: providerId,
+  id,
+});
+
+function expectInvalidApiKey(apiKey: unknown, message: string) {
+  const result = validateOpenAiApiKeyRef(apiKey);
+  expect(result.ok).toBe(false);
+  if (!result.ok) {
+    expect(
+      result.issues.some(
+        (issue) =>
+          issue.path.includes("models.providers.openai.apiKey") && issue.message.includes(message),
+      ),
+    ).toBe(true);
+  }
 }
 
 describe("config secret refs schema", () => {
   it("accepts top-level secrets sources and model apiKey refs", () => {
     const result = validateConfigObjectRaw({
       secrets: {
+        egressProxy: {
+          enabled: true,
+          allowedHosts: ["api.example.com"],
+          bypassHosts: ["pinned.example.com"],
+        },
         providers: {
           default: { source: "env" },
           filemain: {
@@ -31,146 +52,96 @@ describe("config secret refs schema", () => {
             source: "exec",
             command: "/usr/local/bin/openclaw-secret-resolver",
             args: ["resolve"],
-            allowSymlinkCommand: true,
           },
+          store: { source: "store" },
         },
+        defaults: { store: "store" },
       },
       models: {
         providers: {
-          openai: {
-            baseUrl: "https://api.openai.com/v1",
-            apiKey: { source: "env", provider: "default", id: "OPENAI_API_KEY" },
-            models: [{ id: "gpt-5", name: "gpt-5" }],
-          },
+          openai: provider({ apiKey: secretRef("env", "OPENAI_API_KEY") }),
+          stored: provider({
+            baseUrl: "https://stored.example.test/v1",
+            apiKey: secretRef("store", "STORED_API_KEY", "store"),
+            models: [{ id: "fixture", name: "fixture" }],
+          }),
         },
       },
     });
 
     expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.config.secrets?.egressProxy).toEqual({
+        enabled: true,
+        allowedHosts: ["api.example.com"],
+        bypassHosts: ["pinned.example.com"],
+      });
+    }
   });
 
-  it("accepts openai-codex-responses as a model api value", () => {
+  it.each(["allowedHosts", "bypassHosts"])("rejects wildcard secret egress %s", (field) => {
     const result = validateConfigObjectRaw({
-      models: {
-        providers: {
-          "openai-codex": {
-            baseUrl: "https://chatgpt.com/backend-api",
-            api: "openai-codex-responses",
-            models: [{ id: "gpt-5.3-codex", name: "gpt-5.3-codex" }],
-          },
-        },
-      },
+      secrets: { egressProxy: { enabled: false, [field]: ["*.example.com"] } },
     });
 
-    expect(result.ok).toBe(true);
+    expect(result.ok).toBe(false);
   });
 
-  it("accepts googlechat serviceAccount refs", () => {
-    const result = validateConfigObjectRaw({
-      channels: {
-        googlechat: {
-          serviceAccountRef: {
-            source: "file",
-            provider: "filemain",
-            id: "/channels/googlechat/serviceAccount",
-          },
-        },
-      },
-    });
-
-    expect(result.ok).toBe(true);
+  it("rejects store refs outside the env-name grammar", () => {
+    expect(validateOpenAiApiKeyRef(secretRef("store", "lowercase")).ok).toBe(false);
   });
 
-  it("accepts skills entry apiKey refs", () => {
-    const result = validateConfigObjectRaw({
-      skills: {
-        entries: {
-          "review-pr": {
-            enabled: true,
-            apiKey: { source: "env", provider: "default", id: "SKILL_REVIEW_PR_API_KEY" },
-          },
+  it("accepts a preview SecretRef while keeping GitHub tool identity secret-free", () => {
+    expect(
+      validateConfigObjectRaw({
+        gateway: {
+          controlUi: { github: { token: secretRef("store", "CONTROL_UI_GITHUB") } },
         },
-      },
-    });
+        tools: { github: { profileId: "ghp_77777777777777777777777777777777" } },
+      }).ok,
+    ).toBe(true);
 
-    expect(result.ok).toBe(true);
+    expect(
+      validateGithub({
+        profileId: "ghp_88888888888888888888888888888888",
+        token: secretRef("store", "AGENT_GITHUB"),
+      }).ok,
+    ).toBe(false);
+    expect(validateGithub({ profileId: "../../native" }).ok).toBe(false);
+    expect(validateGithub({}).ok).toBe(false);
   });
 
-  it('accepts file refs with id "value" for singleValue mode providers', () => {
-    const result = validateConfigObjectRaw({
-      secrets: {
-        providers: {
-          rawfile: {
-            source: "file",
-            path: "~/.openclaw/token.txt",
-            mode: "singleValue",
-          },
-        },
+  it("rejects model provider request proxy url secret refs", () => {
+    const result = validateProvider({
+      request: {
+        proxy: { mode: "explicit-proxy", url: secretRef("env", "PROVIDER_PROXY_URL") },
       },
-      models: {
-        providers: {
-          openai: {
-            baseUrl: "https://api.openai.com/v1",
-            apiKey: { source: "file", provider: "rawfile", id: "value" },
-            models: [{ id: "gpt-5", name: "gpt-5" }],
-          },
-        },
-      },
-    });
-
-    expect(result.ok).toBe(true);
-  });
-
-  it("rejects invalid secret ref id", () => {
-    const result = validateOpenAiApiKeyRef({
-      source: "env",
-      provider: "default",
-      id: "bad id with spaces",
     });
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(
-        result.issues.some((issue) => issue.path.includes("models.providers.openai.apiKey")),
+        result.issues.some((issue) => issue.path.includes("models.providers.openai.request.proxy")),
       ).toBe(true);
     }
   });
 
-  it("rejects env refs that are not env var names", () => {
-    const result = validateOpenAiApiKeyRef({
-      source: "env",
-      provider: "default",
-      id: "/providers/openai/apiKey",
-    });
-
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(
-        result.issues.some(
-          (issue) =>
-            issue.path.includes("models.providers.openai.apiKey") &&
-            issue.message.includes("Env secret reference id"),
-        ),
-      ).toBe(true);
-    }
+  it.each([
+    ["env", "/providers/openai/apiKey", "Env secret reference id"],
+    ["file", "providers/openai/apiKey", "absolute JSON pointer"],
+  ])("rejects malformed %s references", (source, id, message) => {
+    expectInvalidApiKey(secretRef(source, id), message);
   });
 
-  it("rejects file refs that are not absolute JSON pointers", () => {
-    const result = validateOpenAiApiKeyRef({
-      source: "file",
-      provider: "default",
-      id: "providers/openai/apiKey",
-    });
-
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(
-        result.issues.some(
-          (issue) =>
-            issue.path.includes("models.providers.openai.apiKey") &&
-            issue.message.includes("absolute JSON pointer"),
-        ),
-      ).toBe(true);
+  it("rejects invalid exec secret reference ids", () => {
+    for (const id of INVALID_EXEC_SECRET_REF_IDS) {
+      const result = validateOpenAiApiKeyRef(secretRef("exec", id, "vault"));
+      expect(result.ok, `expected invalid exec ref id: ${id}`).toBe(false);
+      if (!result.ok) {
+        expect(
+          result.issues.some((issue) => issue.path.includes("models.providers.openai.apiKey")),
+        ).toBe(true);
+      }
     }
   });
 });

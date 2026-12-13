@@ -1,60 +1,74 @@
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { resolveAgentDir } from "../../agents/agent-scope.js";
+import { prepareAuthProfileProvider } from "../../agents/auth-profiles/store-runtime.js";
+import { resolveExecDefaultsAsync } from "../../agents/exec-defaults.js";
 import {
-  resolveAgentConfig,
-  resolveAgentDir,
-  resolveSessionAgentId,
-} from "../../agents/agent-scope.js";
-import { resolveSandboxRuntimeStatus } from "../../agents/sandbox.js";
-import type { OpenClawConfig } from "../../config/config.js";
-import { type SessionEntry, updateSessionStore } from "../../config/sessions.js";
-import type { ExecAsk, ExecHost, ExecSecurity } from "../../infra/exec-approvals.js";
+  formatFastModeCommandOptions,
+  formatFastModeCurrentStatus,
+  formatFastModeValue,
+  resolveFastModeState,
+} from "../../agents/fast-mode.js";
+import { NO_MODEL_CONFIGURED_MESSAGE } from "../../agents/model-selection-config.js";
+import { resolveAgentHarnessOperatorPolicyError } from "../../agents/operator-access-program.js";
+import { resolveSandboxRuntimeStatusAsync } from "../../agents/sandbox/runtime-status.js";
+import { resolveSessionSpeedModelRef } from "../../agents/session-model-ref.js";
+import { persistStickyModelSelectionBestEffort } from "../../agents/sticky-model-selection.js";
+import { resolveEffectiveAgentRuntime } from "../../agents/thinking-runtime.js";
+import { resolveCollapsedSessionAuthPinSource } from "../../config/sessions/auth-profile-override-provenance.js";
+import { triggerSessionPatchHook } from "../../gateway/session-patch-hooks.js";
+import { resolveSystemEventQueueKey } from "../../infra/system-event-ownership.js";
 import { enqueueSystemEvent } from "../../infra/system-events.js";
-import { applyVerboseOverride } from "../../sessions/level-overrides.js";
-import { applyModelOverrideToSessionEntry } from "../../sessions/model-overrides.js";
-import { formatThinkingLevels, formatXHighModelHint, supportsXHighThinking } from "../thinking.js";
+import { prefixSystemMessage } from "../../infra/system-message.js";
+import { applyModelOverrideWithAuthProfileCompatibility } from "../../sessions/auth-profile-preservation.js";
+import {
+  isModelSelectionLocked,
+  MODEL_SELECTION_LOCKED_MESSAGE,
+} from "../../sessions/model-overrides.js";
+import { emitSessionLifecycleEvent } from "../../sessions/session-lifecycle-events.js";
+import { readSessionInputProfileId } from "../../sessions/session-participant-input.js";
+import { formatFastModeConfirmation } from "../../shared/fast-mode.js";
+import { sameModelRoute } from "../../shared/model-key.js";
+import {
+  formatThinkingLevels,
+  isThinkingLevelSupported,
+  resolveSupportedThinkingLevel,
+} from "../thinking.js";
 import type { ReplyPayload } from "../types.js";
 import {
-  maybeHandleModelDirectiveInfo,
-  resolveModelSelectionFromDirective,
-} from "./directive-handling.model.js";
+  maybeHandleUnexpectedDirectiveArguments,
+  resolveInvalidExecDirectiveMessage,
+} from "./directive-handling.arguments.js";
+import { applyModelRuntimeDirective } from "./directive-handling.model-runtime.js";
+import { resolveModelSelectionFromDirective } from "./directive-handling.model-selection.js";
+import { maybeHandleModelDirectiveInfo } from "./directive-handling.model.js";
 import type { HandleDirectiveOnlyParams } from "./directive-handling.params.js";
 import { maybeHandleQueueDirective } from "./directive-handling.queue-validation.js";
 import {
-  formatDirectiveAck,
-  formatElevatedRuntimeHint,
+  acknowledgeIgnoredSessionDirective,
+  applySessionDirectiveFields,
+  canPersistSessionDirectiveDefaults,
+  DIRECTIVE_ACK_MESSAGES,
+  type IgnoredSessionDirectiveFlag,
+  formatElevatedEvent,
   formatElevatedUnavailableText,
-  enqueueModeSwitchEvents,
+  formatModelSelectionScopeAck,
+  persistSessionDirectiveSnapshot,
+  resolveDirectiveTouchedSessionFields,
   withOptions,
 } from "./directive-handling.shared.js";
-import type { ElevatedLevel, ReasoningLevel, ThinkLevel } from "./directives.js";
+import {
+  findSelectedCatalogEntry,
+  prepareModelSelectionRuntime,
+} from "./model-runtime-normalization.js";
+import { refreshQueuedFollowupSession } from "./queue.js";
 
-function resolveExecDefaults(params: {
-  cfg: OpenClawConfig;
-  sessionEntry?: SessionEntry;
-  agentId?: string;
-}): { host: ExecHost; security: ExecSecurity; ask: ExecAsk; node?: string } {
-  const globalExec = params.cfg.tools?.exec;
-  const agentExec = params.agentId
-    ? resolveAgentConfig(params.cfg, params.agentId)?.tools?.exec
-    : undefined;
-  return {
-    host:
-      (params.sessionEntry?.execHost as ExecHost | undefined) ??
-      (agentExec?.host as ExecHost | undefined) ??
-      (globalExec?.host as ExecHost | undefined) ??
-      "sandbox",
-    security:
-      (params.sessionEntry?.execSecurity as ExecSecurity | undefined) ??
-      (agentExec?.security as ExecSecurity | undefined) ??
-      (globalExec?.security as ExecSecurity | undefined) ??
-      "deny",
-    ask:
-      (params.sessionEntry?.execAsk as ExecAsk | undefined) ??
-      (agentExec?.ask as ExecAsk | undefined) ??
-      (globalExec?.ask as ExecAsk | undefined) ??
-      "on-miss",
-    node: params.sessionEntry?.execNode ?? agentExec?.node ?? globalExec?.node,
-  };
-}
+const LEVEL_QUERY_OPTIONS = {
+  Verbose: ["off, on, full", "on, full, off"],
+  Trace: ["off, on, raw", "on, off, raw"],
+  Reasoning: ["on, off, stream", "on, off, stream"],
+} as const;
+
+const ELEVATED_RUNTIME_HINT = prefixSystemMessage("Runtime is direct; sandboxing does not apply.");
 
 export async function handleDirectiveOnly(
   params: HandleDirectiveOnlyParams,
@@ -72,47 +86,84 @@ export async function handleDirectiveOnly(
     aliasIndex,
     allowedModelKeys,
     allowedModelCatalog,
-    resetModelOverride,
     provider,
     model,
-    initialModelLabel,
     formatModelSwitchEvent,
     currentThinkLevel,
+    currentFastMode,
     currentVerboseLevel,
     currentReasoningLevel,
     currentElevatedLevel,
   } = params;
-  const activeAgentId = resolveSessionAgentId({
-    sessionKey: params.sessionKey,
-    config: params.cfg,
-  });
+  const allowPrivilegedPersistence = canPersistSessionDirectiveDefaults(params);
+  const rejectModelTransaction = (errorText: string): ReplyPayload => {
+    params.onRejection?.();
+    if (params.persistenceState) {
+      params.persistenceState.outcome = { kind: "rejected", errorText };
+    }
+    return { text: errorText, isError: true };
+  };
+  const acknowledgeIgnoredDirective = (
+    reply: ReplyPayload | string,
+    ignoredDirective: IgnoredSessionDirectiveFlag,
+  ) =>
+    acknowledgeIgnoredSessionDirective({
+      reply: typeof reply === "string" ? { text: reply } : reply,
+      directives,
+      ignoredDirective,
+      persistenceState: params.persistenceState,
+      applyRemainingDirectives: (remainingDirectives) =>
+        handleDirectiveOnly({ ...params, directives: remainingDirectives }),
+    });
+  const acknowledgeLevel = (name: keyof typeof LEVEL_QUERY_OPTIONS, currentLevel?: string) => {
+    const [validLevels, options] = LEVEL_QUERY_OPTIONS[name];
+    const rawLevel = directives[`raw${name}Level`];
+    return acknowledgeIgnoredDirective(
+      rawLevel
+        ? `Unrecognized ${name.toLowerCase()} level "${rawLevel}". Valid levels: ${validLevels}.`
+        : withOptions(`Current ${name.toLowerCase()} level: ${currentLevel ?? "off"}.`, options),
+      `has${name}Directive`,
+    );
+  };
+  const delegatedTraceAllowed = (params.gatewayClientScopes ?? []).includes("operator.admin");
+  if (directives.hasTraceDirective && !params.senderIsOwner && !delegatedTraceAllowed) {
+    return acknowledgeIgnoredDirective(
+      "❌ /trace is restricted to owners and gateway clients with operator.admin scope.",
+      "hasTraceDirective",
+    );
+  }
+  const activeAgentId = params.agentId;
   const agentDir = resolveAgentDir(params.cfg, activeAgentId);
-  const runtimeIsSandboxed = resolveSandboxRuntimeStatus({
+  const { runtimePolicySessionKey } = params;
+  const sandboxRuntime = await resolveSandboxRuntimeStatusAsync({
     cfg: params.cfg,
-    sessionKey: params.sessionKey,
-  }).sandboxed;
+    agentId: activeAgentId,
+    sessionKey,
+    classificationSessionKey: runtimePolicySessionKey,
+    ...(runtimePolicySessionKey === sessionKey
+      ? { preparedSessionEntry: params.sessionEntry ?? null }
+      : {}),
+  });
+  const runtimeIsSandboxed = sandboxRuntime.sandboxed;
   const shouldHintDirectRuntime = directives.hasElevatedDirective && !runtimeIsSandboxed;
-
+  let thinkingCatalog = params.thinkingCatalog?.length
+    ? params.thinkingCatalog
+    : allowedModelCatalog.length > 0
+      ? allowedModelCatalog
+      : undefined;
   const modelInfo = await maybeHandleModelDirectiveInfo({
-    directives,
-    cfg: params.cfg,
+    ...params,
     agentDir,
     activeAgentId,
-    provider,
-    model,
-    defaultProvider,
-    defaultModel,
-    aliasIndex,
-    allowedModelCatalog,
-    resetModelOverride,
-    surface: params.surface,
-    sessionEntry,
+    currentThinkLevel: currentThinkLevel ?? "off",
+    thinkingCatalog,
+    runtimePolicySessionKey,
   });
   if (modelInfo) {
-    return modelInfo;
+    return acknowledgeIgnoredDirective(modelInfo, "hasModelDirective");
   }
 
-  const modelResolution = resolveModelSelectionFromDirective({
+  const modelResolution = await resolveModelSelectionFromDirective({
     directives,
     cfg: params.cfg,
     agentDir,
@@ -120,348 +171,514 @@ export async function handleDirectiveOnly(
     defaultModel,
     aliasIndex,
     allowedModelKeys,
-    allowedModelCatalog,
-    provider,
+    agentId: activeAgentId,
+    modelPolicy: params.modelPolicy,
+    operatorAuthority: params.operatorAuthority,
+    requesterProfileId: params.ctx ? readSessionInputProfileId(params.ctx) : undefined,
   });
   if (modelResolution.errorText) {
-    return { text: modelResolution.errorText };
+    return rejectModelTransaction(modelResolution.errorText);
   }
-  const modelSelection = modelResolution.modelSelection;
-  const profileOverride = modelResolution.profileOverride;
+  const { modelSelection, profileOverride } = modelResolution;
+  if (modelSelection && isModelSelectionLocked(sessionEntry)) {
+    return rejectModelTransaction(MODEL_SELECTION_LOCKED_MESSAGE);
+  }
 
   const resolvedProvider = modelSelection?.provider ?? provider;
   const resolvedModel = modelSelection?.model ?? model;
+  // Thinking and fast mode are capabilities of a model; the other session settings apply without one.
+  if (!resolvedModel && (directives.hasThinkDirective || directives.hasFastDirective)) {
+    return rejectModelTransaction(NO_MODEL_CONFIGURED_MESSAGE);
+  }
+  const preparedModel = modelSelection
+    ? await prepareModelSelectionRuntime({
+        cfg: params.cfg,
+        agentId: activeAgentId,
+        workspaceDir: params.workspaceDir,
+        provider: modelSelection.provider,
+        previousProvider: provider,
+        model: modelSelection.model,
+        catalog: thinkingCatalog ?? [],
+        rawRuntime: directives.rawModelRuntime,
+        sessionEntry,
+        profileOverride,
+      })
+    : undefined;
+  if (preparedModel?.status === "rejected") {
+    return rejectModelTransaction(preparedModel.message);
+  }
+  thinkingCatalog = preparedModel?.catalog ?? thinkingCatalog;
+  const modelRuntimeResolution = preparedModel?.runtime ?? { kind: "unchanged" as const };
+  const validateSelection = () =>
+    modelResolution.validateModelSelection?.() ??
+    resolveAgentHarnessOperatorPolicyError(preparedModel?.harness, params.operatorAuthority) ??
+    preparedModel?.validateRuntimeSelection?.();
+  const prospectiveSessionEntry = { ...sessionEntry };
+  applyModelRuntimeDirective(prospectiveSessionEntry, modelRuntimeResolution);
+  const selectedCatalogEntry = resolvedModel
+    ? findSelectedCatalogEntry({
+        catalog: thinkingCatalog,
+        provider: resolvedProvider,
+        model: resolvedModel,
+      })
+    : undefined;
+  const resolveThinkingRuntime = (entry: typeof sessionEntry) =>
+    resolvedModel
+      ? resolveEffectiveAgentRuntime({
+          cfg: params.cfg,
+          provider: resolvedProvider,
+          modelId: resolvedModel,
+          modelApi: selectedCatalogEntry?.api,
+          modelBaseUrl: selectedCatalogEntry?.baseUrl,
+          agentId: activeAgentId,
+          sessionKey: runtimePolicySessionKey,
+          sessionEntry: entry,
+        })
+      : undefined;
+  const thinkingRuntime = resolveThinkingRuntime(prospectiveSessionEntry);
+  const thinkingPolicy = {
+    provider: resolvedProvider,
+    model: resolvedModel,
+    catalog: thinkingCatalog,
+    agentRuntime: thinkingRuntime,
+  };
+  const speedModel = resolveSessionSpeedModelRef(params.cfg, sessionEntry, activeAgentId);
+  const speedModelChanged =
+    modelSelection && speedModel && !sameModelRoute(modelSelection, speedModel);
+  const fastModeState = resolveFastModeState({
+    cfg: params.cfg,
+    provider: resolvedProvider,
+    model: resolvedModel,
+    agentId: activeAgentId,
+    sessionEntry: directives.clearFastMode ? undefined : sessionEntry,
+    sessionModel: speedModel,
+  });
+  const effectiveFastMode =
+    directives.fastMode ??
+    (directives.clearFastMode || speedModelChanged ? fastModeState.mode : currentFastMode) ??
+    fastModeState.mode;
 
-  if (directives.hasThinkDirective && !directives.thinkLevel) {
-    // If no argument was provided, show the current level
+  if (directives.hasThinkDirective && !directives.thinkLevel && !directives.clearThinkLevel) {
     if (!directives.rawThinkLevel) {
-      const level = currentThinkLevel ?? "off";
-      return {
-        text: withOptions(
+      const level = resolveSupportedThinkingLevel({
+        ...thinkingPolicy,
+        level: currentThinkLevel ?? "off",
+      });
+      return acknowledgeIgnoredDirective(
+        withOptions(
           `Current thinking level: ${level}.`,
-          formatThinkingLevels(resolvedProvider, resolvedModel),
+          `default, ${formatThinkingLevels(resolvedProvider, resolvedModel, ", ", thinkingCatalog, thinkingRuntime)}`,
         ),
-      };
+        "hasThinkDirective",
+      );
     }
-    return {
-      text: `Unrecognized thinking level "${directives.rawThinkLevel}". Valid levels: ${formatThinkingLevels(resolvedProvider, resolvedModel)}.`,
-    };
+    return acknowledgeIgnoredDirective(
+      `Unrecognized thinking level "${directives.rawThinkLevel}". Valid levels: default, ${formatThinkingLevels(resolvedProvider, resolvedModel, ", ", thinkingCatalog, thinkingRuntime)}.`,
+      "hasThinkDirective",
+    );
   }
   if (directives.hasVerboseDirective && !directives.verboseLevel) {
-    if (!directives.rawVerboseLevel) {
-      const level = currentVerboseLevel ?? "off";
-      return {
-        text: withOptions(`Current verbose level: ${level}.`, "on, full, off"),
-      };
+    return acknowledgeLevel("Verbose", currentVerboseLevel);
+  }
+  if (directives.hasTraceDirective && !directives.traceLevel) {
+    return acknowledgeLevel("Trace", sessionEntry.traceLevel);
+  }
+  if (
+    directives.hasFastDirective &&
+    directives.fastMode === undefined &&
+    !directives.clearFastMode
+  ) {
+    const isFastStatus = normalizeLowercaseStringOrEmpty(directives.rawFastMode) === "status";
+    if (!directives.rawFastMode || isFastStatus) {
+      const statusText = formatFastModeCurrentStatus({
+        mode: effectiveFastMode,
+        source: fastModeState.source,
+        fastAutoOnSeconds: fastModeState.fastAutoOnSeconds,
+      });
+      return acknowledgeIgnoredDirective(
+        isFastStatus
+          ? statusText
+          : withOptions(
+              statusText,
+              formatFastModeCommandOptions({
+                fastAutoOnSeconds: fastModeState.fastAutoOnSeconds,
+              }),
+            ),
+        "hasFastDirective",
+      );
     }
-    return {
-      text: `Unrecognized verbose level "${directives.rawVerboseLevel}". Valid levels: off, on, full.`,
-    };
+    return acknowledgeIgnoredDirective(
+      `Unrecognized fast mode "${directives.rawFastMode}". Valid levels: on, off, ultrafast, auto, default, status.`,
+      "hasFastDirective",
+    );
   }
   if (directives.hasReasoningDirective && !directives.reasoningLevel) {
-    if (!directives.rawReasoningLevel) {
-      const level = currentReasoningLevel ?? "off";
-      return {
-        text: withOptions(`Current reasoning level: ${level}.`, "on, off, stream"),
-      };
-    }
-    return {
-      text: `Unrecognized reasoning level "${directives.rawReasoningLevel}". Valid levels: on, off, stream.`,
-    };
+    return acknowledgeLevel("Reasoning", currentReasoningLevel);
   }
-  if (directives.hasElevatedDirective && !directives.elevatedLevel) {
-    if (!directives.rawElevatedLevel) {
-      if (!elevatedEnabled || !elevatedAllowed) {
-        return {
-          text: formatElevatedUnavailableText({
-            runtimeSandboxed: runtimeIsSandboxed,
-            failures: params.elevatedFailures,
-            sessionKey: params.sessionKey,
-          }),
-        };
-      }
+  if (directives.hasElevatedDirective) {
+    if (!directives.elevatedLevel && directives.rawElevatedLevel) {
+      return acknowledgeIgnoredDirective(
+        `Unrecognized elevated level "${directives.rawElevatedLevel}". Valid levels: off, on, ask, full.`,
+        "hasElevatedDirective",
+      );
+    }
+    if (!elevatedEnabled || !elevatedAllowed) {
+      return acknowledgeIgnoredDirective(
+        formatElevatedUnavailableText({
+          runtimeSandboxed: runtimeIsSandboxed,
+          failures: params.elevatedFailures,
+          sessionKey: params.sessionKey,
+        }),
+        "hasElevatedDirective",
+      );
+    }
+    if (!directives.elevatedLevel) {
       const level = currentElevatedLevel ?? "off";
-      return {
-        text: [
+      return acknowledgeIgnoredDirective(
+        [
           withOptions(`Current elevated level: ${level}.`, "on, off, ask, full"),
-          shouldHintDirectRuntime ? formatElevatedRuntimeHint() : null,
+          shouldHintDirectRuntime ? ELEVATED_RUNTIME_HINT : null,
         ]
           .filter(Boolean)
           .join("\n"),
-      };
+        "hasElevatedDirective",
+      );
     }
-    return {
-      text: `Unrecognized elevated level "${directives.rawElevatedLevel}". Valid levels: off, on, ask, full.`,
-    };
-  }
-  if (directives.hasElevatedDirective && (!elevatedEnabled || !elevatedAllowed)) {
-    return {
-      text: formatElevatedUnavailableText({
-        runtimeSandboxed: runtimeIsSandboxed,
-        failures: params.elevatedFailures,
-        sessionKey: params.sessionKey,
-      }),
-    };
   }
   if (directives.hasExecDirective) {
-    if (directives.invalidExecHost) {
-      return {
-        text: `Unrecognized exec host "${directives.rawExecHost ?? ""}". Valid hosts: sandbox, gateway, node.`,
-      };
+    const invalidExecMessage = resolveInvalidExecDirectiveMessage(directives);
+    if (invalidExecMessage) {
+      return acknowledgeIgnoredDirective(invalidExecMessage, "hasExecDirective");
     }
-    if (directives.invalidExecSecurity) {
-      return {
-        text: `Unrecognized exec security "${directives.rawExecSecurity ?? ""}". Valid: deny, allowlist, full.`,
-      };
-    }
-    if (directives.invalidExecAsk) {
-      return {
-        text: `Unrecognized exec ask "${directives.rawExecAsk ?? ""}". Valid: off, on-miss, always.`,
-      };
-    }
-    if (directives.invalidExecNode) {
-      return {
-        text: "Exec node requires a value.",
-      };
+    const unexpectedExecArguments = maybeHandleUnexpectedDirectiveArguments(directives);
+    if (unexpectedExecArguments) {
+      params.onRejection?.();
+      return unexpectedExecArguments;
     }
     if (!directives.hasExecOptions) {
-      const execDefaults = resolveExecDefaults({
+      const execDefaults = await resolveExecDefaultsAsync({
         cfg: params.cfg,
         sessionEntry,
         agentId: activeAgentId,
+        sandboxAvailable: runtimeIsSandboxed,
       });
       const nodeLabel = execDefaults.node ? `node=${execDefaults.node}` : "node=(unset)";
-      return {
-        text: withOptions(
-          `Current exec defaults: host=${execDefaults.host}, security=${execDefaults.security}, ask=${execDefaults.ask}, ${nodeLabel}.`,
-          "host=sandbox|gateway|node, security=deny|allowlist|full, ask=off|on-miss|always, node=<id>",
+      return acknowledgeIgnoredDirective(
+        withOptions(
+          `Current exec defaults: host=${execDefaults.host}, effective=${execDefaults.effectiveHost}, security=${execDefaults.security}, ask=${execDefaults.ask}, ${nodeLabel}.`,
+          "host=auto|sandbox|gateway|node, security=deny|allowlist|full, ask=off|on-miss|always, node=<id>",
         ),
-      };
+        "hasExecDirective",
+      );
     }
   }
 
   const queueAck = maybeHandleQueueDirective({
     directives,
     cfg: params.cfg,
-    channel: provider,
+    channel: params.messageProvider ?? params.ctx?.Provider ?? params.surface ?? provider,
+    chatType: params.ctx?.ChatType,
     sessionEntry,
   });
   if (queueAck) {
-    return queueAck;
+    return acknowledgeIgnoredDirective(queueAck, "hasQueueDirective");
+  }
+
+  const unexpectedArguments = maybeHandleUnexpectedDirectiveArguments(directives);
+  if (unexpectedArguments) {
+    params.onRejection?.();
+    return unexpectedArguments;
   }
 
   if (
     directives.hasThinkDirective &&
-    directives.thinkLevel === "xhigh" &&
-    !supportsXHighThinking(resolvedProvider, resolvedModel)
+    directives.thinkLevel &&
+    !isThinkingLevelSupported({
+      ...thinkingPolicy,
+      level: directives.thinkLevel,
+    })
   ) {
-    return {
-      text: `Thinking level "xhigh" is only supported for ${formatXHighModelHint()}.`,
-    };
+    return rejectModelTransaction(
+      `Thinking level "${directives.thinkLevel}" is not supported for ${resolvedProvider}/${resolvedModel}. Use one of: ${formatThinkingLevels(resolvedProvider, resolvedModel, ", ", thinkingCatalog, thinkingRuntime)}.`,
+    );
   }
 
-  const nextThinkLevel = directives.hasThinkDirective
-    ? directives.thinkLevel
-    : ((sessionEntry?.thinkingLevel as ThinkLevel | undefined) ?? currentThinkLevel);
-  const shouldDowngradeXHigh =
-    !directives.hasThinkDirective &&
-    nextThinkLevel === "xhigh" &&
-    !supportsXHighThinking(resolvedProvider, resolvedModel);
-
-  const prevElevatedLevel =
-    currentElevatedLevel ??
-    (sessionEntry.elevatedLevel as ElevatedLevel | undefined) ??
-    (elevatedAllowed ? ("on" as ElevatedLevel) : ("off" as ElevatedLevel));
-  const prevReasoningLevel =
-    currentReasoningLevel ?? (sessionEntry.reasoningLevel as ReasoningLevel | undefined) ?? "off";
-  let elevatedChanged =
+  const elevatedChanged =
     directives.hasElevatedDirective &&
     directives.elevatedLevel !== undefined &&
+    directives.elevatedLevel !== (currentElevatedLevel ?? sessionEntry.elevatedLevel ?? "off") &&
     elevatedEnabled &&
     elevatedAllowed;
-  let reasoningChanged =
-    directives.hasReasoningDirective && directives.reasoningLevel !== undefined;
-  if (directives.hasThinkDirective && directives.thinkLevel) {
-    sessionEntry.thinkingLevel = directives.thinkLevel;
-  }
-  if (shouldDowngradeXHigh) {
-    sessionEntry.thinkingLevel = "high";
-  }
-  if (directives.hasVerboseDirective && directives.verboseLevel) {
-    applyVerboseOverride(sessionEntry, directives.verboseLevel);
-  }
-  if (directives.hasReasoningDirective && directives.reasoningLevel) {
-    if (directives.reasoningLevel === "off") {
-      // Persist explicit off so it overrides model-capability defaults.
-      sessionEntry.reasoningLevel = "off";
-    } else {
-      sessionEntry.reasoningLevel = directives.reasoningLevel;
+  let modelSelectionUpdated = false;
+  let configuredDefaultUpdate: ReturnType<typeof persistStickyModelSelectionBestEffort> | undefined;
+  const touchedSessionFields = resolveDirectiveTouchedSessionFields({
+    directives,
+    allowPrivilegedPersistence,
+    directiveOnly: !params.persistenceState,
+  });
+  const fastModeChanged =
+    (directives.hasFastDirective &&
+      directives.fastMode !== undefined &&
+      directives.fastMode !== currentFastMode) ||
+    (directives.clearFastMode && currentFastMode !== fastModeState.mode);
+  // Validated, authorized directives have already named every field they can mutate.
+  if (touchedSessionFields.length > 0) {
+    const pinnedProfile =
+      modelSelection && !profileOverride && sessionEntry.authProfileOverride?.trim();
+    const recordedProvider = pinnedProfile
+      ? await prepareAuthProfileProvider({ agentDir, profileId: pinnedProfile })
+      : undefined;
+    const authProfileError = validateSelection();
+    if (authProfileError) {
+      return rejectModelTransaction(authProfileError);
     }
-    reasoningChanged =
-      directives.reasoningLevel !== prevReasoningLevel && directives.reasoningLevel !== undefined;
-  }
-  if (directives.hasElevatedDirective && directives.elevatedLevel) {
-    // Unlike other toggles, elevated defaults can be "on".
-    // Persist "off" explicitly so `/elevated off` actually overrides defaults.
-    sessionEntry.elevatedLevel = directives.elevatedLevel;
-    elevatedChanged =
-      elevatedChanged ||
-      (directives.elevatedLevel !== prevElevatedLevel && directives.elevatedLevel !== undefined);
-  }
-  if (directives.hasExecDirective && directives.hasExecOptions) {
-    if (directives.execHost) {
-      sessionEntry.execHost = directives.execHost;
+    const initialSessionEntry = { ...sessionEntry };
+    const directiveFieldsUpdated =
+      !params.persistenceState &&
+      applySessionDirectiveFields({
+        directives,
+        sessionEntry,
+        allowPrivilegedPersistence,
+        allowElevatedPersistence: elevatedEnabled && elevatedAllowed,
+      });
+    if (modelSelection) {
+      if (speedModelChanged && (params.persistenceState || !directives.hasFastDirective)) {
+        delete sessionEntry.fastMode;
+        if (!touchedSessionFields.includes("fastMode")) {
+          touchedSessionFields.push("fastMode");
+        }
+      }
+      const applied = applyModelOverrideWithAuthProfileCompatibility({
+        cfg: params.cfg,
+        agentDir,
+        entry: sessionEntry,
+        currentProvider: provider,
+        selection: modelSelection,
+        explicitDefaultSelection: modelSelection.isDefault,
+        profileOverride,
+        recordedProvider,
+        markLiveSwitchPending: true,
+      });
+      const appliedRuntime = applyModelRuntimeDirective(sessionEntry, modelRuntimeResolution);
+      modelSelectionUpdated = applied.updated || appliedRuntime.updated;
     }
-    if (directives.execSecurity) {
-      sessionEntry.execSecurity = directives.execSecurity;
+    sessionEntry.updatedAt = Date.now();
+    sessionStore[sessionKey] = sessionEntry;
+    if (storePath) {
+      const persistence = await persistSessionDirectiveSnapshot({
+        storePath,
+        sessionKey,
+        initialEntry: initialSessionEntry,
+        sessionEntry,
+        sessionStore,
+        hasModelSelection: Boolean(modelSelection),
+        reassertLiveModelSwitchPending:
+          modelSelectionUpdated && sessionEntry.liveModelSwitchPending === true,
+        touchedFields: touchedSessionFields,
+        commitGuard: modelResolution.modelSelectionSource,
+        validateCommit: validateSelection,
+      });
+      if (persistence.status !== "applied") {
+        const errorText =
+          persistence.status === "commit-rejected"
+            ? persistence.error
+            : persistence.status === "model-selection-locked"
+              ? MODEL_SELECTION_LOCKED_MESSAGE
+              : modelSelection
+                ? "Model change was not applied because the session changed. Retry."
+                : "Session settings were not applied because the session changed. Retry.";
+        return rejectModelTransaction(errorText);
+      }
     }
-    if (directives.execAsk) {
-      sessionEntry.execAsk = directives.execAsk;
+    if (
+      modelSelection &&
+      params.canPersistStickyModelSelection === true &&
+      params.stickyModelSelectionTarget
+    ) {
+      const modelError = modelResolution.validateModelSelection?.();
+      if (modelError) {
+        return rejectModelTransaction(modelError);
+      }
+      configuredDefaultUpdate = persistStickyModelSelectionBestEffort({
+        agentId: activeAgentId,
+        model: `${modelSelection.provider}/${modelSelection.model}`,
+        target: params.stickyModelSelectionTarget,
+      });
     }
-    if (directives.execNode) {
-      sessionEntry.execNode = directives.execNode;
+    // List projections must observe committed settings, not only model selections.
+    if (sessionKey && (directiveFieldsUpdated || modelSelectionUpdated)) {
+      emitSessionLifecycleEvent({
+        sessionKey,
+        agentId: activeAgentId,
+        reason: "patch",
+        ...(modelSelectionUpdated ? { catalogChanged: true } : {}),
+      });
     }
-  }
-  if (modelSelection) {
-    applyModelOverrideToSessionEntry({
-      entry: sessionEntry,
-      selection: modelSelection,
-      profileOverride,
-    });
-  }
-  if (directives.hasQueueDirective && directives.queueReset) {
-    delete sessionEntry.queueMode;
-    delete sessionEntry.queueDebounceMs;
-    delete sessionEntry.queueCap;
-    delete sessionEntry.queueDrop;
-  } else if (directives.hasQueueDirective) {
-    if (directives.queueMode) {
-      sessionEntry.queueMode = directives.queueMode;
+    if (modelSelection && modelSelectionUpdated && sessionKey) {
+      triggerSessionPatchHook({
+        cfg: params.cfg,
+        sessionEntry,
+        sessionKey,
+        patch: {
+          key: sessionKey,
+          model:
+            directives.rawModelDirective ?? `${modelSelection.provider}/${modelSelection.model}`,
+        },
+      });
     }
-    if (typeof directives.debounceMs === "number") {
-      sessionEntry.queueDebounceMs = directives.debounceMs;
+    if (
+      sessionKey &&
+      ((modelSelection && modelSelectionUpdated) || touchedSessionFields.includes("thinkingLevel"))
+    ) {
+      // Publish committed preferences to waiting turns without interrupting the
+      // active run. Thinking-only edits retain queued model/auth/fallback state.
+      refreshQueuedFollowupSession({
+        key: sessionKey,
+        ...(modelSelection && modelSelectionUpdated
+          ? {
+              nextProvider: modelSelection.provider,
+              nextModel: modelSelection.model,
+              nextRouteResolution: "resolved",
+              nextModelOverrideSource: modelSelection.isDefault ? undefined : "user",
+              nextAuthProfileId: sessionEntry.authProfileOverride,
+              nextAuthProfileIdSource: resolveCollapsedSessionAuthPinSource(sessionEntry),
+            }
+          : {}),
+        nextThinking: {
+          level: sessionEntry.thinkingLevel,
+          catalog: thinkingCatalog,
+          agentRuntime: resolveThinkingRuntime(sessionEntry),
+        },
+      });
     }
-    if (typeof directives.cap === "number") {
-      sessionEntry.queueCap = directives.cap;
-    }
-    if (directives.dropPolicy) {
-      sessionEntry.queueDrop = directives.dropPolicy;
-    }
-  }
-  sessionEntry.updatedAt = Date.now();
-  sessionStore[sessionKey] = sessionEntry;
-  if (storePath) {
-    await updateSessionStore(storePath, (store) => {
-      store[sessionKey] = sessionEntry;
-    });
   }
   if (modelSelection) {
     const nextLabel = `${modelSelection.provider}/${modelSelection.model}`;
-    if (nextLabel !== initialModelLabel) {
+    if (nextLabel !== params.initialModelLabel) {
       enqueueSystemEvent(formatModelSwitchEvent(nextLabel, modelSelection.alias), {
-        sessionKey,
+        sessionKey: resolveSystemEventQueueKey(sessionKey, activeAgentId),
         contextKey: `model:${nextLabel}`,
       });
     }
   }
-  enqueueModeSwitchEvents({
-    enqueueSystemEvent,
-    sessionEntry,
-    sessionKey,
-    elevatedChanged,
-    reasoningChanged,
-  });
+  // Reasoning visibility is display-only, so a /reasoning change queues no model-facing event:
+  // telling a native-thinking model to write out its reasoning gets the turn refused.
+  if (!params.persistenceState && elevatedChanged) {
+    enqueueSystemEvent(formatElevatedEvent(sessionEntry.elevatedLevel), {
+      sessionKey: resolveSystemEventQueueKey(sessionKey, activeAgentId),
+      contextKey: "mode:elevated",
+    });
+  }
+  if (params.persistenceState) {
+    params.persistenceState.outcome = {
+      kind: "applied",
+      provider: resolvedProvider,
+      model: resolvedModel,
+      modelCatalog: thinkingCatalog,
+    };
+  }
 
   const parts: string[] = [];
-  if (directives.hasThinkDirective && directives.thinkLevel) {
+  const addSystemAck = (message: string) => parts.push(prefixSystemMessage(message));
+  if (directives.clearThinkLevel) {
+    parts.push("Thinking level reset to default.");
+  } else if (directives.hasThinkDirective && directives.thinkLevel) {
     parts.push(
       directives.thinkLevel === "off"
         ? "Thinking disabled."
         : `Thinking level set to ${directives.thinkLevel}.`,
     );
   }
+  if (directives.clearFastMode) {
+    addSystemAck("Fast mode reset to default.");
+  } else if (directives.hasFastDirective && directives.fastMode !== undefined) {
+    addSystemAck(formatFastModeConfirmation(directives.fastMode));
+  }
   if (directives.hasVerboseDirective && directives.verboseLevel) {
-    parts.push(
-      directives.verboseLevel === "off"
-        ? formatDirectiveAck("Verbose logging disabled.")
-        : directives.verboseLevel === "full"
-          ? formatDirectiveAck("Verbose logging set to full.")
-          : formatDirectiveAck("Verbose logging enabled."),
+    const message = allowPrivilegedPersistence
+      ? DIRECTIVE_ACK_MESSAGES.verbose[directives.verboseLevel]
+      : "Verbose logging set for the current reply only.";
+    addSystemAck(message);
+  }
+  if (directives.hasTraceDirective && directives.traceLevel) {
+    addSystemAck(DIRECTIVE_ACK_MESSAGES.trace[directives.traceLevel]);
+  }
+  if (directives.hasVerboseDirective && directives.verboseLevel && !allowPrivilegedPersistence) {
+    addSystemAck(
+      "Verbose defaults require operator.admin for gateway callers; skipped persistence.",
     );
   }
   if (directives.hasReasoningDirective && directives.reasoningLevel) {
-    parts.push(
-      directives.reasoningLevel === "off"
-        ? formatDirectiveAck("Reasoning visibility disabled.")
-        : directives.reasoningLevel === "stream"
-          ? formatDirectiveAck("Reasoning stream enabled (Telegram only).")
-          : formatDirectiveAck("Reasoning visibility enabled."),
-    );
+    addSystemAck(DIRECTIVE_ACK_MESSAGES.reasoning[directives.reasoningLevel]);
   }
   if (directives.hasElevatedDirective && directives.elevatedLevel) {
-    parts.push(
-      directives.elevatedLevel === "off"
-        ? formatDirectiveAck("Elevated mode disabled.")
-        : directives.elevatedLevel === "full"
-          ? formatDirectiveAck("Elevated mode set to full (auto-approve).")
-          : formatDirectiveAck("Elevated mode set to ask (approvals may still apply)."),
-    );
+    addSystemAck(DIRECTIVE_ACK_MESSAGES.elevated[directives.elevatedLevel]);
     if (shouldHintDirectRuntime) {
-      parts.push(formatElevatedRuntimeHint());
+      parts.push(ELEVATED_RUNTIME_HINT);
     }
   }
   if (directives.hasExecDirective && directives.hasExecOptions) {
-    const execParts: string[] = [];
-    if (directives.execHost) {
-      execParts.push(`host=${directives.execHost}`);
+    for (const [label, options] of [
+      [
+        allowPrivilegedPersistence && "Exec defaults set",
+        { host: directives.execHost, node: directives.execNode },
+      ],
+      [
+        "Exec policy for this run only",
+        { security: directives.execSecurity, ask: directives.execAsk },
+      ],
+    ] as const) {
+      const execParts = Object.entries(options)
+        .filter(([, value]) => Boolean(value))
+        .map(([key, value]) => `${key}=${value}`);
+      if (execParts.length > 0) {
+        const message = label
+          ? `${label} (${execParts.join(", ")}).`
+          : "Exec defaults require operator.admin for gateway callers; skipped persistence.";
+        addSystemAck(message);
+      }
     }
-    if (directives.execSecurity) {
-      execParts.push(`security=${directives.execSecurity}`);
-    }
-    if (directives.execAsk) {
-      execParts.push(`ask=${directives.execAsk}`);
-    }
-    if (directives.execNode) {
-      execParts.push(`node=${directives.execNode}`);
-    }
-    if (execParts.length > 0) {
-      parts.push(formatDirectiveAck(`Exec defaults set (${execParts.join(", ")}).`));
-    }
-  }
-  if (shouldDowngradeXHigh) {
-    parts.push(
-      `Thinking level set to high (xhigh not supported for ${resolvedProvider}/${resolvedModel}).`,
-    );
   }
   if (modelSelection) {
-    const label = `${modelSelection.provider}/${modelSelection.model}`;
-    const labelWithAlias = modelSelection.alias ? `${modelSelection.alias} (${label})` : label;
     parts.push(
-      modelSelection.isDefault
-        ? `Model reset to default (${labelWithAlias}).`
-        : `Model set to ${labelWithAlias}.`,
+      formatModelSelectionScopeAck({
+        selection: modelSelection,
+        configuredDefaultUpdate,
+        ...(params.stickyModelSelectionTarget
+          ? { stickyModelSelectionTarget: params.stickyModelSelectionTarget }
+          : {}),
+      }),
     );
     if (profileOverride) {
       parts.push(`Auth profile set to ${profileOverride}.`);
     }
+    if (modelRuntimeResolution.kind === "clear") {
+      parts.push("Runtime reset to configured policy.");
+    } else if (modelRuntimeResolution.kind === "set") {
+      parts.push(`Runtime set to ${modelRuntimeResolution.runtime} for this session.`);
+    }
   }
   if (directives.hasQueueDirective && directives.queueMode) {
-    parts.push(formatDirectiveAck(`Queue mode set to ${directives.queueMode}.`));
+    addSystemAck(`Queue mode set to ${directives.queueMode}.`);
   } else if (directives.hasQueueDirective && directives.queueReset) {
-    parts.push(formatDirectiveAck("Queue mode reset to default."));
+    addSystemAck("Queue mode reset to default.");
   }
   if (directives.hasQueueDirective && typeof directives.debounceMs === "number") {
-    parts.push(formatDirectiveAck(`Queue debounce set to ${directives.debounceMs}ms.`));
+    addSystemAck(`Queue debounce set to ${directives.debounceMs}ms.`);
   }
   if (directives.hasQueueDirective && typeof directives.cap === "number") {
-    parts.push(formatDirectiveAck(`Queue cap set to ${directives.cap}.`));
+    addSystemAck(`Queue cap set to ${directives.cap}.`);
   }
   if (directives.hasQueueDirective && directives.dropPolicy) {
-    parts.push(formatDirectiveAck(`Queue drop set to ${directives.dropPolicy}.`));
+    addSystemAck(`Queue drop set to ${directives.dropPolicy}.`);
+  }
+  if (fastModeChanged && !params.persistenceState) {
+    const nextFastMode = directives.clearFastMode ? fastModeState.mode : sessionEntry.fastMode;
+    enqueueSystemEvent(formatFastModeConfirmation(nextFastMode), {
+      sessionKey: resolveSystemEventQueueKey(sessionKey, activeAgentId),
+      contextKey: `fast:${formatFastModeValue(nextFastMode)}`,
+    });
   }
   const ack = parts.join(" ").trim();
-  if (!ack && directives.hasStatusDirective) {
-    return undefined;
-  }
-  return { text: ack || "OK." };
+  return !ack && directives.hasStatusDirective ? undefined : { text: ack || "OK." };
 }

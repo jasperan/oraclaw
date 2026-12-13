@@ -1,311 +1,339 @@
-import { resolveAgentWorkspaceDir, resolveDefaultAgentId } from "../../agents/agent-scope.js";
-import { listChannelPluginCatalogEntries } from "../../channels/plugins/catalog.js";
-import { getChannelPlugin, normalizeChannelId } from "../../channels/plugins/index.js";
-import { moveSingleAccountChannelSectionToDefaultAccount } from "../../channels/plugins/setup-helpers.js";
-import type { ChannelId, ChannelSetupInput } from "../../channels/plugins/types.js";
-import { writeConfigFile, type OpenClawConfig } from "../../config/config.js";
-import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "../../routing/session-key.js";
-import { defaultRuntime, type RuntimeEnv } from "../../runtime.js";
-import { resolveTelegramAccount } from "../../telegram/accounts.js";
-import { deleteTelegramUpdateOffset } from "../../telegram/update-offset-store.js";
-import { createClackPrompter } from "../../wizard/clack-prompter.js";
-import { applyAgentBindings, describeBinding } from "../agents.bindings.js";
-import { buildAgentSummaries } from "../agents.config.js";
-import { setupChannels } from "../onboard-channels.js";
-import type { ChannelChoice } from "../onboard-types.js";
+import { parseStrictNonNegativeInteger } from "@openclaw/normalization-core/number-coercion";
+// Implements guided and non-interactive `openclaw channels add` account setup.
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { sanitizeTerminalText } from "../../../packages/terminal-core/src/safe-text.js";
 import {
-  ensureOnboardingPluginInstalled,
-  reloadOnboardingPluginRegistry,
-} from "../onboarding/plugin-install.js";
-import { applyAccountName, applyChannelAccountConfig } from "./add-mutators.js";
-import { channelLabel, requireValidConfig, shouldUseWizard } from "./shared.js";
+  applyPreparedChannelAccountConfiguration,
+  type ChannelAccountMutationPlugin,
+  prepareChannelAccountConfiguration,
+} from "../../channels/plugins/account-config-mutation.js";
+import { getBundledChannelSetupPlugin } from "../../channels/plugins/bundled.js";
+import {
+  channelOmitsEnvBackedSetupOption,
+  resolveChannelSetupCliOptionMetadata,
+} from "../../channels/plugins/cli-add-options.js";
+import { parseOptionalDelimitedEntries } from "../../channels/plugins/helpers.js";
+import { getLoadedChannelPlugin, normalizeChannelId } from "../../channels/plugins/index.js";
+import type { ChannelId } from "../../channels/plugins/types.public.js";
+import { formatCliCommand } from "../../cli/command-format.js";
+import {
+  formatUnknownChannelMessage,
+  formatUnsupportedChannelActionMessage,
+} from "../../cli/error-format.js";
+import { throwExpectedCliError } from "../../cli/expected-cli-error.js";
+import { isTerminalInteractive } from "../../cli/terminal-interactivity.js";
+import { normalizeOptionalAccountId } from "../../routing/account-id.js";
+import { defaultRuntime, type RuntimeEnv } from "../../runtime.js";
+import { createLazyPromise } from "../../shared/lazy-promise.js";
+import { createClackPrompter } from "../../wizard/clack-prompter.js";
+import { WizardCancelledError } from "../../wizard/prompts.js";
+import { normalizeExternalChannelSetupConfig } from "../channel-setup/config-compatibility.js";
+import { resolveChannelSetupOwner } from "../channel-setup/owner.js";
+import { withCommandPluginMetadata } from "../config-validation.js";
+import { parseAccountSelector } from "./account-selector.js";
+import { persistChannelPluginConfig } from "./plugin-config-persistence.js";
+import { channelLabel } from "./runtime-label.js";
+import { requireValidConfigForWrite } from "./shared.js";
+
+const loadOnboardChannels = createLazyPromise(() => import("../../flows/channel-setup.js"));
 
 export type ChannelsAddOptions = {
+  agent?: string;
   channel?: string;
   account?: string;
-  initialSyncLimit?: number | string;
-  groupChannels?: string;
-  dmAllowlist?: string;
-} & Omit<ChannelSetupInput, "groupChannels" | "dmAllowlist" | "initialSyncLimit">;
+} & Record<string, unknown>;
 
-function parseList(value: string | undefined): string[] | undefined {
-  if (!value?.trim()) {
-    return undefined;
-  }
-  const parsed = value
-    .split(/[\n,;]+/g)
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-  return parsed.length > 0 ? parsed : undefined;
-}
+const CHANNEL_ADD_CONTROL_OPTION_KEYS = new Set(["agent", "channel", "account"]);
 
-function resolveCatalogChannelEntry(raw: string, cfg: OpenClawConfig | null) {
-  const trimmed = raw.trim().toLowerCase();
-  if (!trimmed) {
-    return undefined;
+// CLI registration is selection-scoped; only legacy setup needs metadata coercion.
+function buildChannelSetupInput(opts: ChannelsAddOptions, mode: "legacy" | "contract") {
+  const valueMetadataByAttributeName =
+    mode === "legacy"
+      ? resolveChannelSetupCliOptionMetadata(opts.channel).valueMetadataByAttributeName
+      : null;
+  const entries = Object.entries(opts).filter(
+    ([key, value]) => !CHANNEL_ADD_CONTROL_OPTION_KEYS.has(key) && value !== undefined,
+  );
+  if (!valueMetadataByAttributeName) {
+    return Object.fromEntries(entries);
   }
-  const workspaceDir = cfg ? resolveAgentWorkspaceDir(cfg, resolveDefaultAgentId(cfg)) : undefined;
-  return listChannelPluginCatalogEntries({ workspaceDir }).find((entry) => {
-    if (entry.id.toLowerCase() === trimmed) {
-      return true;
+  const input: Record<string, unknown> = {};
+  for (const [key, value] of entries) {
+    const metadata = valueMetadataByAttributeName.get(key);
+    if (metadata?.valueType !== "int") {
+      input[key] =
+        metadata?.valueType === "list"
+          ? Array.isArray(value)
+            ? value.filter((entry): entry is string => typeof entry === "string")
+            : parseOptionalDelimitedEntries(typeof value === "string" ? value : undefined)
+          : value;
+      continue;
     }
-    return (entry.meta.aliases ?? []).some((alias) => alias.trim().toLowerCase() === trimmed);
-  });
+    if (value === null) {
+      input[key] = undefined;
+      continue;
+    }
+    const parsed = parseStrictNonNegativeInteger(value);
+    if (parsed === undefined) {
+      throw new Error(`${metadata.longFlag} must be a non-negative integer.`);
+    }
+    input[key] = parsed;
+  }
+  return input;
 }
 
+/** Add or configure a channel account, using the wizard when no concrete flags are supplied. */
 export async function channelsAddCommand(
   opts: ChannelsAddOptions,
   runtime: RuntimeEnv = defaultRuntime,
-  params?: { hasFlags?: boolean },
+  params?: { hasFlags?: boolean; beforePersistentEffect?: () => Promise<void> },
 ) {
-  const cfg = await requireValidConfig(runtime);
-  if (!cfg) {
-    return;
-  }
-  let nextConfig = cfg;
-
-  const useWizard = shouldUseWizard(params);
-  if (useWizard) {
-    const prompter = createClackPrompter();
-    let selection: ChannelChoice[] = [];
-    const accountIds: Partial<Record<ChannelChoice, string>> = {};
-    await prompter.intro("Channel setup");
-    let nextConfig = await setupChannels(cfg, runtime, prompter, {
-      allowDisable: false,
-      allowSignalInstall: true,
-      promptAccountIds: true,
-      onSelection: (value) => {
-        selection = value;
-      },
-      onAccountId: (channel, accountId) => {
-        accountIds[channel] = accountId;
-      },
-    });
-    if (selection.length === 0) {
-      await prompter.outro("No channels selected.");
-      return;
-    }
-
-    const wantsNames = await prompter.confirm({
-      message: "Add display names for these accounts? (optional)",
-      initialValue: false,
-    });
-    if (wantsNames) {
-      for (const channel of selection) {
-        const accountId = accountIds[channel] ?? DEFAULT_ACCOUNT_ID;
-        const plugin = getChannelPlugin(channel);
-        const account = plugin?.config.resolveAccount(nextConfig, accountId) as
-          | { name?: string }
-          | undefined;
-        const snapshot = plugin?.config.describeAccount?.(account, nextConfig);
-        const existingName = snapshot?.name ?? account?.name;
-        const name = await prompter.text({
-          message: `${channel} account name (${accountId})`,
-          initialValue: existingName,
-        });
-        if (name?.trim()) {
-          nextConfig = applyAccountName({
-            cfg: nextConfig,
-            channel,
-            accountId,
-            name,
-          });
-        }
-      }
-    }
-
-    const bindTargets = selection
-      .map((channel) => ({
-        channel,
-        accountId: accountIds[channel]?.trim(),
-      }))
-      .filter(
-        (
-          value,
-        ): value is {
-          channel: ChannelChoice;
-          accountId: string;
-        } => Boolean(value.accountId),
+  try {
+    const account = parseAccountSelector(opts.account);
+    if (account !== undefined && !normalizeOptionalAccountId(account)) {
+      throwExpectedCliError(
+        "--account must be a valid account ID. Use --name for the display name.",
       );
-    if (bindTargets.length > 0) {
-      const bindNow = await prompter.confirm({
-        message: "Bind configured channel accounts to agents now?",
-        initialValue: true,
-      });
-      if (bindNow) {
-        const agentSummaries = buildAgentSummaries(nextConfig);
-        const defaultAgentId = resolveDefaultAgentId(nextConfig);
-        for (const target of bindTargets) {
-          const targetAgentId = await prompter.select({
-            message: `Route ${target.channel} account "${target.accountId}" to agent`,
-            options: agentSummaries.map((agent) => ({
-              value: agent.id,
-              label: agent.isDefault ? `${agent.id} (default)` : agent.id,
-            })),
-            initialValue: defaultAgentId,
-          });
-          const bindingResult = applyAgentBindings(nextConfig, [
-            {
-              agentId: targetAgentId,
-              match: { channel: target.channel, accountId: target.accountId },
-            },
-          ]);
-          nextConfig = bindingResult.config;
-          if (bindingResult.added.length > 0 || bindingResult.updated.length > 0) {
-            await prompter.note(
-              [
-                ...bindingResult.added.map((binding) => `Added: ${describeBinding(binding)}`),
-                ...bindingResult.updated.map((binding) => `Updated: ${describeBinding(binding)}`),
-              ].join("\n"),
-              "Routing bindings",
-            );
-          }
-          if (bindingResult.conflicts.length > 0) {
-            await prompter.note(
-              [
-                "Skipped bindings already claimed by another agent:",
-                ...bindingResult.conflicts.map(
-                  (conflict) =>
-                    `- ${describeBinding(conflict.binding)} (agent=${conflict.existingAgentId})`,
-                ),
-              ].join("\n"),
-              "Routing bindings",
-            );
-          }
-        }
-      }
     }
-
-    await writeConfigFile(nextConfig);
-    await prompter.outro("Channels updated.");
-    return;
-  }
-
-  const rawChannel = String(opts.channel ?? "");
-  let channel = normalizeChannelId(rawChannel);
-  let catalogEntry = channel ? undefined : resolveCatalogChannelEntry(rawChannel, nextConfig);
-
-  if (!channel && catalogEntry) {
-    const prompter = createClackPrompter();
-    const workspaceDir = resolveAgentWorkspaceDir(nextConfig, resolveDefaultAgentId(nextConfig));
-    const result = await ensureOnboardingPluginInstalled({
-      cfg: nextConfig,
-      entry: catalogEntry,
-      prompter,
-      runtime,
-      workspaceDir,
-    });
-    nextConfig = result.cfg;
-    if (!result.installed) {
+    const writeSnapshot = await requireValidConfigForWrite(runtime);
+    if (!writeSnapshot) {
       return;
     }
-    reloadOnboardingPluginRegistry({ cfg: nextConfig, runtime, workspaceDir });
-    channel = normalizeChannelId(catalogEntry.id) ?? (catalogEntry.id as ChannelId);
-  }
-
-  if (!channel) {
-    const hint = catalogEntry
-      ? `Plugin ${catalogEntry.meta.label} could not be loaded after install.`
-      : `Unknown channel: ${String(opts.channel ?? "")}`;
-    runtime.error(hint);
-    runtime.exit(1);
-    return;
-  }
-
-  const plugin = getChannelPlugin(channel);
-  if (!plugin?.setup?.applyAccountConfig) {
-    runtime.error(`Channel ${channel} does not support add.`);
-    runtime.exit(1);
-    return;
-  }
-  const useEnv = opts.useEnv === true;
-  const initialSyncLimit =
-    typeof opts.initialSyncLimit === "number"
-      ? opts.initialSyncLimit
-      : typeof opts.initialSyncLimit === "string" && opts.initialSyncLimit.trim()
-        ? Number.parseInt(opts.initialSyncLimit, 10)
-        : undefined;
-  const groupChannels = parseList(opts.groupChannels);
-  const dmAllowlist = parseList(opts.dmAllowlist);
-
-  const input: ChannelSetupInput = {
-    name: opts.name,
-    token: opts.token,
-    tokenFile: opts.tokenFile,
-    botToken: opts.botToken,
-    appToken: opts.appToken,
-    signalNumber: opts.signalNumber,
-    cliPath: opts.cliPath,
-    dbPath: opts.dbPath,
-    service: opts.service,
-    region: opts.region,
-    authDir: opts.authDir,
-    httpUrl: opts.httpUrl,
-    httpHost: opts.httpHost,
-    httpPort: opts.httpPort,
-    webhookPath: opts.webhookPath,
-    webhookUrl: opts.webhookUrl,
-    audienceType: opts.audienceType,
-    audience: opts.audience,
-    homeserver: opts.homeserver,
-    userId: opts.userId,
-    accessToken: opts.accessToken,
-    password: opts.password,
-    deviceName: opts.deviceName,
-    initialSyncLimit,
-    useEnv,
-    ship: opts.ship,
-    url: opts.url,
-    code: opts.code,
-    groupChannels,
-    dmAllowlist,
-    autoDiscoverChannels: opts.autoDiscoverChannels,
-  };
-  const accountId =
-    plugin.setup.resolveAccountId?.({
-      cfg: nextConfig,
-      accountId: opts.account,
-      input,
-    }) ?? normalizeAccountId(opts.account);
-
-  const validationError = plugin.setup.validateInput?.({
-    cfg: nextConfig,
-    accountId,
-    input,
-  });
-  if (validationError) {
-    runtime.error(validationError);
-    runtime.exit(1);
-    return;
-  }
-
-  const previousTelegramToken =
-    channel === "telegram"
-      ? resolveTelegramAccount({ cfg: nextConfig, accountId }).token.trim()
-      : "";
-
-  if (accountId !== DEFAULT_ACCOUNT_ID) {
-    nextConfig = moveSingleAccountChannelSectionToDefaultAccount({
-      cfg: nextConfig,
-      channelKey: channel,
+    const cfg = writeSnapshot.snapshot.sourceConfig;
+    let nextConfig = cfg;
+    let pluginRegistrySourceChanged = false;
+    const effectContext = () => ({
+      runtime,
+      ...(params?.beforePersistentEffect
+        ? { beforePersistentEffect: params.beforePersistentEffect }
+        : {}),
     });
-  }
 
-  nextConfig = applyChannelAccountConfig({
-    cfg: nextConfig,
-    channel,
-    accountId,
-    input,
-  });
-
-  if (channel === "telegram") {
-    const nextTelegramToken = resolveTelegramAccount({ cfg: nextConfig, accountId }).token.trim();
-    if (previousTelegramToken !== nextTelegramToken) {
-      // Clear stale polling offsets after Telegram token rotation.
-      await deleteTelegramUpdateOffset({ accountId });
+    const useWizard = params?.hasFlags === false;
+    if (useWizard) {
+      const {
+        resolveInitialWizardChannelTarget,
+        runChannelsAddWizardFlow,
+        selectChannelSetupOwner,
+      } = await import("./add-wizard.js");
+      const prompter = createClackPrompter();
+      if (!isTerminalInteractive()) {
+        runtime.error(
+          channelOmitsEnvBackedSetupOption(opts.channel)
+            ? `Interactive channel setup requires a TTY. Run ${formatCliCommand(`openclaw channels add --channel ${opts.channel?.trim() || "<id>"} --help`)} to list the setup flags this channel accepts, then pass them for non-interactive setup.`
+            : "Interactive channel setup requires a TTY. Use `openclaw channels add --channel <id> --use-env` or pass the channel's credential flags for non-interactive setup.",
+        );
+        runtime.exit(1);
+        return;
+      }
+      const { agentId, workspaceDir } = await selectChannelSetupOwner(
+        writeSnapshot,
+        prompter,
+        opts.agent,
+      );
+      const target = await resolveInitialWizardChannelTarget(opts.channel, cfg, workspaceDir);
+      if (target.kind === "unresolved") {
+        runtime.error(target.message);
+        runtime.exit(1);
+        return;
+      }
+      await runChannelsAddWizardFlow({
+        writeSnapshot,
+        agentId,
+        prompter,
+        workspaceDir,
+        ...(target.kind === "resolved" ? { initialChannel: target.channel } : {}),
+        ...effectContext(),
+      });
+      return;
     }
-  }
 
-  await writeConfigFile(nextConfig);
-  runtime.log(`Added ${channelLabel(channel)} account "${accountId}".`);
+    const rawChannel = opts.channel ?? "";
+    let channel = normalizeChannelId(rawChannel);
+    let preparedWorkspaceDir: string | undefined;
+    const resolveWorkspaceDir = () =>
+      (preparedWorkspaceDir ??= resolveChannelSetupOwner(cfg, opts.agent).workspaceDir);
+    const catalogChannel = normalizeOptionalLowercaseString(rawChannel);
+    let catalogEntry = catalogChannel
+      ? (await import("../channel-setup/trusted-catalog.js")).resolveTrustedChannelCatalogInput(
+          catalogChannel,
+          { cfg: nextConfig, workspaceDir: resolveWorkspaceDir() },
+        )
+      : undefined;
+    // May load a scoped plugin when the channel is not already registered.
+    const loadScopedPlugin = async (
+      channelId: ChannelId,
+      pluginId?: string,
+    ): Promise<ChannelAccountMutationPlugin | undefined> => {
+      const existing = getLoadedChannelPlugin(channelId);
+      if (existing?.setupContract?.applyAccountConfig || existing?.setup?.applyAccountConfig) {
+        return existing;
+      }
+      const { loadChannelSetupPluginRegistrySnapshotForChannel } =
+        await import("../channel-setup/plugin-install.js");
+      const snapshot = await loadChannelSetupPluginRegistrySnapshotForChannel({
+        cfg: nextConfig,
+        runtime,
+        channel: channelId,
+        ...(pluginId ? { pluginId } : {}),
+        workspaceDir: resolveWorkspaceDir(),
+        forceSetupOnlyChannelPlugins: true,
+      });
+      return (
+        snapshot.channelSetups.find((entry) => entry.plugin.id === channelId)?.plugin ??
+        getBundledChannelSetupPlugin(channelId) ??
+        snapshot.channels.find((entry) => entry.plugin.id === channelId)?.plugin ??
+        existing
+      );
+    };
+
+    if (catalogEntry) {
+      const workspaceDir = resolveWorkspaceDir();
+      const { isCatalogChannelInstalled } = await import("../channel-setup/discovery.js");
+      const registeredPlugin = channel ? getLoadedChannelPlugin(channel) : undefined;
+      const bundledSetupPlugin = channel ? getBundledChannelSetupPlugin(channel) : undefined;
+      if (
+        !registeredPlugin &&
+        !bundledSetupPlugin &&
+        !isCatalogChannelInstalled({
+          cfg: nextConfig,
+          entry: catalogEntry,
+          workspaceDir,
+        })
+      ) {
+        const { ensureChannelSetupPluginInstalled } =
+          await import("../channel-setup/plugin-install.js");
+        const prompter = createClackPrompter();
+        const result = await ensureChannelSetupPluginInstalled({
+          cfg: nextConfig,
+          entry: catalogEntry,
+          prompter,
+          workspaceDir,
+          promptInstall: false,
+          promptLocalFallback: isTerminalInteractive(),
+          failureOutput: "caller",
+          ...effectContext(),
+        });
+        if (!result.installed) {
+          const detail =
+            result.error ||
+            (result.status === "skipped"
+              ? "No usable install source."
+              : result.status === "timed_out"
+                ? "The install timed out."
+                : "");
+          runtime.error(
+            `Could not install the plugin for channel "${sanitizeTerminalText(catalogEntry.id)}". Install the plugin manually or verify the install source, then retry.${detail ? `\n${detail}` : ""}`,
+          );
+          runtime.exit(1);
+          return;
+        }
+        nextConfig = result.cfg;
+        pluginRegistrySourceChanged = true;
+        catalogEntry = {
+          ...catalogEntry,
+          ...(result.pluginId ? { pluginId: result.pluginId } : {}),
+        };
+      }
+      channel ??= normalizeChannelId(catalogEntry.id) ?? (catalogEntry.id as ChannelId);
+    }
+
+    if (!channel) {
+      const hint = catalogEntry
+        ? `Plugin ${catalogEntry.meta.label} could not be loaded after install. Run openclaw doctor --fix, then retry openclaw channels add.`
+        : formatUnknownChannelMessage({ channel: rawChannel });
+      runtime.error(hint);
+      runtime.exit(1);
+      return;
+    }
+
+    const selectedChannel = channel;
+    const unsupportedAddMessage = () =>
+      `${formatUnsupportedChannelActionMessage({
+        channel: selectedChannel,
+        action: "non-interactive add",
+      })} Run ${formatCliCommand("openclaw channels add")} with no flags for guided setup.`;
+    return await withCommandPluginMetadata(
+      { config: nextConfig, workspaceDir: resolveWorkspaceDir() },
+      async () => {
+        const plugin = await loadScopedPlugin(selectedChannel, catalogEntry?.pluginId);
+        if (!plugin) {
+          runtime.error(unsupportedAddMessage());
+          runtime.exit(1);
+          return;
+        }
+        const prepared = await prepareChannelAccountConfiguration({
+          cfg: nextConfig,
+          plugin,
+          requestedAccountId: account,
+          resolveInput: () =>
+            buildChannelSetupInput(opts, plugin.setupContract ? "contract" : "legacy"),
+          ...effectContext(),
+        });
+        if (!prepared.ok) {
+          runtime.error(
+            prepared.error.kind === "unsupported"
+              ? unsupportedAddMessage()
+              : prepared.error.message,
+          );
+          runtime.exit(1);
+          return;
+        }
+        const applied = await applyPreparedChannelAccountConfiguration({
+          cfg: nextConfig,
+          channel: selectedChannel,
+          prepared: prepared.value,
+          ...effectContext(),
+        });
+        nextConfig = normalizeExternalChannelSetupConfig({
+          cfg: applied.nextConfig,
+          channel: selectedChannel,
+        });
+
+        const committed = await persistChannelPluginConfig({
+          cfg: nextConfig,
+          setup: {
+            previousConfig: cfg,
+            beforePersistentEffect: params?.beforePersistentEffect,
+            assertCurrent: writeSnapshot.writeOptions.assertConfigPathForWrite,
+          },
+          pluginInstalled: pluginRegistrySourceChanged,
+          writeOptions: writeSnapshot.writeOptions,
+          baseHash: writeSnapshot.snapshot.hash,
+          runtime,
+        });
+        runtime.log(
+          `Added ${plugin.meta.label ?? channelLabel(selectedChannel)} account "${applied.accountId}".`,
+        );
+        const afterAccountConfigWritten = applied.afterAccountConfigWritten;
+        if (afterAccountConfigWritten) {
+          const { runCollectedChannelOnboardingPostWriteHooks } = await loadOnboardChannels();
+          await runCollectedChannelOnboardingPostWriteHooks({
+            hooks: [
+              {
+                channel: selectedChannel,
+                accountId: applied.accountId,
+                run: async ({ cfg: writtenCfg, runtime: hookRuntime }) =>
+                  await afterAccountConfigWritten({
+                    previousCfg: cfg,
+                    cfg: writtenCfg,
+                    accountId: applied.accountId,
+                    input: applied.input,
+                    runtime: hookRuntime,
+                  }),
+              },
+            ],
+            configPath: committed.path,
+            ...effectContext(),
+          });
+        }
+      },
+    );
+  } catch (err) {
+    if (err instanceof WizardCancelledError) {
+      runtime.exit(1);
+      return;
+    }
+    throw err;
+  }
 }

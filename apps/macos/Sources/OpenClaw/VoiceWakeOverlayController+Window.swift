@@ -4,29 +4,28 @@ import SwiftUI
 
 extension VoiceWakeOverlayController {
     func present() {
-        if !self.enableUI || ProcessInfo.processInfo.isRunningTests {
-            if !self.model.isVisible {
-                self.model.isVisible = true
-            }
-            return
-        }
+        let isFirst = !self.model.isVisible
+        if isFirst { self.model.isVisible = true }
+        self.presentation.present(self, isFirst)
+    }
+
+    func presentWindow(isFirst: Bool) {
+        if !self.enableUI || ProcessInfo.processInfo.isRunningTests { return }
         self.ensureWindow()
         self.hostingView?.rootView = VoiceWakeOverlayView(controller: self)
         let target = self.targetFrame()
+        let actions = self.actions()
         OverlayPanelFactory.present(
             window: self.window,
-            isVisible: &self.model.isVisible,
+            isFirstPresent: isFirst,
             target: target,
             onFirstPresent: {
-                self.logger.log(
-                    level: .info,
-                    "overlay present windowShown textLen=\(self.model.text.count, privacy: .public)")
                 // Keep the status item in “listening” mode until we explicitly dismiss the overlay.
-                AppStateStore.shared.triggerVoiceEars(ttl: nil)
+                actions?.didPresent()
             },
             onAlreadyVisible: { window in
                 self.updateWindowFrame(animate: true)
-                window.orderFrontRegardless()
+                AppActivation.shared.orderFrontRegardless(window: window)
             })
     }
 
@@ -47,9 +46,12 @@ extension VoiceWakeOverlayController {
 
     /// Reassert window ordering when other panels are shown.
     func bringToFrontIfVisible() {
+        self.presentation.bringToFront(self)
+    }
+
+    func bringNativeWindowToFront() {
         guard self.model.isVisible, let window = self.window else { return }
-        window.level = Self.preferredWindowLevel
-        window.orderFrontRegardless()
+        AppActivation.shared.orderFrontRegardless(window: window, level: Self.preferredWindowLevel)
     }
 
     func targetFrame() -> NSRect {
@@ -64,7 +66,37 @@ extension VoiceWakeOverlayController {
     }
 
     func updateWindowFrame(animate: Bool = false) {
+        self.presentation.updateFrame(self, animate)
+    }
+
+    func updateNativeWindowFrame(animate: Bool) {
         OverlayPanelFactory.applyFrame(window: self.window, target: self.targetFrame(), animate: animate)
+    }
+
+    func animateWindowDismissal(
+        reason: DismissReason,
+        outcome: SendOutcome,
+        completion: @escaping @MainActor @Sendable (DismissalCompletion) -> Void)
+    {
+        guard self.enableUI else {
+            completion(.disabledUI)
+            return
+        }
+        guard let window else {
+            completion(.missingWindow)
+            return
+        }
+        let target = self.dismissTargetFrame(for: window.frame, reason: reason, outcome: outcome)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            window.animator().setFrame(target, display: true)
+            window.animator().alphaValue = 0
+        } completionHandler: {
+            Task { @MainActor in
+                completion(.animated(finishWindow: { window.orderOut(nil) }))
+            }
+        }
     }
 
     func measuredHeight() -> CGFloat {
@@ -89,12 +121,12 @@ extension VoiceWakeOverlayController {
         let used = layout.usedRect(for: container)
 
         let contentHeight = ceil(used.height + (textInset.height * 2))
-        let total = contentHeight + self.verticalPadding * 2
-        self.model.isOverflowing = total > self.maxHeight
+        let errorHeight: CGFloat = self.model.sendError == nil ? 0 : 36
+        let total = contentHeight + self.verticalPadding * 2 + errorHeight
         return max(self.minHeight, min(total, self.maxHeight))
     }
 
-    func dismissTargetFrame(for frame: NSRect, reason: DismissReason, outcome: SendOutcome) -> NSRect? {
+    func dismissTargetFrame(for frame: NSRect, reason: DismissReason, outcome: SendOutcome) -> NSRect {
         switch (reason, outcome) {
         case (.empty, _):
             let scale: CGFloat = 0.95

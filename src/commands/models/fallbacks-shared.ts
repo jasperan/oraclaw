@@ -1,20 +1,27 @@
-import { buildModelAliasIndex, resolveModelRefFromString } from "../../agents/model-selection.js";
-import type { OpenClawConfig } from "../../config/config.js";
+import { terminalText } from "../../../packages/terminal-core/src/safe-text.js";
+import { formatCliCommand } from "../../cli/command-format.js";
+import { captureRuntimeConfigAsyncReader } from "../../config/config.js";
 import { logConfigUpdated } from "../../config/logging.js";
 import { resolveAgentModelFallbackValues, toAgentModelListLike } from "../../config/model-input.js";
-import type { RuntimeEnv } from "../../runtime.js";
-import { loadModelsConfig } from "./load-config.js";
+import type { AgentModelEntryConfig } from "../../config/types.agent-defaults.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { type RuntimeEnv, writeRuntimeJson, writeRuntimeStdout } from "../../runtime.js";
 import {
-  DEFAULT_PROVIDER,
   ensureFlagCompatibility,
   mergePrimaryFallbackConfig,
   modelKey,
+  requireKnownModelProvider,
   resolveModelTarget,
-  resolveModelKeysFromEntries,
+  resolveModelRefsFromEntries,
+  upsertCanonicalModelConfigEntry,
   updateConfig,
 } from "./shared.js";
 
 type DefaultsFallbackKey = "model" | "imageModel";
+
+function listCommandForFallbackKey(key: DefaultsFallbackKey): string {
+  return key === "imageModel" ? "models image-fallbacks list" : "models fallbacks list";
+}
 
 function getFallbacks(cfg: OpenClawConfig, key: DefaultsFallbackKey): string[] {
   return resolveAgentModelFallbackValues(cfg.agents?.defaults?.[key]);
@@ -22,7 +29,11 @@ function getFallbacks(cfg: OpenClawConfig, key: DefaultsFallbackKey): string[] {
 
 function patchDefaultsFallbacks(
   cfg: OpenClawConfig,
-  params: { key: DefaultsFallbackKey; fallbacks: string[]; models?: Record<string, unknown> },
+  params: {
+    key: DefaultsFallbackKey;
+    fallbacks: string[];
+    models?: Record<string, AgentModelEntryConfig>;
+  },
 ): OpenClawConfig {
   const existing = toAgentModelListLike(cfg.agents?.defaults?.[params.key]);
   return {
@@ -32,7 +43,7 @@ function patchDefaultsFallbacks(
       defaults: {
         ...cfg.agents?.defaults,
         [params.key]: mergePrimaryFallbackConfig(existing, { fallbacks: params.fallbacks }),
-        ...(params.models ? { models: params.models as never } : undefined),
+        ...(params.models ? { models: params.models } : undefined),
       },
     },
   };
@@ -44,102 +55,89 @@ export async function listFallbacksCommand(
   runtime: RuntimeEnv,
 ) {
   ensureFlagCompatibility(opts);
-  const cfg = await loadModelsConfig({ commandName: `models ${params.key} list`, runtime });
+  const cfg = await captureRuntimeConfigAsyncReader()();
   const fallbacks = getFallbacks(cfg, params.key);
 
   if (opts.json) {
-    runtime.log(JSON.stringify({ fallbacks }, null, 2));
+    writeRuntimeJson(runtime, { fallbacks });
     return;
   }
   if (opts.plain) {
     for (const entry of fallbacks) {
-      runtime.log(entry);
+      writeRuntimeStdout(runtime, terminalText`${entry}`);
     }
     return;
   }
 
-  runtime.log(`${params.label} (${fallbacks.length}):`);
+  runtime.log(terminalText`${params.label} (${fallbacks.length}):`);
   if (fallbacks.length === 0) {
     runtime.log("- none");
     return;
   }
   for (const entry of fallbacks) {
-    runtime.log(`- ${entry}`);
+    runtime.log(terminalText`- ${entry}`);
   }
 }
 
-export async function addFallbackCommand(
+export async function changeFallbacksCommand(
   params: {
     label: string;
     key: DefaultsFallbackKey;
-    logPrefix: string;
-  },
+  } & ({ action: "add" } | { action: "remove"; notFoundLabel: string }),
   modelRaw: string,
   runtime: RuntimeEnv,
 ) {
-  const updated = await updateConfig((cfg) => {
-    const resolved = resolveModelTarget({ raw: modelRaw, cfg });
-    const targetKey = modelKey(resolved.provider, resolved.model);
-    const nextModels = { ...cfg.agents?.defaults?.models } as Record<string, unknown>;
-    if (!nextModels[targetKey]) {
-      nextModels[targetKey] = {};
-    }
-    const existing = getFallbacks(cfg, params.key);
-    const existingKeys = resolveModelKeysFromEntries({ cfg, entries: existing });
-    if (existingKeys.includes(targetKey)) {
-      return cfg;
-    }
-
-    return patchDefaultsFallbacks(cfg, {
-      key: params.key,
-      fallbacks: [...existing, targetKey],
-      models: nextModels,
-    });
-  });
-
-  logConfigUpdated(runtime);
-  runtime.log(`${params.logPrefix}: ${getFallbacks(updated, params.key).join(", ")}`);
-}
-
-export async function removeFallbackCommand(
-  params: {
-    label: string;
-    key: DefaultsFallbackKey;
-    notFoundLabel: string;
-    logPrefix: string;
-  },
-  modelRaw: string,
-  runtime: RuntimeEnv,
-) {
-  const updated = await updateConfig((cfg) => {
-    const resolved = resolveModelTarget({ raw: modelRaw, cfg });
-    const targetKey = modelKey(resolved.provider, resolved.model);
-    const aliasIndex = buildModelAliasIndex({
-      cfg,
-      defaultProvider: DEFAULT_PROVIDER,
-    });
-    const existing = getFallbacks(cfg, params.key);
-    const filtered = existing.filter((entry) => {
-      const resolvedEntry = resolveModelRefFromString({
-        raw: String(entry ?? ""),
-        defaultProvider: DEFAULT_PROVIDER,
-        aliasIndex,
-      });
-      if (!resolvedEntry) {
-        return true;
+  let warning: string | undefined;
+  const updated = await updateConfig(
+    (cfg, context) => {
+      const { runtimeConfig } = context;
+      const resolved = resolveModelTarget({ raw: modelRaw, cfg: runtimeConfig });
+      if (params.action === "add") {
+        warning = requireKnownModelProvider(
+          runtimeConfig,
+          resolved,
+          context.providerRegistryAvailable,
+        ).warning;
       }
-      return modelKey(resolvedEntry.ref.provider, resolvedEntry.ref.model) !== targetKey;
-    });
+      const nextModels = params.action === "add" ? { ...cfg.agents?.defaults?.models } : undefined;
+      const targetKey = nextModels
+        ? upsertCanonicalModelConfigEntry(nextModels, resolved, context)
+        : modelKey(resolved.provider, resolved.model);
+      const existing = getFallbacks(cfg, params.key);
+      const existingKeys = resolveModelRefsFromEntries({
+        cfg: runtimeConfig,
+        entries: getFallbacks(runtimeConfig, params.key),
+      }).map((ref) => (ref ? modelKey(ref.provider, ref.model) : undefined));
+      // Compare effective refs, but filter their source positions so unrelated
+      // placeholders and source-authored values survive the config write.
+      const fallbacks =
+        params.action === "add"
+          ? existingKeys.includes(targetKey)
+            ? existing
+            : [...existing, targetKey]
+          : existing.filter((_, index) => existingKeys[index] !== targetKey);
+      if (params.action === "remove" && fallbacks.length === existing.length) {
+        throw new Error(
+          `${params.notFoundLabel} not found: ${targetKey}. Run ${formatCliCommand(`openclaw ${listCommandForFallbackKey(params.key)}`)} to see configured fallbacks.`,
+        );
+      }
 
-    if (filtered.length === existing.length) {
-      throw new Error(`${params.notFoundLabel} not found: ${targetKey}`);
-    }
+      return patchDefaultsFallbacks(cfg, { key: params.key, fallbacks, models: nextModels });
+    },
+    (_, { runtimeConfig }) => [
+      resolveModelTarget({ raw: modelRaw, cfg: runtimeConfig }),
+      ...resolveModelRefsFromEntries({
+        cfg: runtimeConfig,
+        entries: getFallbacks(runtimeConfig, params.key),
+      }),
+    ],
+  );
 
-    return patchDefaultsFallbacks(cfg, { key: params.key, fallbacks: filtered });
-  });
-
+  if (warning) {
+    runtime.error?.(terminalText`${warning}`);
+  }
   logConfigUpdated(runtime);
-  runtime.log(`${params.logPrefix}: ${getFallbacks(updated, params.key).join(", ")}`);
+  runtime.log(terminalText`${params.label}: ${getFallbacks(updated, params.key).join(", ")}`);
 }
 
 export async function clearFallbacksCommand(
@@ -151,5 +149,5 @@ export async function clearFallbacksCommand(
   });
 
   logConfigUpdated(runtime);
-  runtime.log(params.clearedMessage);
+  runtime.log(terminalText`${params.clearedMessage}`);
 }

@@ -1,41 +1,50 @@
+import type { AcpRuntime } from "@openclaw/acp-core/runtime/types";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { getPluginRuntimeGatewayRequestScope } from "../../plugins/runtime/gateway-request-scope.js";
+import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
 import { AcpRuntimeError } from "./errors.js";
-import type { AcpRuntime } from "./types.js";
 
+/** Registered ACP backend with optional health probe used for auto-selection. */
 export type AcpRuntimeBackend = {
   id: string;
   runtime: AcpRuntime;
   healthy?: () => boolean;
 };
 
+type RegisteredAcpRuntimeBackend = AcpRuntimeBackend & {
+  ownerPluginId?: string;
+};
+
 type AcpRuntimeRegistryGlobalState = {
-  backendsById: Map<string, AcpRuntimeBackend>;
+  backendsById: Map<string, RegisteredAcpRuntimeBackend>;
 };
 
 const ACP_RUNTIME_REGISTRY_STATE_KEY = Symbol.for("openclaw.acpRuntimeRegistryState");
 
-function createAcpRuntimeRegistryGlobalState(): AcpRuntimeRegistryGlobalState {
-  return {
-    backendsById: new Map<string, AcpRuntimeBackend>(),
-  };
-}
-
 function resolveAcpRuntimeRegistryGlobalState(): AcpRuntimeRegistryGlobalState {
-  const runtimeGlobal = globalThis as typeof globalThis & {
-    [ACP_RUNTIME_REGISTRY_STATE_KEY]?: AcpRuntimeRegistryGlobalState;
-  };
-  if (!runtimeGlobal[ACP_RUNTIME_REGISTRY_STATE_KEY]) {
-    runtimeGlobal[ACP_RUNTIME_REGISTRY_STATE_KEY] = createAcpRuntimeRegistryGlobalState();
+  const processStore = process as NodeJS.Process & Record<PropertyKey, unknown>;
+  const existing = processStore[ACP_RUNTIME_REGISTRY_STATE_KEY];
+  if (existing) {
+    (globalThis as Record<PropertyKey, unknown>)[ACP_RUNTIME_REGISTRY_STATE_KEY] = existing;
   }
-  return runtimeGlobal[ACP_RUNTIME_REGISTRY_STATE_KEY];
+  const created = resolveGlobalSingleton<AcpRuntimeRegistryGlobalState>(
+    ACP_RUNTIME_REGISTRY_STATE_KEY,
+    () => ({
+      backendsById: new Map<string, RegisteredAcpRuntimeBackend>(),
+    }),
+    (state) => state.backendsById.clear(),
+    "plugin-registry",
+  );
+  // ACP runtime backends are registered from bundled plugin code and read from
+  // core/test code. In Vitest and Jiti, those can run in different globalThis
+  // contexts while still sharing one Node process.
+  processStore[ACP_RUNTIME_REGISTRY_STATE_KEY] = created;
+  return created;
 }
 
 const ACP_BACKENDS_BY_ID = resolveAcpRuntimeRegistryGlobalState().backendsById;
 
-function normalizeBackendId(id: string | undefined): string {
-  return id?.trim().toLowerCase() || "";
-}
-
-function isBackendHealthy(backend: AcpRuntimeBackend): boolean {
+export function isAcpRuntimeBackendHealthy(backend: AcpRuntimeBackend): boolean {
   if (!backend.healthy) {
     return true;
   }
@@ -47,29 +56,35 @@ function isBackendHealthy(backend: AcpRuntimeBackend): boolean {
 }
 
 export function registerAcpRuntimeBackend(backend: AcpRuntimeBackend): void {
-  const id = normalizeBackendId(backend.id);
+  const id = normalizeOptionalLowercaseString(backend.id) || "";
   if (!id) {
     throw new Error("ACP runtime backend id is required");
   }
   if (!backend.runtime) {
     throw new Error(`ACP runtime backend "${id}" is missing runtime implementation`);
   }
+  const previous = ACP_BACKENDS_BY_ID.get(id);
+  const ownerPluginId =
+    getPluginRuntimeGatewayRequestScope()?.pluginId?.trim() ||
+    (previous?.runtime === backend.runtime ? previous.ownerPluginId : undefined);
   ACP_BACKENDS_BY_ID.set(id, {
     ...backend,
     id,
+    ownerPluginId,
   });
 }
 
 export function unregisterAcpRuntimeBackend(id: string): void {
-  const normalized = normalizeBackendId(id);
+  const normalized = normalizeOptionalLowercaseString(id) || "";
   if (!normalized) {
     return;
   }
   ACP_BACKENDS_BY_ID.delete(normalized);
 }
 
+/** Resolves a backend by id, or the first healthy backend when no id is supplied. */
 export function getAcpRuntimeBackend(id?: string): AcpRuntimeBackend | null {
-  const normalized = normalizeBackendId(id);
+  const normalized = normalizeOptionalLowercaseString(id) || "";
   if (normalized) {
     return ACP_BACKENDS_BY_ID.get(normalized) ?? null;
   }
@@ -77,15 +92,22 @@ export function getAcpRuntimeBackend(id?: string): AcpRuntimeBackend | null {
     return null;
   }
   for (const backend of ACP_BACKENDS_BY_ID.values()) {
-    if (isBackendHealthy(backend)) {
+    if (isAcpRuntimeBackendHealthy(backend)) {
       return backend;
     }
   }
   return ACP_BACKENDS_BY_ID.values().next().value ?? null;
 }
 
+/** Plugin that registered this exact backend runtime, when registration ran in plugin scope. */
+export function resolveAcpRuntimeBackendOwner(backend: AcpRuntimeBackend): string | undefined {
+  const registered = ACP_BACKENDS_BY_ID.get(backend.id);
+  return registered?.runtime === backend.runtime ? registered.ownerPluginId : undefined;
+}
+
+/** Resolves a healthy backend or throws a typed ACP runtime error. */
 export function requireAcpRuntimeBackend(id?: string): AcpRuntimeBackend {
-  const normalized = normalizeBackendId(id);
+  const normalized = normalizeOptionalLowercaseString(id) || "";
   const backend = getAcpRuntimeBackend(normalized || undefined);
   if (!backend) {
     throw new AcpRuntimeError(
@@ -93,7 +115,7 @@ export function requireAcpRuntimeBackend(id?: string): AcpRuntimeBackend {
       "ACP runtime backend is not configured. Install and enable the acpx runtime plugin.",
     );
   }
-  if (!isBackendHealthy(backend)) {
+  if (!isAcpRuntimeBackendHealthy(backend)) {
     throw new AcpRuntimeError(
       "ACP_BACKEND_UNAVAILABLE",
       "ACP runtime backend is currently unavailable. Try again in a moment.",
@@ -108,7 +130,7 @@ export function requireAcpRuntimeBackend(id?: string): AcpRuntimeBackend {
   return backend;
 }
 
-export const __testing = {
+export const testing = {
   resetAcpRuntimeBackendsForTests() {
     ACP_BACKENDS_BY_ID.clear();
   },

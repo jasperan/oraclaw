@@ -1,85 +1,73 @@
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { buildWorkspaceSkillStatus } from "../agents/skills-status.js";
-import type { SkillEntry } from "../agents/skills.js";
+import { stripAnsi } from "../../packages/terminal-core/src/ansi.js";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { buildWorkspaceSkillStatus } from "../skills/discovery/status.js";
+import { writeWorkspaceSkills } from "../skills/test-support/e2e-test-helpers.js";
 import { captureEnv } from "../test-utils/env.js";
 import { formatSkillInfo, formatSkillsCheck, formatSkillsList } from "./skills-cli.format.js";
 
-describe("skills-cli (e2e)", () => {
-  let tempWorkspaceDir = "";
-  let tempBundledDir = "";
+const tempDirs = useAutoCleanupTempDirTracker(afterAll);
+describe("skills descriptor formatting", () => {
   let envSnapshot: ReturnType<typeof captureEnv>;
-
   beforeAll(() => {
     envSnapshot = captureEnv(["OPENCLAW_BUNDLED_SKILLS_DIR"]);
-    tempWorkspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-skills-test-"));
-    tempBundledDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-bundled-skills-test-"));
-    process.env.OPENCLAW_BUNDLED_SKILLS_DIR = tempBundledDir;
+    process.env.OPENCLAW_BUNDLED_SKILLS_DIR = tempDirs.make("openclaw-bundled-skills-test-");
   });
+  afterAll(() => envSnapshot.restore());
 
-  afterAll(() => {
-    if (tempWorkspaceDir) {
-      fs.rmSync(tempWorkspaceDir, { recursive: true, force: true });
-    }
-    if (tempBundledDir) {
-      fs.rmSync(tempBundledDir, { recursive: true, force: true });
-    }
-    envSnapshot.restore();
-  });
-
-  function createEntries(): SkillEntry[] {
-    const baseDir = path.join(tempWorkspaceDir, "peekaboo");
-    return [
+  it("escapes descriptor controls before laying out table cells", async () => {
+    const description = "left\x9b31\tmright\x9b0m";
+    const workspaceDir = tempDirs.make("tab-spacing-");
+    await writeWorkspaceSkills(workspaceDir, [
       {
-        skill: {
-          name: "peekaboo",
-          description: "Capture UI screenshots",
-          source: "openclaw-bundled",
-          filePath: path.join(baseDir, "SKILL.md"),
-          baseDir,
-        } as SkillEntry["skill"],
-        frontmatter: {},
-        metadata: { emoji: "📸" },
+        name: "tab-spacing",
+        description: JSON.stringify(description).replaceAll("\x9b", "\\u009b"),
       },
-    ];
-  }
-
-  it("loads bundled skills and formats them", () => {
-    const entries = createEntries();
-    const report = buildWorkspaceSkillStatus(tempWorkspaceDir, {
-      managedSkillsDir: "/nonexistent",
-      entries,
+    ]);
+    const report = buildWorkspaceSkillStatus(workspaceDir, {
+      managedSkillsDir: path.join(workspaceDir, "managed"),
+      config: { plugins: { enabled: false } },
     });
+    expect(report.skills.find((skill) => skill.name === "tab-spacing")?.description).toBe(
+      description,
+    );
 
-    expect(report.skills.length).toBeGreaterThan(0);
-
-    const listOutput = formatSkillsList(report, {});
-    expect(listOutput).toContain("Skills");
-
-    const checkOutput = formatSkillsCheck(report, {});
-    expect(checkOutput).toContain("Total:");
-
-    const jsonOutput = formatSkillsList(report, { json: true });
-    const parsed = JSON.parse(jsonOutput);
-    expect(parsed.skills).toBeInstanceOf(Array);
+    const row = stripAnsi(formatSkillsList(report, {}))
+      .split("\n")
+      .find((line) => line.includes("tab-spacing"));
+    expect(row?.split(/[|│]/u)[3]?.trim()).toBe("left\\tright");
   });
 
-  it("formats info for a real bundled skill (peekaboo)", () => {
-    const entries = createEntries();
-    const report = buildWorkspaceSkillStatus(tempWorkspaceDir, {
-      managedSkillsDir: "/nonexistent",
-      entries,
+  it.each([
+    "{openclaw: {emoji: lobster, homepage: https://example.test/skill}}",
+    "{openclaw:{emoji:'lobster',homepage:'https://example.test/skill'}}",
+    "\n  openclaw:\n    emoji: lobster\n    homepage: https://example.test/skill",
+  ])("preserves whitespace and metadata in skills JSON output: %s", async (metadata) => {
+    const workspaceDir = tempDirs.make("json-whitespace-");
+    const managedSkillsDir = path.join(workspaceDir, "managed\tlocal");
+    const description = "First paragraph.\nSecond\tcolumn.\r\nThird paragraph.";
+    await writeWorkspaceSkills(workspaceDir, [
+      { name: "json-whitespace", description: JSON.stringify(description), metadata },
+    ]);
+    const report = buildWorkspaceSkillStatus(workspaceDir, {
+      managedSkillsDir,
+      config: { plugins: { enabled: false } },
     });
+    expect(report.skills[0]?.description).toBe(description);
 
-    const peekaboo = report.skills.find((s) => s.name === "peekaboo");
-    if (!peekaboo) {
-      throw new Error("peekaboo fixture skill missing");
+    const list = JSON.parse(formatSkillsList(report, { json: true }));
+    const info = JSON.parse(formatSkillInfo(report, "json-whitespace", { json: true }));
+    const check = JSON.parse(formatSkillsCheck(report, { json: true }));
+    for (const skill of [list.skills[0], info]) {
+      expect(skill).toMatchObject({
+        emoji: "lobster",
+        homepage: "https://example.test/skill",
+      });
     }
-
-    const output = formatSkillInfo(report, "peekaboo", {});
-    expect(output).toContain("peekaboo");
-    expect(output).toContain("Details:");
+    expect(list.skills[0].description).toBe(description);
+    expect(info.description).toBe(description);
+    expect(list.managedSkillsDir).toBe(managedSkillsDir);
+    expect(check.managedSkillsDir).toBe(managedSkillsDir);
   });
 });

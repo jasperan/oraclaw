@@ -1,6 +1,11 @@
 import Foundation
+import ImageIO
+import Intents
+import LinkPresentation
 import OpenClawKit
+import OpenClawProtocol
 import os
+import PDFKit
 import UIKit
 import UniformTypeIdentifiers
 
@@ -12,24 +17,59 @@ final class ShareViewController: UIViewController {
         var content: String
     }
 
-    private struct ExtractedShareContent {
-        var payload: SharedContentPayload
-        var attachments: [ShareAttachment]
+    /// Keeps the encoded payload with its preview so the compose card can show
+    /// thumbnails without re-decoding base64 content.
+    private struct LoadedAttachment {
+        var payload: ShareAttachment
+        var preview: UIImage?
+        /// For documents: kind, page count and size, as the card shows them.
+        var detail: String?
     }
 
-    private let logger = Logger(subsystem: "ai.openclaw.ios", category: "ShareExtension")
-    private var statusLabel: UILabel?
-    private let draftTextView = UITextView()
-    private let sendButton = UIButton(type: .system)
-    private let cancelButton = UIButton(type: .system)
+    private struct ExtractedShareContent {
+        var payload: SharedContentPayload
+        var attachments: [LoadedAttachment]
+        var attachmentSummary: ShareAttachmentSummary
+        var documentTooLarge: Bool = false
+        var attachmentError: ShareImageProcessor.ProcessError?
+    }
+
+    private let logger = Logger(subsystem: "ai.openclawfoundation.app", category: "ShareExtension")
+    private let composeView = ShareComposeView()
     private var didPrepareDraft = false
     private var isSending = false
     private var pendingAttachments: [ShareAttachment] = []
+    private var sharedPayload = SharedContentPayload(title: nil, url: nil, text: nil)
+    /// nil while "New Session" is chosen.
+    private var selectedSessionKey: String?
+    private var homeSessionKey: String?
+    private var homeAgentID: String?
+    private lazy var newSessionKey = ShareDestinationPlan.newSessionKey(agentID: self.homeAgentID)
+    private var linkMetadataProvider: LPMetadataProvider?
+    /// Keep omission state controller-owned so send cannot bypass the disabled UI.
+    private var attachmentBlockReason: ShareAttachmentBlockReason?
+
+    override func loadView() {
+        self.view = self.composeView
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        self.preferredContentSize = CGSize(width: UIScreen.main.bounds.width, height: 420)
-        self.setupUI()
+        self.composeView.onSend = { [weak self] in self?.handleSendTap() }
+        self.composeView.onCancel = { [weak self] in
+            self?.linkMetadataProvider?.cancel()
+            self?.extensionContext?.completeRequest(returningItems: nil)
+        }
+        self.composeView.onSelectDestination = { [weak self] key in
+            self?.selectedSessionKey = key
+        }
+    }
+
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        if let screen = self.view.window?.windowScene?.screen {
+            self.preferredContentSize = CGSize(width: screen.bounds.width, height: 420)
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -39,189 +79,214 @@ final class ShareViewController: UIViewController {
         Task { await self.prepareDraft() }
     }
 
-    private func setupUI() {
-        self.view.backgroundColor = .systemBackground
-
-        self.draftTextView.translatesAutoresizingMaskIntoConstraints = false
-        self.draftTextView.font = .preferredFont(forTextStyle: .body)
-        self.draftTextView.backgroundColor = UIColor.secondarySystemBackground
-        self.draftTextView.layer.cornerRadius = 10
-        self.draftTextView.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
-
-        self.sendButton.translatesAutoresizingMaskIntoConstraints = false
-        self.sendButton.setTitle("Send to OpenClaw", for: .normal)
-        self.sendButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
-        self.sendButton.addTarget(self, action: #selector(self.handleSendTap), for: .touchUpInside)
-        self.sendButton.isEnabled = false
-
-        self.cancelButton.translatesAutoresizingMaskIntoConstraints = false
-        self.cancelButton.setTitle("Cancel", for: .normal)
-        self.cancelButton.addTarget(self, action: #selector(self.handleCancelTap), for: .touchUpInside)
-
-        let buttons = UIStackView(arrangedSubviews: [self.cancelButton, self.sendButton])
-        buttons.translatesAutoresizingMaskIntoConstraints = false
-        buttons.axis = .horizontal
-        buttons.alignment = .fill
-        buttons.distribution = .fillEqually
-        buttons.spacing = 12
-
-        self.view.addSubview(self.draftTextView)
-        self.view.addSubview(buttons)
-
-        NSLayoutConstraint.activate([
-            self.draftTextView.topAnchor.constraint(equalTo: self.view.safeAreaLayoutGuide.topAnchor, constant: 14),
-            self.draftTextView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 14),
-            self.draftTextView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -14),
-            self.draftTextView.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -12),
-
-            buttons.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 14),
-            buttons.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -14),
-            buttons.bottomAnchor.constraint(equalTo: self.view.keyboardLayoutGuide.topAnchor, constant: -8),
-            buttons.heightAnchor.constraint(equalToConstant: 44),
-        ])
-    }
-
     private func prepareDraft() async {
-        let traceId = UUID().uuidString
         ShareGatewayRelaySettings.saveLastEvent("Share opened.")
-        self.showStatus("Preparing share…")
-        self.logger.info("share begin trace=\(traceId, privacy: .public)")
+        self.composeView.apply(.preparing)
+        var config = ShareGatewayRelaySettings.loadConfig()
+        var recent: ShareRecentDestinations?
+        if let initialConfig = config {
+            recent = await ShareGatewayRelaySettings
+                .loadRecentDestinations(gatewayStableID: initialConfig.gatewayStableID)
+            guard !Task.isCancelled else { return }
+            if !ShareGatewayRelaySettings.isCurrentDestinationRoute(initialConfig) {
+                config = ShareGatewayRelaySettings.loadConfig()
+                recent = nil
+            }
+        }
+        var addressed: IOSShareSuggestion?
+        if let intent = self.extensionContext?.intent {
+            do {
+                addressed = try Self.addressedSuggestion(intent, config: config)
+            } catch {
+                self.configureDestination(config: config, addressed: nil, recent: recent)
+                self.composeView.apply(.blocked(error.localizedDescription))
+                return
+            }
+        }
+        self.configureDestination(config: config, addressed: addressed, recent: recent)
         let extracted = await self.extractSharedContent()
         let payload = extracted.payload
-        self.pendingAttachments = extracted.attachments
-        self.logger.info(
-            "share payload trace=\(traceId, privacy: .public) titleChars=\(payload.title?.count ?? 0) textChars=\(payload.text?.count ?? 0) hasURL=\(payload.url != nil) imageAttachments=\(self.pendingAttachments.count)"
-        )
-        let message = self.composeDraft(from: payload)
-        await MainActor.run {
-            self.draftTextView.text = message
-            self.sendButton.isEnabled = true
-            self.draftTextView.becomeFirstResponder()
-        }
-        if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        self.sharedPayload = payload
+        self.pendingAttachments = extracted.attachments.map(\.payload)
+        self.attachmentBlockReason = ShareAttachmentBlockReason.resolve(
+            hasImageProcessingError: extracted.attachmentError != nil,
+            documentTooLarge: extracted.documentTooLarge,
+            summary: extracted.attachmentSummary)
+        let draft = ShareDraftComposer.draft(from: payload)
+        self.composeView.setDraft(draft)
+        self.composeView.setAttachment(Self.preview(payload: payload, attachments: extracted.attachments))
+        if let blockReason = self.attachmentBlockReason {
+            self.applyAttachmentBlockReason(blockReason)
+        } else if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.composeView.apply(.ready)
             ShareGatewayRelaySettings.saveLastEvent("Share ready: waiting for message input.")
-            self.showStatus("Add a message, then tap Send.")
         } else {
+            self.composeView.apply(.ready)
             ShareGatewayRelaySettings.saveLastEvent("Share ready: draft prepared.")
-            self.showStatus("Edit text, then tap Send.")
+        }
+        // Focus only once the field is editable, or the keyboard never comes up.
+        self.composeView.focusDraft()
+        if let url = payload.url {
+            self.loadLinkImage(for: url)
         }
     }
 
-    @objc
+    /// The sheet sends to the agent's main chat unless the person picks another session.
+    private func configureDestination(
+        config: ShareGatewayRelayConfig?,
+        addressed: IOSShareSuggestion?,
+        recent: ShareRecentDestinations?)
+    {
+        guard let homeKey = addressed?.contact.sessionKey ?? config?.sessionKey else {
+            self.composeView.setRecipient(.app)
+            self.composeView.setDestinations([], selectedKey: nil)
+            return
+        }
+        self.homeSessionKey = homeKey
+        self.selectedSessionKey = homeKey
+        let recentAgent = ShareDestinationPlan.sharesAgent(homeKey: homeKey, recent: recent) ? recent : nil
+        self.homeAgentID = ShareDestinationPlan.homeAgentID(homeKey: homeKey, recent: recent)
+        let contact = addressed?.contact ?? config?.contact.flatMap { contact in
+            ShareDestinationPlan.agentID(of: contact.sessionKey) == self.homeAgentID ? contact : nil
+        }
+        self.composeView.setRecipient(ShareRecipientLook.resolve(
+            contactName: contact?.name,
+            contactAvatar: contact?.avatar,
+            recent: recentAgent))
+        self.composeView.setDestinations(
+            ShareDestinationPlan.choices(homeKey: homeKey, recent: recent),
+            selectedKey: homeKey)
+    }
+
+    private static func preview(
+        payload: SharedContentPayload,
+        attachments: [LoadedAttachment]) -> ShareAttachmentPreview?
+    {
+        if let document = attachments.first(where: { $0.payload.type == "file" }) {
+            return .document(
+                name: document.payload.fileName,
+                detail: document.detail ?? "",
+                firstPage: document.preview)
+        }
+        let photos = attachments.compactMap(\.preview)
+        if !photos.isEmpty {
+            return .photos(photos)
+        }
+        guard let url = payload.url else { return nil }
+        let host = url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? url.absoluteString
+        let title = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines).trimmedNonEmpty ?? host
+        return .link(title: title, domain: host)
+    }
+
+    /// One light request for the page's preview image. The card is already complete without it.
+    private func loadLinkImage(for url: URL) {
+        let provider = LPMetadataProvider()
+        provider.timeout = 8
+        self.linkMetadataProvider = provider
+        Task { @MainActor [weak self] in
+            guard let metadata = try? await provider.startFetchingMetadata(for: url),
+                  let itemProvider = metadata.imageProvider ?? metadata.iconProvider,
+                  let self,
+                  let data = await self.loadDataValue(from: itemProvider, typeIdentifier: UTType.image.identifier),
+                  let image = Self.previewImage(from: data)
+            else { return }
+            self.composeView.setLinkImage(image)
+        }
+    }
+
     private func handleSendTap() {
         guard !self.isSending else { return }
         Task { await self.sendCurrentDraft() }
     }
 
-    @objc
-    private func handleCancelTap() {
-        self.extensionContext?.completeRequest(returningItems: nil)
-    }
-
     private func sendCurrentDraft() async {
-        let message = await MainActor.run { self.draftTextView.text ?? "" }
-        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        if let blockReason = self.attachmentBlockReason {
+            self.applyAttachmentBlockReason(blockReason)
+            return
+        }
+        let trimmed = ShareDraftComposer.message(draft: self.composeView.draftText, payload: self.sharedPayload)
+        guard !trimmed.isEmpty || !self.pendingAttachments.isEmpty else {
             ShareGatewayRelaySettings.saveLastEvent("Share blocked: message is empty.")
-            self.showStatus("Message is empty.")
+            self.composeView.apply(.failed(NSLocalizedString(
+                "Message is empty.",
+                comment: "Share extension empty message status")))
             return
         }
 
-        await MainActor.run {
-            self.isSending = true
-            self.sendButton.isEnabled = false
-            self.cancelButton.isEnabled = false
-        }
-        self.showStatus("Sending to OpenClaw gateway…")
+        self.isSending = true
+        self.composeView.apply(.sending)
         ShareGatewayRelaySettings.saveLastEvent("Sending to gateway…")
         do {
-            try await self.sendMessageToGateway(trimmed, attachments: self.pendingAttachments)
+            try await self.sendMessageToGateway(
+                trimmed,
+                attachments: self.pendingAttachments,
+                sessionKey: self.selectedSessionKey ?? self.newSessionKey)
             ShareGatewayRelaySettings.saveLastEvent(
                 "Sent to gateway (\(trimmed.count) chars, \(self.pendingAttachments.count) attachment(s)).")
-            self.showStatus("Sent to OpenClaw.")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                self.extensionContext?.completeRequest(returningItems: nil)
-            }
+            self.composeView.apply(.sent)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            // Give the success state a visible beat before the sheet dismisses.
+            try? await Task.sleep(for: .milliseconds(600))
+            self.extensionContext?.completeRequest(returningItems: nil)
         } catch {
             self.logger.error("share send failed reason=\(error.localizedDescription, privacy: .public)")
             ShareGatewayRelaySettings.saveLastEvent("Send failed: \(error.localizedDescription)")
-            self.showStatus("Send failed: \(error.localizedDescription)")
-            await MainActor.run {
-                self.isSending = false
-                self.sendButton.isEnabled = true
-                self.cancelButton.isEnabled = true
-            }
+            self.isSending = false
+            self.composeView.apply(.failed(String(
+                format: NSLocalizedString("Send failed: %@", comment: "Share extension failure status"),
+                error.localizedDescription)))
         }
     }
 
-    private func sendMessageToGateway(_ message: String, attachments: [ShareAttachment]) async throws {
-        guard let config = ShareGatewayRelaySettings.loadConfig() else {
+    private func sendMessageToGateway(
+        _ message: String,
+        attachments: [ShareAttachment],
+        sessionKey: String) async throws
+    {
+        guard let config = ShareGatewayRelaySettings.loadConfigDiscardingUnscopedDeviceAuth() else {
+            throw Self.gatewayError(10, message: NSLocalizedString(
+                "OpenClaw is not connected to a gateway yet.",
+                comment: "Share extension missing gateway error"))
+        }
+        guard config.requiresForegroundSignIn != true else {
             throw NSError(
                 domain: "OpenClawShare",
-                code: 10,
-                userInfo: [NSLocalizedDescriptionKey: "OpenClaw is not connected to a gateway yet."])
+                code: 12,
+                userInfo: [NSLocalizedDescriptionKey: NSLocalizedString(
+                    "This gateway uses Cloudflare Access. Open OpenClaw and send from the app; your share stays here.",
+                    comment: "Share extension foreground browser sign-in requirement")])
         }
         guard let url = URL(string: config.gatewayURLString) else {
-            throw NSError(
-                domain: "OpenClawShare",
-                code: 11,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid saved gateway URL."])
+            throw Self.gatewayError(11, message: NSLocalizedString(
+                "Invalid saved gateway URL.",
+                comment: "Share extension invalid gateway error"))
         }
 
+        let addressed = try self.extensionContext?.intent.map { try Self.addressedSuggestion($0, config: config) }
         let gateway = GatewayNodeSession()
         defer {
             Task { await gateway.disconnect() }
         }
-        let makeOptions: (String) -> GatewayConnectOptions = { clientId in
-            GatewayConnectOptions(
-                role: "node",
-                scopes: [],
-                caps: [],
-                commands: [],
-                permissions: [:],
-                clientId: clientId,
-                clientMode: "node",
-                clientDisplayName: "OpenClaw Share",
-                includeDeviceIdentity: false)
-        }
-
-        do {
-            try await gateway.connect(
-                url: url,
+        try await gateway.connect(
+            url: url,
+            credentials: GatewayNodeSessionCredentials(
                 token: config.token,
-                password: config.password,
-                connectOptions: makeOptions("openclaw-ios"),
-                sessionBox: nil,
-                onConnected: {},
-                onDisconnected: { _ in },
-                onInvoke: { req in
-                    BridgeInvokeResponse(
-                        id: req.id,
-                        ok: false,
-                        error: OpenClawNodeError(
-                            code: .invalidRequest,
-                            message: "share extension does not support node invoke"))
-                })
-        } catch {
-            let expectsLegacyClientId = self.shouldRetryWithLegacyClientId(error)
-            guard expectsLegacyClientId else { throw error }
-            try await gateway.connect(
-                url: url,
-                token: config.token,
-                password: config.password,
-                connectOptions: makeOptions("moltbot-ios"),
-                sessionBox: nil,
-                onConnected: {},
-                onDisconnected: { _ in },
-                onInvoke: { req in
-                    BridgeInvokeResponse(
-                        id: req.id,
-                        ok: false,
-                        error: OpenClawNodeError(
-                            code: .invalidRequest,
-                            message: "share extension does not support node invoke"))
-                })
-        }
+                password: config.password),
+            connectOptions: ShareGatewayRelaySettings.connectOptions(gatewayStableID: config.gatewayStableID),
+            sessionBox: ShareGatewayRelaySettings.webSocketSessionBox(
+                tlsFingerprintSHA256: config.tlsFingerprintSHA256,
+                requiresSystemTrust: config.basicProxyLogin != nil),
+            extraHeadersProvider: { try ShareGatewayRelaySettings.currentCustomHeaders(for: config) },
+            onConnected: {},
+            onDisconnected: { _ in },
+            onInvoke: { req in
+                BridgeInvokeResponse(
+                    id: req.id,
+                    ok: false,
+                    error: OpenClawNodeError(
+                        code: .invalidRequest,
+                        message: "share extension does not support node invoke"))
+            })
 
         struct AgentRequestPayload: Codable {
             var message: String
@@ -239,11 +304,14 @@ final class ShareViewController: UIViewController {
 
         let deliveryChannel = config.deliveryChannel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let deliveryTo = config.deliveryTo?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canDeliverToRoute = (deliveryChannel?.isEmpty == false) && (deliveryTo?.isEmpty == false)
+        let canDeliverToRoute = ShareDestinationPlan.deliversToSavedRoute(
+            selectedKey: sessionKey,
+            routeSessionKey: config.sessionKey,
+            isAddressed: addressed != nil) && (deliveryChannel?.isEmpty == false) && (deliveryTo?.isEmpty == false)
 
         let params = AgentRequestPayload(
             message: message,
-            sessionKey: config.sessionKey,
+            sessionKey: sessionKey,
             thinking: "low",
             deliver: canDeliverToRoute,
             attachments: attachments.isEmpty ? nil : attachments,
@@ -254,288 +322,158 @@ final class ShareViewController: UIViewController {
             timeoutSeconds: nil,
             key: UUID().uuidString)
         let data = try JSONEncoder().encode(params)
-        guard let json = String(data: data, encoding: .utf8) else {
-            throw NSError(
-                domain: "OpenClawShare",
-                code: 12,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to encode chat payload."])
-        }
-        struct NodeEventParams: Codable {
-            var event: String
-            var payloadJSON: String
-        }
-        let eventData = try JSONEncoder().encode(NodeEventParams(event: "agent.request", payloadJSON: json))
-        guard let nodeEventParams = String(data: eventData, encoding: .utf8) else {
-            throw NSError(
-                domain: "OpenClawShare",
-                code: 13,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to encode node event payload."])
-        }
-        _ = try await gateway.request(method: "node.event", paramsJSON: nodeEventParams, timeoutSeconds: 25)
-    }
-
-    private func shouldRetryWithLegacyClientId(_ error: Error) -> Bool {
-        if let gatewayError = error as? GatewayResponseError {
-            let code = gatewayError.code.lowercased()
-            let message = gatewayError.message.lowercased()
-            let pathValue = (gatewayError.details["path"]?.value as? String)?.lowercased() ?? ""
-            let mentionsClientIdPath =
-                message.contains("/client/id") || message.contains("client id")
-                || pathValue.contains("/client/id")
-            let isInvalidConnectParams =
-                (code.contains("invalid") && code.contains("connect"))
-                || message.contains("invalid connect params")
-            if isInvalidConnectParams && mentionsClientIdPath {
-                return true
-            }
-        }
-
-        let text = error.localizedDescription.lowercased()
-        return text.contains("invalid connect params")
-            && (text.contains("/client/id") || text.contains("client id"))
-    }
-
-    private func showStatus(_ text: String) {
-        DispatchQueue.main.async {
-            let label: UILabel
-            if let existing = self.statusLabel {
-                label = existing
-            } else {
-                let newLabel = UILabel()
-                newLabel.translatesAutoresizingMaskIntoConstraints = false
-                newLabel.numberOfLines = 0
-                newLabel.textAlignment = .center
-                newLabel.font = .preferredFont(forTextStyle: .body)
-                newLabel.textColor = .label
-                newLabel.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.92)
-                newLabel.layer.cornerRadius = 12
-                newLabel.clipsToBounds = true
-                newLabel.layoutMargins = UIEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
-                self.view.addSubview(newLabel)
-                NSLayoutConstraint.activate([
-                    newLabel.leadingAnchor.constraint(equalTo: self.view.leadingAnchor, constant: 18),
-                    newLabel.trailingAnchor.constraint(equalTo: self.view.trailingAnchor, constant: -18),
-                    newLabel.bottomAnchor.constraint(equalTo: self.sendButton.topAnchor, constant: -10),
-                ])
-                self.statusLabel = newLabel
-                label = newLabel
-            }
-            label.text = "  \(text)  "
+        let json = String(bytes: data, encoding: .utf8)!
+        let eventData = try JSONEncoder().encode(NodeEventParams(event: "agent.request", payloadjson: json))
+        let nodeEventParams = String(bytes: eventData, encoding: .utf8)!
+        let result = try await gateway.request(method: "node.event", paramsJSON: nodeEventParams, timeoutSeconds: 25)
+        try ShareSendAdmissionError.requireAccepted(result)
+        // Share suggestions point to the main chat, so only sends to that chat are donated to iOS.
+        if let addressed {
+            if sessionKey == addressed.contact.sessionKey { addressed.donate() }
+        } else if let suggestion = IOSShareSuggestion(config),
+                  sessionKey == config.sessionKey,
+                  config.sessionKey == suggestion.contact.sessionKey || !config.sessionKey.hasPrefix("agent:")
+        {
+            suggestion.donate()
         }
     }
 
-    private func composeDraft(from payload: SharedContentPayload) -> String {
-        var lines: [String] = []
-        let title = self.sanitizeDraftFragment(payload.title)
-        let text = self.sanitizeDraftFragment(payload.text)
-        let url = payload.url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        if let title, !title.isEmpty { lines.append(title) }
-        if let text, !text.isEmpty { lines.append(text) }
-        if !url.isEmpty { lines.append(url) }
-
-        return lines.joined(separator: "\n\n")
+    private static func addressedSuggestion(
+        _ intent: INIntent,
+        config: ShareGatewayRelayConfig?) throws -> IOSShareSuggestion
+    {
+        guard let suggestion = IOSShareSuggestion(intent: intent, config: config)
+        else {
+            throw self.gatewayError(13, message: NSLocalizedString(
+                "This suggestion is out of date. Close this sheet, then share to OpenClaw instead.",
+                comment: "A stale share suggestion; choose the app from the share sheet instead"))
+        }
+        return suggestion
     }
 
-    private func sanitizeDraftFragment(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let banned = [
-            "shared from ios.",
-            "text:",
-            "shared attachment(s):",
-            "please help me with this.",
-            "please help me with this.w",
-        ]
-        let cleanedLines = raw
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { line in
-                guard !line.isEmpty else { return false }
-                let lowered = line.lowercased()
-                return !banned.contains { lowered == $0 || lowered.hasPrefix($0) }
-            }
-        let cleaned = cleanedLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? nil : cleaned
+    private static func gatewayError(_ code: Int, message: String) -> NSError {
+        NSError(domain: "OpenClawShare", code: code, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     private func extractSharedContent() async -> ExtractedShareContent {
         guard let items = self.extensionContext?.inputItems as? [NSExtensionItem] else {
             return ExtractedShareContent(
                 payload: SharedContentPayload(title: nil, url: nil, text: nil),
-                attachments: [])
+                attachments: [],
+                attachmentSummary: ShareAttachmentSummary(),
+                attachmentError: nil)
         }
 
-        var title: String?
-        var sharedURL: URL?
-        var sharedText: String?
-        var imageCount = 0
-        var videoCount = 0
-        var fileCount = 0
-        var unknownCount = 0
-        var attachments: [ShareAttachment] = []
+        let providerContent = await ShareContentExtractor.extract(from: items)
+        var attachments: [LoadedAttachment] = []
+        var attachmentSummary = providerContent.attachmentSummary
+        var attachmentError: ShareImageProcessor.ProcessError?
         let maxImageAttachments = 3
 
-        for item in items {
-            if title == nil {
-                title = item.attributedTitle?.string ?? item.attributedContentText?.string
-            }
-
-            for provider in item.attachments ?? [] {
-                if sharedURL == nil {
-                    sharedURL = await self.loadURL(from: provider)
-                }
-
-                if sharedText == nil {
-                    sharedText = await self.loadText(from: provider)
-                }
-
-                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                    imageCount += 1
-                    if attachments.count < maxImageAttachments,
-                       let attachment = await self.loadImageAttachment(from: provider, index: attachments.count)
-                    {
-                        attachments.append(attachment)
-                    }
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
-                    videoCount += 1
-                } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                    fileCount += 1
-                } else {
-                    unknownCount += 1
-                }
-
+        for provider in providerContent.imageProviders.prefix(maxImageAttachments) {
+            guard attachmentError == nil else { break }
+            do {
+                let attachment = try await self.loadImageAttachment(
+                    from: provider,
+                    index: attachments.count)
+                attachments.append(attachment)
+            } catch {
+                attachmentError = error as? ShareImageProcessor.ProcessError ?? .encodeFailed
             }
         }
-
-        _ = imageCount
-        _ = videoCount
-        _ = fileCount
-        _ = unknownCount
-
+        attachmentSummary.acceptedImageCount = attachments.count
+        for document in providerContent.documents {
+            let summary = Self.documentSummary(document)
+            attachments.append(LoadedAttachment(
+                payload: ShareAttachment(
+                    type: "file",
+                    mimeType: document.mimeType,
+                    fileName: document.fileName,
+                    content: document.data.base64EncodedString()),
+                preview: summary.firstPage,
+                detail: summary.detail))
+        }
         return ExtractedShareContent(
-            payload: SharedContentPayload(title: title, url: sharedURL, text: sharedText),
-            attachments: attachments)
+            payload: providerContent.payload,
+            attachments: attachments,
+            attachmentSummary: attachmentSummary,
+            documentTooLarge: providerContent.documentTooLarge,
+            attachmentError: attachmentError)
     }
 
-    private func loadImageAttachment(from provider: NSItemProvider, index: Int) async -> ShareAttachment? {
-        let imageUTI = self.preferredImageTypeIdentifier(from: provider) ?? UTType.image.identifier
+    private func loadImageAttachment(from provider: NSItemProvider, index: Int) async throws -> LoadedAttachment {
+        let imageUTI = provider.registeredTypeIdentifiers.first {
+            UTType($0)?.conforms(to: .image) == true
+        } ?? UTType.image.identifier
         guard let rawData = await self.loadDataValue(from: provider, typeIdentifier: imageUTI) else {
-            return nil
+            throw ShareImageProcessor.ProcessError.invalidImage
         }
 
-        let maxBytes = 5_000_000
-        guard let image = UIImage(data: rawData),
-              let data = self.normalizedJPEGData(from: image, maxBytes: maxBytes)
-        else {
-            return nil
+        let data = try await Task.detached(priority: .userInitiated) {
+            try ShareImageProcessor.processForUpload(data: rawData)
+        }.value
+        guard let preview = Self.previewImage(from: data) else {
+            throw ShareImageProcessor.ProcessError.invalidImage
         }
 
-        return ShareAttachment(
-            type: "image",
-            mimeType: "image/jpeg",
-            fileName: "shared-image-\(index + 1).jpg",
-            content: data.base64EncodedString())
+        return LoadedAttachment(
+            payload: ShareAttachment(
+                type: "image",
+                mimeType: "image/jpeg",
+                fileName: "shared-image-\(index + 1).jpg",
+                content: data.base64EncodedString()),
+            preview: preview)
     }
 
-    private func preferredImageTypeIdentifier(from provider: NSItemProvider) -> String? {
-        for identifier in provider.registeredTypeIdentifiers {
-            guard let utType = UTType(identifier) else { continue }
-            if utType.conforms(to: .image) {
-                return identifier
-            }
+    /// The file is already in memory (5 MB at most); PDFKit reads its page count and draws page one small.
+    private static func documentSummary(_ document: ShareDocument) -> (detail: String, firstPage: UIImage?) {
+        let size = ByteCountFormatter.string(fromByteCount: Int64(document.data.count), countStyle: .file)
+        let kind = (document.fileName as NSString).pathExtension.uppercased()
+        guard document.mimeType == "application/pdf", let pdf = PDFDocument(data: document.data) else {
+            return ([kind.trimmedNonEmpty, size].compactMap(\.self).joined(separator: " · "), nil)
         }
-        return nil
+        // The plural forms live in the extension's own catalog; the app catalog holds plain strings only.
+        let pages = String.localizedStringWithFormat(
+            NSLocalizedString(
+                "%lld pages",
+                tableName: "ShareExtension",
+                comment: "Share extension PDF page count"),
+            Int64(pdf.pageCount))
+        let firstPage = pdf.page(at: 0)?.thumbnail(of: CGSize(width: 102, height: 132), for: .mediaBox)
+        return (["PDF", pages, size].joined(separator: " · "), firstPage)
     }
 
-    private func normalizedJPEGData(from image: UIImage, maxBytes: Int) -> Data? {
-        var quality: CGFloat = 0.9
-        while quality >= 0.4 {
-            if let data = image.jpegData(compressionQuality: quality), data.count <= maxBytes {
-                return data
-            }
-            quality -= 0.1
-        }
-        guard let fallback = image.jpegData(compressionQuality: 0.35) else { return nil }
-        if fallback.count <= maxBytes { return fallback }
-        return nil
-    }
-
-    private func loadURL(from provider: NSItemProvider) async -> URL? {
-        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            if let url = await self.loadURLValue(
-                from: provider,
-                typeIdentifier: UTType.url.identifier)
-            {
-                return url
-            }
-        }
-
-        if provider.hasItemConformingToTypeIdentifier(UTType.text.identifier) {
-            if let text = await self.loadTextValue(from: provider, typeIdentifier: UTType.text.identifier),
-               let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
-                   url.scheme != nil
-            {
-                return url
-            }
-        }
-
-        return nil
-    }
-
-    private func loadText(from provider: NSItemProvider) async -> String? {
-        if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-            if let text = await self.loadTextValue(from: provider, typeIdentifier: UTType.plainText.identifier) {
-                return text
-            }
-        }
-
-        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            if let url = await self.loadURLValue(from: provider, typeIdentifier: UTType.url.identifier) {
-                return url.absoluteString
-            }
-        }
-
-        return nil
-    }
-
-    private func loadURLValue(from provider: NSItemProvider, typeIdentifier: String) async -> URL? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-                if let url = item as? URL {
-                    continuation.resume(returning: url)
-                    return
-                }
-                if let str = item as? String, let url = URL(string: str) {
-                    continuation.resume(returning: url)
-                    return
-                }
-                if let ns = item as? NSString, let url = URL(string: ns as String) {
-                    continuation.resume(returning: url)
-                    return
-                }
-                continuation.resume(returning: nil)
-            }
+    private func applyAttachmentBlockReason(_ blockReason: ShareAttachmentBlockReason) {
+        switch blockReason {
+        case .documentTooLarge:
+            self.composeView.apply(.blocked(NSLocalizedString(
+                "This file is larger than 5 MB. Share a smaller file.",
+                comment: "Share extension document size limit")))
+        case .imageProcessingFailed:
+            ShareGatewayRelaySettings.saveLastEvent("Share blocked: image processing failed.")
+            self.composeView.apply(.blocked(NSLocalizedString(
+                "The shared image could not be prepared.",
+                comment: "Share extension image processing failure")))
+        case let .omitted(message):
+            ShareGatewayRelaySettings.saveLastEvent("Share blocked: attachment(s) omitted.")
+            self.composeView.apply(.blocked(message))
         }
     }
 
-    private func loadTextValue(from provider: NSItemProvider, typeIdentifier: String) async -> String? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-                if let text = item as? String {
-                    continuation.resume(returning: text)
-                    return
-                }
-                if let text = item as? NSString {
-                    continuation.resume(returning: text as String)
-                    return
-                }
-                if let text = item as? NSAttributedString {
-                    continuation.resume(returning: text.string)
-                    return
-                }
-                continuation.resume(returning: nil)
-            }
-        }
+    /// Previews are retained for the sheet's lifetime. ImageIO decodes straight to the 336 px
+    /// thumbnail, so a preview never holds a full-size bitmap in the extension's memory.
+    private static func previewImage(from data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(
+            data as CFData,
+            [kCGImageSourceShouldCache: false] as CFDictionary),
+            let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 336,
+                kCGImageSourceShouldCacheImmediately: true,
+            ] as CFDictionary)
+        else { return nil }
+        return UIImage(cgImage: image)
     }
 
     private func loadDataValue(from provider: NSItemProvider, typeIdentifier: String) async -> Data? {

@@ -1,148 +1,282 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
-import {
-  isResolvedSessionVisibleToRequester,
-  looksLikeSessionId,
-  looksLikeSessionKey,
-  resolveDisplaySessionKey,
-  resolveInternalSessionKey,
-  resolveMainSessionAlias,
-  shouldVerifyRequesterSpawnedSessionVisibility,
-  shouldResolveSessionIdInput,
-} from "./sessions-resolution.js";
+import { GatewayClientRequestError } from "../../gateway/client.js";
+const callGatewayMock = vi.fn();
+vi.mock("../../gateway/call.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../gateway/call.js")>();
+  return {
+    ...actual,
+    callGateway: (opts: unknown) => callGatewayMock(opts),
+  };
+});
+let resolution: typeof import("./sessions-resolution.js");
+beforeAll(async () => {
+  resolution = await import("./sessions-resolution.js");
+});
+
+beforeEach(() => {
+  callGatewayMock.mockReset();
+});
+
+it.each(["main", "ops"])(
+  "binds bare-key ownership lookup to the selected agent (%s)",
+  async (agentId) => {
+    callGatewayMock.mockResolvedValue({ key: "shared", agentId });
+    const result = await resolution.lookupRequesterSessionOwnership({
+      requesterSessionKey: "agent:main:dashboard:parent",
+      requesterAgentId: "main",
+      targetSessionKey: "shared",
+      targetAgentId: "ops",
+    });
+    expect(result).toEqual({ ok: true, value: agentId === "ops" });
+  },
+);
+
+function expectResolvedSessionReference(
+  result: Awaited<ReturnType<typeof resolution.resolveSessionReference>>,
+  key: string,
+) {
+  expect(result).toMatchObject({ ok: true, key, displayKey: key, resolvedViaSessionId: false });
+}
+
+function resolveReference(
+  params: Pick<Parameters<typeof resolution.resolveSessionReference>[0], "sessionKey"> &
+    Partial<Parameters<typeof resolution.resolveSessionReference>[0]>,
+) {
+  return resolution.resolveSessionReference({
+    action: "history",
+    alias: "main",
+    mainKey: "main",
+    requesterInternalKey: "agent:main:main",
+    restrictToSpawned: false,
+    ...params,
+  });
+}
+
+async function resolveVisible(
+  sessionKey: string,
+  action: "send" | "history" = "send",
+  requesterSessionKey = "agent:main:main",
+  allowMissingKey = false,
+) {
+  const resolvedSession = await resolveReference({
+    action,
+    sessionKey,
+    requesterInternalKey: requesterSessionKey,
+  });
+  if (!resolvedSession.ok) {
+    throw new Error("Expected session reference");
+  }
+  return resolution.resolveVisibleSessionReference({
+    action,
+    resolvedSession,
+    requesterSessionKey,
+    requesterAgentId: "main",
+    restrictToSpawned: false,
+    visibilitySessionKey: sessionKey,
+    allowMissingKey,
+  });
+}
 
 describe("resolveMainSessionAlias", () => {
-  it("uses normalized main key and global alias for global scope", () => {
-    const cfg = {
-      session: { mainKey: " Primary ", scope: "global" },
-    } as OpenClawConfig;
-
-    expect(resolveMainSessionAlias(cfg)).toEqual({
-      mainKey: "primary",
-      alias: "global",
-      scope: "global",
-    });
-  });
-
-  it("falls back to per-sender defaults", () => {
-    expect(resolveMainSessionAlias({} as OpenClawConfig)).toEqual({
-      mainKey: "main",
-      alias: "main",
-      scope: "per-sender",
-    });
-  });
-
-  it("uses session.mainKey over any legacy routing sessions key", () => {
-    const cfg = {
-      session: { mainKey: "  work ", scope: "per-sender" },
-      routing: { sessions: { mainKey: "legacy-main" } },
-    } as OpenClawConfig;
-
-    expect(resolveMainSessionAlias(cfg)).toEqual({
-      mainKey: "work",
-      alias: "work",
-      scope: "per-sender",
-    });
-  });
+  it.each([
+    [{ session: { mainKey: " Primary ", scope: "global" } }, "primary", "global", "global"],
+    [{}, "main", "main", "per-sender"],
+  ] satisfies Array<[OpenClawConfig, string, string, string]>)(
+    "normalizes %j",
+    (cfg, mainKey, alias, scope) => {
+      expect(resolution.resolveMainSessionAlias(cfg)).toEqual({ mainKey, alias, scope });
+    },
+  );
 });
 
 describe("session key display/internal mapping", () => {
-  it("maps alias and main key to display main", () => {
-    expect(resolveDisplaySessionKey({ key: "global", alias: "global", mainKey: "main" })).toBe(
-      "main",
+  it("preserves literal current when no requester key is provided", () => {
+    expect(resolution.resolveInternalSessionKey({ key: "current", alias: "global" })).toBe(
+      "current",
     );
-    expect(resolveDisplaySessionKey({ key: "main", alias: "global", mainKey: "main" })).toBe(
-      "main",
-    );
+  });
+
+  it("maps interactive client ids to the requester session", () => {
     expect(
-      resolveDisplaySessionKey({ key: "agent:ops:main", alias: "global", mainKey: "main" }),
-    ).toBe("agent:ops:main");
-  });
-
-  it("maps input main to alias for internal routing", () => {
-    expect(resolveInternalSessionKey({ key: "main", alias: "global", mainKey: "main" })).toBe(
-      "global",
-    );
+      resolution.resolveCurrentSessionClientAlias({
+        key: "openclaw-tui",
+        requesterInternalKey: "agent:main:main",
+      }),
+    ).toBe("agent:main:main");
+    expect(resolution.resolveCurrentSessionClientAlias({ key: "openclaw-tui" })).toBeUndefined();
     expect(
-      resolveInternalSessionKey({ key: "agent:ops:main", alias: "global", mainKey: "main" }),
-    ).toBe("agent:ops:main");
-  });
-});
-
-describe("session reference shape detection", () => {
-  it("detects session ids", () => {
-    expect(looksLikeSessionId("d4f5a5a1-9f75-42cf-83a6-8d170e6a1538")).toBe(true);
-    expect(looksLikeSessionId("not-a-uuid")).toBe(false);
-  });
-
-  it("detects canonical session key families", () => {
-    expect(looksLikeSessionKey("main")).toBe(true);
-    expect(looksLikeSessionKey("agent:main:main")).toBe(true);
-    expect(looksLikeSessionKey("cron:daily-report")).toBe(true);
-    expect(looksLikeSessionKey("node:macbook")).toBe(true);
-    expect(looksLikeSessionKey("telegram:group:123")).toBe(true);
-    expect(looksLikeSessionKey("random-slug")).toBe(false);
-  });
-
-  it("treats non-keys as session-id candidates", () => {
-    expect(shouldResolveSessionIdInput("agent:main:main")).toBe(false);
-    expect(shouldResolveSessionIdInput("d4f5a5a1-9f75-42cf-83a6-8d170e6a1538")).toBe(true);
-    expect(shouldResolveSessionIdInput("random-slug")).toBe(true);
+      resolution.resolveCurrentSessionClientAlias({
+        key: "node-host",
+        requesterInternalKey: "agent:main:main",
+      }),
+    ).toBeUndefined();
   });
 });
 
 describe("resolved session visibility checks", () => {
-  it("requires spawned-session verification only for sandboxed key-based cross-session access", () => {
-    expect(
-      shouldVerifyRequesterSpawnedSessionVisibility({
-        requesterSessionKey: "agent:main:main",
-        targetSessionKey: "agent:main:worker",
-        restrictToSpawned: true,
-        resolvedViaSessionId: false,
-      }),
-    ).toBe(true);
-    expect(
-      shouldVerifyRequesterSpawnedSessionVisibility({
-        requesterSessionKey: "agent:main:main",
-        targetSessionKey: "agent:main:worker",
+  it("rejects incognito targets without consulting Gateway", async () => {
+    const sessionKey = "agent:main:dashboard:incognito-private";
+
+    await expect(
+      resolution.resolveVisibleSessionReference({
+        action: "history",
+        resolvedSession: {
+          ok: true,
+          key: sessionKey,
+          displayKey: sessionKey,
+          resolvedViaSessionId: false,
+          requesterOwned: false,
+        },
+        requesterSessionKey: sessionKey,
+        requesterAgentId: "main",
         restrictToSpawned: false,
-        resolvedViaSessionId: false,
+        visibilitySessionKey: sessionKey,
       }),
-    ).toBe(false);
-    expect(
-      shouldVerifyRequesterSpawnedSessionVisibility({
-        requesterSessionKey: "agent:main:main",
-        targetSessionKey: "agent:main:worker",
-        restrictToSpawned: true,
-        resolvedViaSessionId: true,
-      }),
-    ).toBe(false);
-    expect(
-      shouldVerifyRequesterSpawnedSessionVisibility({
-        requesterSessionKey: "agent:main:main",
-        targetSessionKey: "agent:main:main",
-        restrictToSpawned: true,
-        resolvedViaSessionId: false,
-      }),
-    ).toBe(false);
+    ).resolves.toMatchObject({ ok: false, status: "forbidden" });
+    expect(callGatewayMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("resolveSessionReference", () => {
+  it("uses a scoped key's encoded owner before visibility policy", async () => {
+    callGatewayMock.mockImplementation(
+      async (request: { method?: string; params?: { key?: string; agentId?: string } }) => {
+        expect(request.method).toBe("sessions.resolve");
+        expect(request.params).toMatchObject({ key: "Agent:ops:main", agentId: "ops" });
+        return { key: "agent:ops:main", agentId: "ops" };
+      },
+    );
+
+    const result = await resolveReference({
+      sessionKey: "Agent:ops:main",
+      keyAgentId: "main",
+      agentId: "main",
+    });
+
+    expectResolvedSessionReference(result, "agent:ops:main");
   });
 
-  it("returns true immediately when spawned-session verification is not required", async () => {
+  it("resolves current to the requester before any ownership lookup", async () => {
+    const result = await resolveReference({
+      action: "status",
+      sessionKey: "current",
+      keyAgentId: "ops",
+      requesterInternalKey: "agent:research:subagent:child",
+    });
+    expect(result).toEqual({
+      ok: true,
+      agentId: "research",
+      key: "agent:research:subagent:child",
+      displayKey: "agent:research:subagent:child",
+      resolvedViaSessionId: false,
+      requesterOwned: true,
+    });
+    expect(callGatewayMock).not.toHaveBeenCalled();
+  });
+
+  it("does not reinterpret a failed custom-key lookup as a sessionId miss", async () => {
+    callGatewayMock.mockRejectedValueOnce(
+      new GatewayClientRequestError({
+        code: "UNAVAILABLE",
+        message: "gateway unavailable",
+        retryable: true,
+      }),
+    );
+
     await expect(
-      isResolvedSessionVisibleToRequester({
-        requesterSessionKey: "agent:main:main",
-        targetSessionKey: "agent:main:main",
+      resolveReference({
+        action: "send",
+        sessionKey: "custom-selector",
         restrictToSpawned: true,
-        resolvedViaSessionId: false,
       }),
-    ).resolves.toBe(true);
-    await expect(
-      isResolvedSessionVisibleToRequester({
-        requesterSessionKey: "agent:main:main",
-        targetSessionKey: "agent:main:other",
-        restrictToSpawned: false,
-        resolvedViaSessionId: false,
-      }),
-    ).resolves.toBe(true);
+    ).resolves.toEqual({
+      ok: false,
+      status: "forbidden",
+      error:
+        "Session send denied because spawned-session ownership lookup failed (transient); retry once, then ask the operator to inspect OpenClaw logs.",
+    });
+    expect(callGatewayMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["openclaw-tui", "agent:main:main", "agent:main:main"],
+    ["main", "agent:main:dashboard:requester", "main"],
+  ])("resolves %s without a Gateway probe", async (sessionKey, requesterInternalKey, expected) => {
+    expectResolvedSessionReference(
+      await resolveReference({ sessionKey, requesterInternalKey }),
+      expected,
+    );
+    expect(callGatewayMock).not.toHaveBeenCalled();
+  });
+
+  it("canonicalizes an existing explicit session key", async () => {
+    callGatewayMock.mockResolvedValueOnce({ key: "agent:ops:main" });
+
+    const result = await resolveVisible("agent:OPS:main");
+
+    expect(result).toEqual({
+      ok: true,
+      agentId: "ops",
+      key: "agent:ops:main",
+      displayKey: "agent:ops:main",
+      requesterOwned: false,
+    });
+  });
+
+  it("rejects an explicit key that canonicalizes to an incognito session", async () => {
+    callGatewayMock.mockResolvedValueOnce({ key: "agent:ops:dashboard:incognito-private" });
+
+    const result = await resolveVisible("agent:OPS:dashboard:private", "history");
+
+    expect(result).toEqual({
+      ok: false,
+      status: "forbidden",
+      error: "Session not visible from session tools: agent:OPS:dashboard:private",
+      displayKey: "agent:ops:dashboard:incognito-private",
+    });
+  });
+
+  it("propagates explicit-key gateway failures", async () => {
+    callGatewayMock.mockRejectedValueOnce(new Error("gateway unavailable"));
+
+    const result = await resolveVisible("agent:main:worker");
+
+    expect(result).toEqual({
+      ok: false,
+      status: "error",
+      error: "gateway unavailable",
+      displayKey: "agent:main:worker",
+    });
+  });
+
+  it("reports an allowed missing explicit key for deliberate bootstrap", async () => {
+    callGatewayMock.mockResolvedValueOnce({});
+
+    const result = await resolveVisible(
+      "agent:main:main",
+      "send",
+      "agent:main:dashboard:requester",
+      true,
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      agentId: "main",
+      key: "agent:main:main",
+      displayKey: "agent:main:main",
+      missing: true,
+      requesterOwned: false,
+    });
+    // The key's own agent is implied; the probe must not repeat it.
+    expect(callGatewayMock).toHaveBeenCalledWith({
+      method: "sessions.resolve",
+      params: {
+        key: "agent:main:main",
+        agentId: undefined,
+        spawnedBy: undefined,
+        allowMissing: true,
+      },
+    });
   });
 });

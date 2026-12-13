@@ -1,178 +1,99 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { withEnvAsync } from "../test-utils/env.js";
-import { createConfigIO } from "./io.js";
-import { normalizeTalkSection } from "./talk.js";
-
-const envVar = (...parts: string[]) => parts.join("_");
-const elevenLabsApiKeyEnv = ["ELEVENLABS_API", "KEY"].join("_");
-
-async function withTempConfig(
-  config: unknown,
-  run: (configPath: string) => Promise<void>,
-): Promise<void> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-talk-"));
-  const configPath = path.join(dir, "openclaw.json");
-  await fs.writeFile(configPath, JSON.stringify(config, null, 2));
-  try {
-    await run(configPath);
-  } finally {
-    await fs.rm(dir, { recursive: true, force: true });
-  }
-}
+import { TALK_TEST_PROVIDER_ID } from "../test-utils/talk-test-provider.js";
+import { buildTalkConfigResponse, normalizeTalkSection } from "./talk.js";
 
 describe("talk normalization", () => {
-  it("maps legacy ElevenLabs fields into provider/providers", () => {
-    const normalized = normalizeTalkSection({
-      voiceId: "voice-123",
-      voiceAliases: { Clawd: "EXAVITQu4vr4xnSDxMaL" }, // pragma: allowlist secret
-      modelId: "eleven_v3",
-      outputFormat: "pcm_44100",
-      apiKey: "secret-key", // pragma: allowlist secret
-      interruptOnSpeech: false,
-    });
-
-    expect(normalized).toEqual({
-      provider: "elevenlabs",
-      providers: {
-        elevenlabs: {
-          voiceId: "voice-123",
-          voiceAliases: { Clawd: "EXAVITQu4vr4xnSDxMaL" },
-          modelId: "eleven_v3",
-          outputFormat: "pcm_44100",
-          apiKey: "secret-key", // pragma: allowlist secret
-        },
-      },
-      voiceId: "voice-123",
-      voiceAliases: { Clawd: "EXAVITQu4vr4xnSDxMaL" },
-      modelId: "eleven_v3",
-      outputFormat: "pcm_44100",
-      apiKey: "secret-key", // pragma: allowlist secret
-      interruptOnSpeech: false,
-    });
+  it("preserves the explicit ambient Talk agent", () => {
+    expect(normalizeTalkSection({ agentId: " ops " })).toEqual({ agentId: "ops" });
+    expect(buildTalkConfigResponse({ agentId: "ops" })).toEqual({ agentId: "ops" });
   });
 
   it("uses new provider/providers shape directly when present", () => {
-    const normalized = normalizeTalkSection({
+    const config = {
       provider: "acme",
-      providers: {
-        acme: {
-          voiceId: "acme-voice",
-          custom: true,
-        },
+      providers: { acme: { voiceId: "acme-voice", custom: true } },
+      realtime: {
+        provider: "openai",
+        providers: { openai: { model: "gpt-realtime" } },
+        model: "gpt-realtime",
+        speakerVoice: "alloy",
+        speakerVoiceId: "voice-123",
+        mode: "realtime",
+        transport: "webrtc",
+        vadThreshold: 0.45,
+        silenceDurationMs: 650,
+        prefixPaddingMs: 250,
+        reasoningEffort: " low ",
+        brain: "agent-consult",
+        consultRouting: "force-agent-consult",
       },
-      voiceId: "legacy-voice",
       interruptOnSpeech: true,
+    } as const;
+    expect(normalizeTalkSection(structuredClone(config))).toEqual({
+      ...config,
+      realtime: { ...config.realtime, reasoningEffort: "low" },
     });
+  });
 
-    expect(normalized).toEqual({
-      provider: "acme",
-      providers: {
-        acme: {
-          voiceId: "acme-voice",
-          custom: true,
-        },
+  it("drops invalid realtime voice detection defaults", () => {
+    const normalized = normalizeTalkSection({
+      realtime: {
+        vadThreshold: 1.5,
+        silenceDurationMs: 0,
+        prefixPaddingMs: -1,
+        reasoningEffort: "   ",
       },
-      voiceId: "legacy-voice",
+    } as never);
+
+    expect(normalized).toBeUndefined();
+  });
+
+  it("builds a canonical resolved talk payload for clients", () => {
+    const config = {
+      provider: "acme",
+      providers: { acme: { voiceId: "acme-voice", modelId: "acme-model" } },
+      speechLocale: "ru-RU",
       interruptOnSpeech: true,
+    };
+    expect(buildTalkConfigResponse(structuredClone(config))).toEqual({
+      ...config,
+      resolved: { provider: "acme", config: config.providers.acme },
     });
+  });
+
+  it("preserves normalized realtime instructions in talk.config payloads", () => {
+    const payload = buildTalkConfigResponse(
+      normalizeTalkSection({
+        realtime: {
+          provider: "openai",
+          providers: { openai: { model: "gpt-realtime", speakerVoice: "alloy" } },
+          instructions: " Speak with crisp diction. ",
+        },
+      }),
+    );
+
+    expect(payload?.realtime?.provider).toBe("openai");
+    expect(payload?.realtime?.instructions).toBe("Speak with crisp diction.");
+  });
+
+  it("does not resolve inherited Object.prototype provider key constructor", () => {
+    const payload = buildTalkConfigResponse({
+      provider: "constructor",
+      providers: { elevenlabs: { voiceId: "voice-123" } },
+    });
+    expect(payload?.resolved).toBeUndefined();
+    expect(payload?.provider).toBeUndefined();
   });
 
   it("preserves SecretRef apiKey values during normalization", () => {
-    const normalized = normalizeTalkSection({
-      provider: "elevenlabs",
+    const config = {
+      provider: TALK_TEST_PROVIDER_ID,
       providers: {
-        elevenlabs: {
+        [TALK_TEST_PROVIDER_ID]: {
           apiKey: { source: "env", provider: "default", id: "ELEVENLABS_API_KEY" },
         },
       },
-    });
-
-    expect(normalized).toEqual({
-      provider: "elevenlabs",
-      providers: {
-        elevenlabs: {
-          apiKey: { source: "env", provider: "default", id: "ELEVENLABS_API_KEY" },
-        },
-      },
-    });
-  });
-
-  it("merges ELEVENLABS_API_KEY into normalized defaults for legacy configs", async () => {
-    // pragma: allowlist secret
-    const elevenLabsApiKey = "env-eleven-key"; // pragma: allowlist secret
-    await withEnvAsync({ [elevenLabsApiKeyEnv]: elevenLabsApiKey }, async () => {
-      await withTempConfig(
-        {
-          talk: {
-            voiceId: "voice-123",
-          },
-        },
-        async (configPath) => {
-          const io = createConfigIO({ configPath });
-          const snapshot = await io.readConfigFileSnapshot();
-          expect(snapshot.config.talk?.provider).toBe("elevenlabs");
-          expect(snapshot.config.talk?.providers?.elevenlabs?.voiceId).toBe("voice-123");
-          expect(snapshot.config.talk?.providers?.elevenlabs?.apiKey).toBe(elevenLabsApiKey);
-          expect(snapshot.config.talk?.apiKey).toBe(elevenLabsApiKey);
-        },
-      );
-    });
-  });
-
-  it("does not apply ELEVENLABS_API_KEY when active provider is not elevenlabs", async () => {
-    const elevenLabsApiKey = "env-eleven-key"; // pragma: allowlist secret
-    await withEnvAsync({ [elevenLabsApiKeyEnv]: elevenLabsApiKey }, async () => {
-      await withTempConfig(
-        {
-          talk: {
-            provider: "acme",
-            providers: {
-              acme: {
-                voiceId: "acme-voice",
-              },
-            },
-          },
-        },
-        async (configPath) => {
-          const io = createConfigIO({ configPath });
-          const snapshot = await io.readConfigFileSnapshot();
-          expect(snapshot.config.talk?.provider).toBe("acme");
-          expect(snapshot.config.talk?.providers?.acme?.voiceId).toBe("acme-voice");
-          expect(snapshot.config.talk?.providers?.acme?.apiKey).toBeUndefined();
-          expect(snapshot.config.talk?.apiKey).toBeUndefined();
-        },
-      );
-    });
-  });
-
-  it("does not inject ELEVENLABS_API_KEY fallback when talk.apiKey is SecretRef", async () => {
-    await withEnvAsync({ [envVar("ELEVENLABS", "API", "KEY")]: "env-eleven-key" }, async () => {
-      await withTempConfig(
-        {
-          talk: {
-            provider: "elevenlabs",
-            apiKey: { source: "env", provider: "default", id: "ELEVENLABS_API_KEY" },
-            providers: {
-              elevenlabs: {
-                voiceId: "voice-123",
-              },
-            },
-          },
-        },
-        async (configPath) => {
-          const io = createConfigIO({ configPath });
-          const snapshot = await io.readConfigFileSnapshot();
-          expect(snapshot.config.talk?.apiKey).toEqual({
-            source: "env",
-            provider: "default",
-            id: "ELEVENLABS_API_KEY",
-          });
-          expect(snapshot.config.talk?.providers?.elevenlabs?.apiKey).toBeUndefined();
-        },
-      );
-    });
+    } as const;
+    expect(normalizeTalkSection(structuredClone(config))).toEqual(config);
   });
 });

@@ -1,6 +1,6 @@
 ---
 name: blucli
-description: BluOS CLI (blu) for discovery, playback, grouping, and volume.
+description: "BluOS CLI (blu) for discovery, playback, grouping, and volume."
 homepage: https://blucli.sh
 metadata:
   {
@@ -30,8 +30,8 @@ Quick start
 
 - `blu devices` (pick target)
 - `blu --device <id> status`
-- `blu play|pause|stop`
-- `blu volume set 15`
+- `blu --device <id> play` (or `pause` or `stop`)
+- `blu --device <id> volume set 15`
 
 Target selection (in priority order)
 

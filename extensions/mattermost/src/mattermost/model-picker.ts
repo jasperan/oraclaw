@@ -1,12 +1,22 @@
 import { createHash } from "node:crypto";
 import {
-  loadSessionStore,
-  normalizeProviderId,
-  resolveStorePath,
-  resolveStoredModelOverride,
+  resolveStoredModelOverrideAsync,
   type ModelsProviderData,
-  type OpenClawConfig,
-} from "openclaw/plugin-sdk/mattermost";
+} from "openclaw/plugin-sdk/command-auth-native";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/core";
+import { parseStrictInteger } from "openclaw/plugin-sdk/number-runtime";
+import { normalizeProviderId } from "openclaw/plugin-sdk/provider-model-shared";
+import {
+  getSessionEntryAsync,
+  resolveStorePath,
+  type SessionEntry,
+} from "openclaw/plugin-sdk/session-store-runtime";
+import {
+  asFiniteNumber,
+  normalizeOptionalString,
+  normalizeStringifiedOptionalString,
+  readStringField,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { MattermostInteractiveButtonInput } from "./interactions.js";
 
 const MATTERMOST_MODEL_PICKER_CONTEXT_KEY = "oc_model_picker";
@@ -23,28 +33,30 @@ export type MattermostModelPickerEntry =
   | { kind: "providers" }
   | { kind: "models"; provider: string };
 
-export type MattermostModelPickerState =
+type MattermostModelPickerState =
   | { action: "providers"; ownerUserId: string }
   | { action: "back"; ownerUserId: string }
   | { action: "list"; ownerUserId: string; provider: string; page: number }
   | { action: "select"; ownerUserId: string; provider: string; page: number; model: string };
 
-export type MattermostModelPickerRenderedView = {
+type MattermostModelPickerRenderedView = {
   text: string;
   buttons: MattermostInteractiveButtonInput[][];
 };
 
 function splitModelRef(modelRef?: string | null): { provider: string; model: string } | null {
-  const trimmed = modelRef?.trim();
-  if (!trimmed) {
+  const trimmed = normalizeOptionalString(modelRef);
+  const match = trimmed?.match(/^([^/]+)\/(.+)$/u);
+  if (!match) {
     return null;
   }
-  const slashIndex = trimmed.indexOf("/");
-  if (slashIndex <= 0 || slashIndex >= trimmed.length - 1) {
+  const rawProvider = match[1];
+  if (!rawProvider) {
     return null;
   }
-  const provider = normalizeProviderId(trimmed.slice(0, slashIndex));
-  const model = trimmed.slice(slashIndex + 1).trim();
+  const provider = normalizeProviderId(rawProvider);
+  // Mattermost copy should normalize accidental whitespace around the model.
+  const model = normalizeOptionalString(match[2]);
   if (!provider || !model) {
     return null;
   }
@@ -52,36 +64,7 @@ function splitModelRef(modelRef?: string | null): { provider: string; model: str
 }
 
 function normalizePage(value: number | undefined): number {
-  if (!Number.isFinite(value)) {
-    return 1;
-  }
-  return Math.max(1, Math.floor(value as number));
-}
-
-function paginateItems<T>(items: T[], page?: number, pageSize = MODELS_PAGE_SIZE) {
-  const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
-  const safePage = Math.max(1, Math.min(normalizePage(page), totalPages));
-  const start = (safePage - 1) * pageSize;
-  return {
-    items: items.slice(start, start + pageSize),
-    page: safePage,
-    totalPages,
-    hasPrev: safePage > 1,
-    hasNext: safePage < totalPages,
-    totalItems: items.length,
-  };
-}
-
-function buildContext(state: MattermostModelPickerState): Record<string, unknown> {
-  return {
-    [MATTERMOST_MODEL_PICKER_CONTEXT_KEY]: true,
-    ...state,
-  };
-}
-
-function buildButtonId(state: MattermostModelPickerState): string {
-  const digest = createHash("sha256").update(JSON.stringify(state)).digest("hex").slice(0, 12);
-  return `${ACTION_IDS[state.action]}${digest}`;
+  return Math.max(1, Math.floor(asFiniteNumber(value) ?? 1));
 }
 
 function buildButton(params: {
@@ -93,38 +76,28 @@ function buildButton(params: {
   model?: string;
   style?: "default" | "primary" | "danger";
 }): MattermostInteractiveButtonInput {
-  const baseState =
-    params.action === "providers" || params.action === "back"
+  const baseState = {
+    action: params.action,
+    ownerUserId: params.ownerUserId,
+    ...(params.action === "list" || params.action === "select"
       ? {
-          action: params.action,
-          ownerUserId: params.ownerUserId,
+          provider: normalizeProviderId(params.provider ?? ""),
+          page: normalizePage(params.page),
         }
-      : params.action === "list"
-        ? {
-            action: "list" as const,
-            ownerUserId: params.ownerUserId,
-            provider: normalizeProviderId(params.provider ?? ""),
-            page: normalizePage(params.page),
-          }
-        : {
-            action: "select" as const,
-            ownerUserId: params.ownerUserId,
-            provider: normalizeProviderId(params.provider ?? ""),
-            page: normalizePage(params.page),
-            model: String(params.model ?? "").trim(),
-          };
+      : {}),
+    ...(params.action === "select"
+      ? { model: normalizeStringifiedOptionalString(params.model) ?? "" }
+      : {}),
+  };
 
+  const digest = createHash("sha256").update(JSON.stringify(baseState)).digest("hex").slice(0, 12);
   return {
     // Mattermost requires action IDs to be unique within a post.
-    id: buildButtonId(baseState),
+    id: `${ACTION_IDS[baseState.action]}${digest}`,
     text: params.text,
     ...(params.style ? { style: params.style } : {}),
-    context: buildContext(baseState),
+    context: { [MATTERMOST_MODEL_PICKER_CONTEXT_KEY]: true, ...baseState },
   };
-}
-
-function getProviderModels(data: ModelsProviderData, provider: string): string[] {
-  return [...(data.byProvider.get(normalizeProviderId(provider)) ?? new Set<string>())].toSorted();
 }
 
 function formatCurrentModelLine(currentModel?: string): string {
@@ -162,8 +135,8 @@ export function parseMattermostModelPickerContext(
     return null;
   }
 
-  const ownerUserId = String(context.ownerUserId ?? "").trim();
-  const action = String(context.action ?? "").trim();
+  const ownerUserId = normalizeOptionalString(context.ownerUserId) ?? "";
+  const action = normalizeOptionalString(context.action) ?? "";
   if (!ownerUserId) {
     return null;
   }
@@ -172,8 +145,8 @@ export function parseMattermostModelPickerContext(
     return { action, ownerUserId };
   }
 
-  const provider = normalizeProviderId(String(context.provider ?? ""));
-  const page = Number.parseInt(String(context.page ?? "1"), 10);
+  const provider = normalizeProviderId(readStringField(context, "provider") ?? "");
+  const page = asFiniteNumber(context.page) ?? parseStrictInteger(context.page);
   if (!provider) {
     return null;
   }
@@ -188,7 +161,7 @@ export function parseMattermostModelPickerContext(
   }
 
   if (action === "select") {
-    const model = String(context.model ?? "").trim();
+    const model = normalizeOptionalString(context.model) ?? "";
     if (!model) {
       return null;
     }
@@ -204,40 +177,38 @@ export function parseMattermostModelPickerContext(
   return null;
 }
 
-export function buildMattermostAllowedModelRefs(data: ModelsProviderData): Set<string> {
-  const refs = new Set<string>();
-  for (const provider of data.providers) {
-    for (const model of data.byProvider.get(provider) ?? []) {
-      refs.add(`${provider}/${model}`);
-    }
-  }
-  return refs;
-}
-
-export function resolveMattermostModelPickerCurrentModel(params: {
+export async function resolveMattermostModelPickerCurrentModel(params: {
   cfg: OpenClawConfig;
   route: { agentId: string; sessionKey: string };
   data: ModelsProviderData;
-  skipCache?: boolean;
-}): string {
-  const fallback = `${params.data.resolvedDefault.provider}/${params.data.resolvedDefault.model}`;
+  sessionEntry: SessionEntry | undefined;
+}): Promise<string | undefined> {
+  const resolvedDefault = params.data.resolvedDefault;
+  const fallback = resolvedDefault
+    ? `${resolvedDefault.provider}/${resolvedDefault.model}`
+    : undefined;
   try {
     const storePath = resolveStorePath(params.cfg.session?.store, {
       agentId: params.route.agentId,
     });
-    const sessionStore = params.skipCache
-      ? loadSessionStore(storePath, { skipCache: true })
-      : loadSessionStore(storePath);
-    const sessionEntry = sessionStore[params.route.sessionKey];
-    const override = resolveStoredModelOverride({
+    const loadSessionEntry = (sessionKey: string) =>
+      getSessionEntryAsync({
+        agentId: params.route.agentId,
+        storePath,
+        sessionKey,
+      });
+    const sessionEntry = params.sessionEntry;
+    const override = await resolveStoredModelOverrideAsync({
       sessionEntry,
-      sessionStore,
       sessionKey: params.route.sessionKey,
+      parentSessionKey: sessionEntry?.parentSessionKey,
+      defaultProvider: resolvedDefault?.provider,
+      loadSessionEntry,
     });
     if (!override?.model) {
       return fallback;
     }
-    const provider = (override.provider || params.data.resolvedDefault.provider).trim();
+    const provider = (override.provider || resolvedDefault?.provider || "").trim();
     return provider ? `${provider}/${override.model}` : fallback;
   } catch {
     return fallback;
@@ -254,6 +225,7 @@ export function renderMattermostModelSummaryView(params: {
       "",
       "Tap below to browse models, or use:",
       "/oc_model <provider/model> to switch",
+      "Browse keeps the current runtime; use /oc_model <provider/model> --runtime <runtime> to switch runtime too",
       "/oc_model status for details",
     ].join("\n"),
     buttons: [
@@ -279,7 +251,7 @@ export function renderMattermostProviderPickerView(params: {
     buildButton({
       action: "list",
       ownerUserId: params.ownerUserId,
-      text: `${provider} (${params.data.byProvider.get(provider)?.size ?? 0})`,
+      text: `${params.data.providerNames?.get(provider) ?? provider} (${params.data.byProvider.get(provider)?.size ?? 0})`,
       provider,
       page: 1,
       style: provider === currentProvider ? "primary" : "default",
@@ -300,7 +272,7 @@ export function renderMattermostModelsPickerView(params: {
   currentModel?: string;
 }): MattermostModelPickerRenderedView {
   const provider = normalizeProviderId(params.provider);
-  const models = getProviderModels(params.data, provider);
+  const models = [...(params.data.byProvider.get(provider) ?? [])].toSorted();
   const current = splitModelRef(params.currentModel);
 
   if (models.length === 0) {
@@ -320,42 +292,46 @@ export function renderMattermostModelsPickerView(params: {
     };
   }
 
-  const page = paginateItems(models, params.page);
-  const rows: MattermostInteractiveButtonInput[][] = page.items.map((model) => {
-    const isCurrent = current?.provider === provider && current.model === model;
-    return [
-      buildButton({
-        action: "select",
-        ownerUserId: params.ownerUserId,
-        text: isCurrent ? `${model} [current]` : model,
-        provider,
-        model,
-        page: page.page,
-        style: isCurrent ? "primary" : "default",
-      }),
-    ];
-  });
+  const totalPages = Math.ceil(models.length / MODELS_PAGE_SIZE);
+  const page = Math.min(normalizePage(params.page), totalPages);
+  const start = (page - 1) * MODELS_PAGE_SIZE;
+  const rows: MattermostInteractiveButtonInput[][] = models
+    .slice(start, start + MODELS_PAGE_SIZE)
+    .map((model) => {
+      const isCurrent = current?.provider === provider && current?.model === model;
+      return [
+        buildButton({
+          action: "select",
+          ownerUserId: params.ownerUserId,
+          text: isCurrent ? `${model} [current]` : model,
+          provider,
+          model,
+          page,
+          style: isCurrent ? "primary" : "default",
+        }),
+      ];
+    });
 
   const navRow: MattermostInteractiveButtonInput[] = [];
-  if (page.hasPrev) {
+  if (page > 1) {
     navRow.push(
       buildButton({
         action: "list",
         ownerUserId: params.ownerUserId,
         text: "Prev",
         provider,
-        page: page.page - 1,
+        page: page - 1,
       }),
     );
   }
-  if (page.hasNext) {
+  if (page < totalPages) {
     navRow.push(
       buildButton({
         action: "list",
         ownerUserId: params.ownerUserId,
         text: "Next",
         provider,
-        page: page.page + 1,
+        page: page + 1,
       }),
     );
   }
@@ -373,9 +349,9 @@ export function renderMattermostModelsPickerView(params: {
 
   return {
     text: [
-      `Models (${provider}) - ${page.totalItems} available`,
+      `Models (${params.data.providerNames?.get(provider) ?? provider}) - ${models.length} available`,
       formatCurrentModelLine(params.currentModel),
-      `Page ${page.page}/${page.totalPages}`,
+      `Page ${page}/${totalPages}`,
       "Select a model to switch immediately.",
     ].join("\n"),
     buttons: rows,

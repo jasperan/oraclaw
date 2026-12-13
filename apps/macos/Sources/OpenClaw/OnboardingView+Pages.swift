@@ -1,162 +1,230 @@
 import AppKit
-import OpenClawChatUI
 import OpenClawDiscovery
-import OpenClawIPC
+import OpenClawKit
 import SwiftUI
 
 extension OnboardingView {
+    func pageView(for pageIndex: Int, contentHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            if let initialError, pageIndex == initialPage.rawValue {
+                Text(initialError)
+                    .foregroundStyle(.red)
+                    .font(.callout)
+                    .padding(.horizontal, 28)
+                    .accessibilityIdentifier("onboarding-recovery-error")
+            }
+            self.pageContent(for: pageIndex, contentHeight: contentHeight)
+        }
+    }
+
     @ViewBuilder
-    func pageView(for pageIndex: Int) -> some View {
+    private func pageContent(for pageIndex: Int, contentHeight: CGFloat) -> some View {
         switch pageIndex {
         case 0:
             self.welcomePage()
-        case 1:
-            self.connectionPage()
-        case 3:
-            self.wizardPage()
-        case 5:
-            self.permissionsPage()
-        case 6:
+        case 2:
             self.cliPage()
-        case 8:
-            self.onboardingChatPage()
+        case 3:
+            self.aiSetupPage(contentHeight: contentHeight)
+        case 4:
+            self.findGatewayPage()
+        case 5:
+            self.reachabilityPage()
         case 9:
             self.readyPage()
         default:
-            EmptyView()
+            self.welcomePage()
         }
     }
 
+    /// Introduces OpenClaw and asks where it runs. "On this Mac" is preselected, so
+    /// the navigation button commits local setup in one action.
     func welcomePage() -> some View {
-        self.onboardingPage {
-            VStack(spacing: 22) {
+        // Keep the shorter welcome copy anchored under the mascot in taller windows.
+        onboardingPage(centeringBottomInset: 48) {
+            VStack(spacing: 8) {
                 Text("Welcome to OpenClaw")
                     .font(.largeTitle.weight(.semibold))
-                Text("OpenClaw is a powerful personal AI assistant that can connect to WhatsApp or Telegram.")
-                    .font(.body)
+                Text("Your own AI assistant, running on your computer.")
+                    .font(.title3)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .frame(maxWidth: 560)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                self.onboardingCard(spacing: 10, padding: 14) {
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(Color(nsColor: .systemOrange))
-                            .frame(width: 22)
-                            .padding(.top, 1)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Security notice")
-                                .font(.headline)
-                            Text(
-                                "The connected AI agent (e.g. Claude) can trigger powerful actions on your Mac, " +
-                                    "including running commands, reading/writing files, and capturing screenshots — " +
-                                    "depending on the permissions you grant.\n\n" +
-                                    "Only enable OpenClaw if you understand the risks and trust the prompts and " +
-                                    "integrations you use.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+            }
+            self.onboardingCard(spacing: 12, padding: 14) {
+                self.connectionChoiceButton(
+                    title: "On this Mac",
+                    badge: "Recommended",
+                    subtitle: self.localGatewaySubtitle,
+                    systemImage: "laptopcomputer",
+                    selected: self.selectedConnectionMode == .local)
+                {
+                    self.selectLocalGateway()
+                }
+                if MacOpenClawIDFeature.isEnabled {
+                    self.connectionChoiceButton(
+                        title: "Sign in with OpenClaw ID",
+                        subtitle: "Use a claw you own, from anywhere. No VPN or token.",
+                        systemImage: "person.crop.circle",
+                        selected: false)
+                    {
+                        self.beginOpenClawIDSignIn()
                     }
                 }
-                .frame(maxWidth: 520)
+                self.connectionChoiceButton(
+                    title: "On another computer",
+                    subtitle: "Connect this Mac to an OpenClaw that is already running somewhere else.",
+                    systemImage: "network",
+                    selected: self.selectedConnectionMode == .remote)
+                {
+                    self.handleRemoteSelection()
+                }
             }
-            .padding(.top, 16)
+            GatewayConfigConflictRecoveryView(state: self.state)
+            Button("Set up later") { self.selectUnconfiguredGateway() }
+                .buttonStyle(.link)
+            if self.selectedConnectionMode == .unconfigured {
+                Text("OpenClaw won’t start anything yet. Set up a connection whenever you’re ready.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Label {
+                Text(
+                    "OpenClaw can take actions using the permissions and services you enable. " +
+                        "Review prompts and only connect tools you trust.")
+            } icon: {
+                Image(systemName: "info.circle")
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: 500, alignment: .leading)
         }
+        .disabled(self.installingCLI)
     }
 
-    func connectionPage() -> some View {
-        self.onboardingPage {
-            Text("Choose your Gateway")
+    func findGatewayPage() -> some View {
+        onboardingPage {
+            Text("Find your OpenClaw")
                 .font(.largeTitle.weight(.semibold))
-            Text(
-                "OpenClaw uses a single Gateway that stays running. Pick this Mac, " +
-                    "connect to a discovered gateway nearby, or configure later.")
-                .font(.body)
+            Text("How do you reach the computer it runs on?")
                 .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-                .frame(maxWidth: 520)
-                .fixedSize(horizontal: false, vertical: true)
-
             self.onboardingCard(spacing: 12, padding: 14) {
-                VStack(alignment: .leading, spacing: 10) {
+                if MacOpenClawIDFeature.isEnabled {
                     self.connectionChoiceButton(
-                        title: "This Mac",
-                        subtitle: self.localGatewaySubtitle,
-                        selected: self.state.connectionMode == .local)
+                        title: "Sign in with OpenClaw ID",
+                        subtitle: "Use a claw you own, from anywhere.",
+                        systemImage: "person.crop.circle",
+                        selected: false)
                     {
-                        self.selectLocalGateway()
+                        self.beginOpenClawIDSignIn()
                     }
-
-                    Divider().padding(.vertical, 4)
-
-                    self.gatewayDiscoverySection()
-
                     self.connectionChoiceButton(
-                        title: "Configure later",
-                        subtitle: "Don’t start the Gateway yet.",
-                        selected: self.state.connectionMode == .unconfigured)
+                        title: "Use a node invitation",
+                        subtitle: "For a Mac without a person signed in: add it as a node only.",
+                        systemImage: "envelope",
+                        selected: false)
                     {
-                        self.selectUnconfiguredGateway()
+                        self.beginNodeInvitation()
                     }
-
-                    self.advancedConnectionSection()
                 }
+                self.connectionChoiceButton(
+                    title: "Nearby",
+                    subtitle: Self.remoteChoiceSubtitle(
+                        discoveredGatewayCount: self.gatewayDiscovery.gateways.count),
+                    systemImage: "dot.radiowaves.left.and.right",
+                    selected: self.showRemoteChoices)
+                {
+                    self.showRemoteChoices.toggle()
+                }
+                if self.showRemoteChoices { self.gatewayDiscoverySection() }
+                self.connectionChoiceButton(
+                    title: "Enter an address or invite link",
+                    subtitle: "Use a Gateway address or browser sign-in link.",
+                    systemImage: "link",
+                    selected: false)
+                {
+                    self.showBrowserGateway = true
+                }
+                if self.state.connectionMode == .remote {
+                    self.remoteConnectionSection()
+                } else {
+                    Button("Advanced connection…") { self.showConnectionEditor = true }
+                        .buttonStyle(.link)
+                }
+            }
+        }
+        .sheet(isPresented: self.$showBrowserGateway) {
+            GatewayProfileEditor { profile in
+                self.savedBrowserGatewayName = profile.name
+                self.currentPage = self.pageOrder.firstIndex(of: self.readyPageIndex) ?? 0
+            }
+        }
+        .sheet(isPresented: self.$showConnectionEditor) {
+            PrimaryGatewayConnectionEditor(state: self.state, onSave: self.didSaveRemoteConnection)
+        }
+        .onChange(of: self.state.connectionMode) { _, newValue in
+            guard Self.shouldResetRemoteProbeFeedback(
+                for: newValue, suppressReset: self.suppressRemoteProbeReset) else { return }
+            self.resetRemoteProbeFeedback()
+        }
+        .onChange(of: state.remoteTransport) { _, _ in self.retireGatewayStateForRemoteEndpointEdit() }
+        .onChange(of: state.remoteTarget) { _, _ in self.retireGatewayStateForRemoteEndpointEdit() }
+        .onChange(of: state.remoteUrl) { _, _ in self.retireGatewayStateForRemoteEndpointEdit() }
+        .onChange(of: state.remoteToken) { _, _ in self.retireGatewayStateForRemoteEndpointEdit() }
+        .onChange(of: state.remoteIdentity) { _, _ in self.retireGatewayStateForRemoteEndpointEdit() }
+    }
+
+    func reachabilityPage() -> some View {
+        onboardingPage {
+            OnboardingReachabilityContent(unavailableReason: self.openClawID.accountUnavailableReason) {
+                self.openClawID.begin(.makeReachable)
+                self.showOpenClawID = true
             }
         }
     }
 
     private var localGatewaySubtitle: String {
-        guard let probe = self.localGatewayProbe else {
-            return "Gateway starts automatically on this Mac."
+        self.localGatewayProbe?.subtitle ?? "Private to this computer. Installs and starts automatically."
+    }
+
+    static func remoteChoiceSubtitle(discoveredGatewayCount count: Int) -> String {
+        if count > 0 {
+            return count == 1
+                ? String(localized: "1 gateway found on your network — click for connection instructions.")
+                : String(
+                    format: String(
+                        localized: "%lld gateways found on your network — click for connection instructions."),
+                    count)
         }
-        let base = probe.expected
-            ? "Existing gateway detected"
-            : "Port \(probe.port) already in use"
-        let command = probe.command.isEmpty ? "" : " (\(probe.command) pid \(probe.pid))"
-        return "\(base)\(command). Will attach."
+        return String(localized: "Find gateways on your network.")
     }
 
     @ViewBuilder
     private func gatewayDiscoverySection() -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "dot.radiowaves.left.and.right")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(self.gatewayDiscovery.statusText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if self.gatewayDiscovery.gateways.isEmpty {
-                ProgressView().controlSize(.small)
-                Button("Refresh") {
+        // Quiet by design: discovery runs in the background and must not make
+        // the page read as "loading" — no spinner, just a status line.
+        if gatewayDiscovery.gateways.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                Text("No gateways found on your network yet.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Look again") {
                     self.gatewayDiscovery.refreshRemoteFallbackNow(timeoutSeconds: 5.0)
                 }
                 .buttonStyle(.link)
-                .help("Retry remote discovery (Tailscale DNS-SD + Serve probe).")
-            }
-            Spacer(minLength: 0)
-        }
-
-        if self.gatewayDiscovery.gateways.isEmpty {
-            Text("Searching for nearby gateways…")
                 .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.leading, 4)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 4)
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Nearby gateways")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 4)
                 ForEach(self.gatewayDiscovery.gateways.prefix(6)) { gateway in
                     self.connectionChoiceButton(
                         title: gateway.displayName,
+                        badge: nil,
                         subtitle: self.gatewaySubtitle(for: gateway),
+                        systemImage: "desktopcomputer",
+                        monospacedSubtitle: true,
                         selected: self.isSelectedGateway(gateway))
                     {
                         self.selectRemoteGateway(gateway)
@@ -170,108 +238,271 @@ extension OnboardingView {
         }
     }
 
-    @ViewBuilder
-    private func advancedConnectionSection() -> some View {
-        Button(self.showAdvancedConnection ? "Hide Advanced" : "Advanced…") {
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) {
-                self.showAdvancedConnection.toggle()
-            }
-            if self.showAdvancedConnection, self.state.connectionMode != .remote {
-                self.state.connectionMode = .remote
-            }
-        }
-        .buttonStyle(.link)
+    func retireGatewayStateForRemoteEndpointEdit() {
+        self.resetRemoteProbeFeedback()
+        // A committed route or credential change retires work for the old connection,
+        // but keeps the durable setup lease for the next explicit probe.
+        resetGatewayBoundAIState()
+    }
 
-        if self.showAdvancedConnection {
-            let labelWidth: CGFloat = 110
-            let fieldWidth: CGFloat = 320
-
-            VStack(alignment: .leading, spacing: 10) {
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                    GridRow {
-                        Text("Transport")
-                            .font(.callout.weight(.semibold))
-                            .frame(width: labelWidth, alignment: .leading)
-                        Picker("Transport", selection: self.$state.remoteTransport) {
-                            Text("SSH tunnel").tag(AppState.RemoteTransport.ssh)
-                            Text("Direct (ws/wss)").tag(AppState.RemoteTransport.direct)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: fieldWidth)
-                    }
-                    if self.state.remoteTransport == .direct {
-                        GridRow {
-                            Text("Gateway URL")
-                                .font(.callout.weight(.semibold))
-                                .frame(width: labelWidth, alignment: .leading)
-                            TextField("wss://gateway.example.ts.net", text: self.$state.remoteUrl)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: fieldWidth)
-                        }
-                    }
-                    if self.state.remoteTransport == .ssh {
-                        GridRow {
-                            Text("SSH target")
-                                .font(.callout.weight(.semibold))
-                                .frame(width: labelWidth, alignment: .leading)
-                            TextField("user@host[:port]", text: self.$state.remoteTarget)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: fieldWidth)
-                        }
-                        if let message = CommandResolver
-                            .sshTargetValidationMessage(self.state.remoteTarget)
-                        {
-                            GridRow {
-                                Text("")
-                                    .frame(width: labelWidth, alignment: .leading)
-                                Text(message)
-                                    .font(.caption)
-                                    .foregroundStyle(.red)
-                                    .frame(width: fieldWidth, alignment: .leading)
-                            }
-                        }
-                        GridRow {
-                            Text("Identity file")
-                                .font(.callout.weight(.semibold))
-                                .frame(width: labelWidth, alignment: .leading)
-                            TextField("/Users/you/.ssh/id_ed25519", text: self.$state.remoteIdentity)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: fieldWidth)
-                        }
-                        GridRow {
-                            Text("Project root")
-                                .font(.callout.weight(.semibold))
-                                .frame(width: labelWidth, alignment: .leading)
-                            TextField("/home/you/Projects/openclaw", text: self.$state.remoteProjectRoot)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: fieldWidth)
-                        }
-                        GridRow {
-                            Text("CLI path")
-                                .font(.callout.weight(.semibold))
-                                .frame(width: labelWidth, alignment: .leading)
-                            TextField(
-                                "/Applications/OpenClaw.app/.../openclaw",
-                                text: self.$state.remoteCliPath)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: fieldWidth)
-                        }
-                    }
-                }
-
-                Text(self.state.remoteTransport == .direct
-                    ? "Tip: use Tailscale Serve so the gateway has a valid HTTPS cert."
-                    : "Tip: keep Tailscale enabled so your gateway stays reachable.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+    private var remoteProbePreflightMessage: String? {
+        switch state.remoteTransport {
+        case .direct:
+            let trimmedUrl = state.remoteUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedUrl.isEmpty {
+                return "Open connection setup and enter a trusted Gateway address or setup code."
             }
-            .transition(.opacity.combined(with: .move(edge: .top)))
+            if GatewayRemoteConfig.normalizeGatewayUrl(trimmedUrl) == nil {
+                return GatewayRemoteConfig.directGatewayUrlValidationMessage
+            }
+            return nil
+        case .ssh:
+            let trimmedTarget = state.remoteTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedTarget.isEmpty {
+                return "Open connection setup and enter your trusted SSH target."
+            }
+            return CommandResolver.sshTargetValidationMessage(trimmedTarget)
         }
     }
 
+    private var canProbeRemoteConnection: Bool {
+        self.remoteProbePreflightMessage == nil && !self.remoteProbeState.isChecking
+    }
+
+    private func remoteConnectionSection() -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Remote connection")
+                        .font(.callout.weight(.semibold))
+                    Text("Verify OpenClaw can reach this gateway.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    Task { await self.probeRemoteConnection(advanceOnSuccess: false) }
+                } label: {
+                    if self.remoteProbeState.isChecking {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(minWidth: 120)
+                    } else {
+                        Text("Check connection")
+                            .frame(minWidth: 120)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!self.canProbeRemoteConnection)
+            }
+
+            // Probe feedback sits with the Check connection button it explains,
+            // above the form rows, so grid growth never pushes it out of view.
+            if let message = self.remoteProbePreflightMessage, !self.remoteProbeState.isChecking {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            self.remoteProbeStatusView()
+
+            if let issue = self.remoteAuthIssue {
+                self.remoteAuthPromptView(issue: issue)
+            }
+
+            Button("Change connection…") { self.showConnectionEditor = true }
+        }
+        .padding(12)
+        .background(
+            // controlBackgroundColor matches the card fill, so the hairline
+            // stroke is what makes this read as a contained panel.
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(NSColor.controlBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color(NSColor.separatorColor))))
+    }
+
+    @ViewBuilder
+    private func remoteProbeStatusView() -> some View {
+        switch remoteProbeState {
+        case .idle:
+            EmptyView()
+        case .checking:
+            Text("Checking remote gateway…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case let .ok(_, success):
+            VStack(alignment: .leading, spacing: 2) {
+                Label(success.title, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                if let detail = success.detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        case let .failed(_, message):
+            if remoteAuthIssue == nil {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func remoteAuthPromptView(issue: RemoteGatewayAuthIssue) -> some View {
+        let promptStyle = Self.remoteAuthPromptStyle(for: issue)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: promptStyle.systemImage)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(promptStyle.tint)
+                .frame(width: 16, alignment: .center)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(issue.title)
+                    .font(.caption.weight(.semibold))
+                Text(.init(issue.body))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let footnote = issue.footnote {
+                    Text(.init(footnote))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    var remoteGatewayProbeInput: RemoteGatewayProbeInput {
+        RemoteGatewayProbeInput(
+            transport: state.remoteTransport,
+            target: state.remoteTransport == .direct ? state.remoteUrl : state.remoteTarget,
+            token: state.remoteToken)
+    }
+
+    func probeRemoteConnection(advanceOnSuccess: Bool) async {
+        let input = self.remoteGatewayProbeInput
+        let attemptID = UUID()
+        self.remoteProbeAttemptID = attemptID
+        let originalMode = state.connectionMode
+        if originalMode != .remote {
+            // Reuse the shared remote endpoint stack for probing without committing the user's mode choice.
+            if self.remoteProbeTemporaryRestoreMode == nil {
+                self.remoteProbeTemporaryRestoreMode = originalMode
+                configuredGatewayProbe.beginTemporaryConnectionCheck()
+            }
+            state.connectionMode = .remote
+        }
+        remoteProbeState = .checking(input)
+        remoteAuthIssue = nil
+        defer {
+            if Self.ownsRemoteGatewayProbeAttempt(
+                attemptID: attemptID,
+                currentAttemptID: self.remoteProbeAttemptID)
+            {
+                self.remoteProbeAttemptID = nil
+                self.finishTemporaryRemoteProbeIfNeeded()
+            }
+        }
+        let result = await RemoteGatewayProbe.run()
+        guard Self.shouldAcceptRemoteGatewayProbeResult(
+            attemptID: attemptID,
+            currentAttemptID: self.remoteProbeAttemptID,
+            probeState: self.remoteProbeState,
+            expectedInput: input,
+            currentInput: self.remoteGatewayProbeInput)
+        else {
+            return
+        }
+        switch result {
+        case let .ready(success):
+            remoteProbeState = .ok(input, success)
+            if advanceOnSuccess,
+               state.connectionMode == .remote,
+               activePageIndex == findPageIndex
+            {
+                self.handleNext()
+            }
+        case let .authIssue(issue):
+            remoteAuthIssue = issue
+            remoteProbeState = .failed(input, issue.statusMessage)
+        case let .failed(message):
+            remoteProbeState = .failed(input, message)
+        }
+    }
+
+    func resetRemoteProbeFeedback() {
+        remoteProbeAttemptID = nil
+        self.finishTemporaryRemoteProbeIfNeeded()
+        remoteProbeState = .idle
+        remoteAuthIssue = nil
+    }
+
+    private func finishTemporaryRemoteProbeIfNeeded() {
+        guard let restoreMode = self.remoteProbeTemporaryRestoreMode else { return }
+        self.remoteProbeTemporaryRestoreMode = nil
+        self.suppressRemoteProbeReset = true
+        self.state.connectionMode = restoreMode
+        self.suppressRemoteProbeReset = false
+        self.configuredGatewayProbe.endTemporaryConnectionCheck()
+    }
+
+    static func ownsRemoteGatewayProbeAttempt(
+        attemptID: UUID,
+        currentAttemptID: UUID?) -> Bool
+    {
+        currentAttemptID == attemptID
+    }
+
+    static func shouldAcceptRemoteGatewayProbeResult(
+        attemptID: UUID,
+        currentAttemptID: UUID?,
+        probeState: RemoteOnboardingProbeState,
+        expectedInput: RemoteGatewayProbeInput,
+        currentInput: RemoteGatewayProbeInput) -> Bool
+    {
+        self.ownsRemoteGatewayProbeAttempt(attemptID: attemptID, currentAttemptID: currentAttemptID) &&
+            probeState == .checking(expectedInput) &&
+            currentInput == expectedInput
+    }
+
+    static func remoteAuthPromptStyle(
+        for issue: RemoteGatewayAuthIssue)
+        -> (systemImage: String, tint: Color)
+    {
+        switch issue {
+        case .tokenRequired:
+            ("key.fill", .orange)
+        case .tokenMismatch:
+            ("exclamationmark.triangle.fill", .orange)
+        case .gatewayTokenNotConfigured:
+            ("wrench.and.screwdriver.fill", .orange)
+        case .setupCodeExpired:
+            ("qrcode.viewfinder", .orange)
+        case .passwordRequired:
+            ("lock.slash.fill", .orange)
+        case .pairingRequired:
+            ("link.badge.plus", .orange)
+        }
+    }
+
+    static func shouldResetRemoteProbeFeedback(
+        for connectionMode: AppState.ConnectionMode,
+        suppressReset: Bool) -> Bool
+    {
+        !suppressReset && connectionMode != .remote
+    }
+
     func gatewaySubtitle(for gateway: GatewayDiscoveryModel.DiscoveredGateway) -> String? {
-        if self.state.remoteTransport == .direct {
+        if state.remoteTransport == .direct {
             return GatewayDiscoveryHelpers.directUrl(for: gateway) ?? "Gateway pairing only"
         }
         if let target = GatewayDiscoveryHelpers.sshTarget(for: gateway),
@@ -284,14 +515,16 @@ extension OnboardingView {
     }
 
     func isSelectedGateway(_ gateway: GatewayDiscoveryModel.DiscoveredGateway) -> Bool {
-        guard self.state.connectionMode == .remote else { return false }
-        let preferred = self.preferredGatewayID ?? GatewayDiscoveryPreferences.preferredStableID()
-        return preferred == gateway.stableID
+        guard state.connectionMode == .remote else { return false }
+        return GatewayDiscoveryPreferences.preferredStableID() == gateway.stableID
     }
 
     func connectionChoiceButton(
         title: String,
+        badge: String? = nil,
         subtitle: String?,
+        systemImage: String,
+        monospacedSubtitle: Bool = false,
         selected: Bool,
         action: @escaping () -> Void) -> some View
     {
@@ -300,18 +533,33 @@ extension OnboardingView {
                 action()
             }
         } label: {
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: systemImage)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .frame(width: 26)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.callout.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if let badge {
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
                     if let subtitle {
                         Text(subtitle)
-                            .font(.caption.monospaced())
+                            .font(monospacedSubtitle ? .caption.monospaced() : .caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(2)
                             .truncationMode(.middle)
+                            .multilineTextAlignment(.leading)
                     }
                 }
                 Spacer(minLength: 0)
@@ -322,355 +570,228 @@ extension OnboardingView {
         .buttonStyle(.plain)
     }
 
-    func permissionsPage() -> some View {
-        self.onboardingPage {
-            Text("Grant permissions")
-                .font(.largeTitle.weight(.semibold))
-            Text("These macOS permissions let OpenClaw automate apps and capture context on this Mac.")
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 520)
-                .fixedSize(horizontal: false, vertical: true)
-
-            self.onboardingCard(spacing: 8, padding: 12) {
-                ForEach(Capability.allCases, id: \.self) { cap in
-                    PermissionRow(
-                        capability: cap,
-                        status: self.permissionMonitor.status[cap] ?? false,
-                        compact: true)
-                    {
-                        Task { await self.request(cap) }
-                    }
-                }
-
-                HStack(spacing: 12) {
-                    Button {
-                        Task { await self.refreshPerms() }
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Refresh status")
-                    if self.isRequesting {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
-                }
-                .padding(.top, 4)
-            }
-        }
-    }
-
     func cliPage() -> some View {
-        self.onboardingPage {
-            Text("Install the CLI")
+        let bundled = BundledRuntime.isBundledApp
+        let detail = bundled
+            ? "Everything needed to run the Gateway is included in OpenClaw. " +
+            "The app prepares a private copy in your user folder and starts it on this Mac."
+            : "OpenClaw is setting up its Gateway background service on this Mac. " +
+            "Published Stable and Beta installs are usually quick. " +
+            "Dev (Git main) downloads and builds OpenClaw from source, so allow several minutes " +
+            "and several gigabytes of free space. No administrator password is required."
+        return onboardingPage {
+            Text("Getting things ready")
                 .font(.largeTitle.weight(.semibold))
-            Text("Required for local mode: installs `openclaw` so launchd can run the gateway.")
+            Text(detail)
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 520)
                 .fixedSize(horizontal: false, vertical: true)
 
-            self.onboardingCard(spacing: 10) {
-                HStack(spacing: 12) {
-                    Button {
-                        Task { await self.installCLI() }
-                    } label: {
-                        let title = self.cliInstalled ? "Reinstall CLI" : "Install CLI"
-                        ZStack {
-                            Text(title)
-                                .opacity(self.installingCLI ? 0 : 1)
-                            if self.installingCLI {
-                                ProgressView()
-                                    .controlSize(.mini)
+            self.onboardingCard(spacing: 14, padding: 16) {
+                self.installStepRow(
+                    title: bundled ? "Prepare OpenClaw" : "Install OpenClaw",
+                    detail: "A private copy inside your user folder.",
+                    state: self.installStepStates.install)
+                self.installStepRow(
+                    title: bundled ? "Start the Gateway" : "Start the background service",
+                    detail: bundled
+                        ? (GatewayProcessManager.shared.gatewayHosting == .service
+                            ? "Keeps running after you quit OpenClaw."
+                            : "Runs while OpenClaw is open.")
+                        : "Runs quietly and starts again after a restart.",
+                    state: self.installStepStates.service)
+                self.installStepRow(
+                    title: bundled ? "Ready" : "Ready for the next step",
+                    detail: "Once the Gateway answers, you’ll connect your AI.",
+                    state: self.cliInstalled ? .done : .pending)
+
+                if bundled {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Keep OpenClaw running when the app is closed", isOn: Binding(
+                            get: { GatewayProcessManager.shared.gatewayHosting == .service },
+                            set: { self.setKeepGatewayRunning($0) }))
+                            .disabled(self.installingCLI || self.updatingGatewayHosting ||
+                                !GatewayProcessManager.shared.keepGatewayRunningAvailable)
+                        Text(
+                            "Runs the Gateway as a background service so channels and automations " +
+                                "keep working after you quit OpenClaw.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if self.updatingGatewayHosting {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("Updating how the Gateway runs…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                        .frame(minWidth: 120)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(self.installingCLI)
-
-                    Button(self.copied ? "Copied" : "Copy install command") {
-                        self.copyToPasteboard(self.devLinkCommand)
-                    }
-                    .disabled(self.installingCLI)
-
-                    if self.cliInstalled, let loc = self.cliInstallLocation {
-                        Label("Installed at \(loc)", systemImage: "checkmark.circle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.green)
+                        if let gatewayHostingError {
+                            Text(gatewayHostingError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
 
-                if let cliStatus {
+                if self.installFailed {
+                    OnboardingErrorCard(
+                        title: self.cliExecutableReady
+                            ? "The Gateway didn’t start"
+                            : (bundled ? "OpenClaw preparation failed" : "OpenClaw installation failed"),
+                        message: self.cliStatus ?? "OpenClaw setup did not finish.",
+                        docsSlug: "platforms/mac/bundled-gateway",
+                        retryTitle: "Try again")
+                    {
+                        if self.cliExecutableReady {
+                            self.startExistingCLIActivationIfNeeded()
+                        } else {
+                            self.startCLIInstall()
+                        }
+                    }
+                } else if let cliStatus, !self.cliInstalled {
                     Text(cliStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                } else if !self.cliInstalled, self.cliInstallLocation == nil {
-                    Text(
-                        """
-                        Installs a user-space Node 22+ runtime and the CLI (no Homebrew).
-                        Rerun anytime to reinstall or update.
-                        """)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
                 }
             }
         }
     }
 
-    func workspacePage() -> some View {
-        self.onboardingPage {
-            Text("Agent workspace")
-                .font(.largeTitle.weight(.semibold))
-            Text(
-                "OpenClaw runs the agent from a dedicated workspace so it can load `AGENTS.md` " +
-                    "and write files there without mixing into your other projects.")
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 560)
-                .fixedSize(horizontal: false, vertical: true)
+    private var installFailed: Bool {
+        cliStatusKnown && !installingCLI && !cliInstalled
+    }
 
-            self.onboardingCard(spacing: 10) {
-                if self.state.connectionMode == .remote {
-                    Text("Remote gateway detected")
-                        .font(.headline)
-                    Text(
-                        "Create the workspace on the remote host (SSH in first). " +
-                            "The macOS app can’t write files on your gateway over SSH yet.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+    /// Exactly one spinner at a time: the install row finishes before the
+    /// service row starts, mirroring the actual runCLIInstall phases.
+    private var installStepStates: (install: InstallStepState, service: InstallStepState) {
+        Self.cliInstallStepStates(
+            executableReady: self.cliExecutableReady,
+            gatewayReady: self.cliInstalled,
+            statusKnown: self.cliStatusKnown,
+            installing: self.installingCLI,
+            phase: self.cliInstallPhase)
+    }
 
-                    Button(self.copied ? "Copied" : "Copy setup command") {
-                        self.copyToPasteboard(self.workspaceBootstrapCommand)
-                    }
-                    .buttonStyle(.bordered)
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Workspace folder")
-                            .font(.headline)
-                        TextField(
-                            AgentWorkspace.displayPath(for: OpenClawConfigFile.defaultWorkspaceURL()),
-                            text: self.$workspacePath)
-                            .textFieldStyle(.roundedBorder)
-
-                        HStack(spacing: 12) {
-                            Button {
-                                Task { await self.applyWorkspace() }
-                            } label: {
-                                if self.workspaceApplying {
-                                    ProgressView()
-                                } else {
-                                    Text("Create workspace")
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(self.workspaceApplying)
-
-                            Button("Open folder") {
-                                let url = AgentWorkspace.resolveWorkspaceURL(from: self.workspacePath)
-                                NSWorkspace.shared.open(url)
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(self.workspaceApplying)
-
-                            Button("Save in config") {
-                                Task {
-                                    let url = AgentWorkspace.resolveWorkspaceURL(from: self.workspacePath)
-                                    let saved = await self.saveAgentWorkspace(AgentWorkspace.displayPath(for: url))
-                                    if saved {
-                                        self.workspaceStatus =
-                                            "Saved to ~/.openclaw/openclaw.json (agents.defaults.workspace)"
-                                    }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(self.workspaceApplying)
-                        }
-                    }
-
-                    if let workspaceStatus {
-                        Text(workspaceStatus)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    } else {
-                        Text(
-                            "Tip: edit AGENTS.md in this folder to shape the assistant’s behavior. " +
-                                "For backup, make the workspace a private git repo so your agent’s " +
-                                "“memory” is versioned.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                }
+    static func cliInstallStepStates(
+        executableReady: Bool,
+        gatewayReady: Bool,
+        statusKnown: Bool,
+        installing: Bool,
+        phase: CLIInstallPhase) -> (install: InstallStepState, service: InstallStepState)
+    {
+        let install: InstallStepState = if executableReady || gatewayReady {
+            .done
+        } else if installing {
+            if phase == .choosingTarget {
+                .pending
+            } else if phase == .startingService {
+                .done
+            } else {
+                .running
             }
+        } else if statusKnown {
+            .failed
+        } else {
+            .running
         }
-    }
 
-    func onboardingChatPage() -> some View {
-        VStack(spacing: 16) {
-            Text("Meet your agent")
-                .font(.largeTitle.weight(.semibold))
-            Text(
-                "This is a dedicated onboarding chat. Your agent will introduce itself, " +
-                    "learn who you are, and help you connect WhatsApp or Telegram if you want.")
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 520)
-                .fixedSize(horizontal: false, vertical: true)
-
-            self.onboardingGlassCard(padding: 8) {
-                OpenClawChatView(viewModel: self.onboardingChatModel, style: .onboarding)
-                    .frame(maxHeight: .infinity)
-            }
-            .frame(maxHeight: .infinity)
+        let service: InstallStepState = if gatewayReady {
+            .done
+        } else if installing {
+            phase == .startingService ? .running : .pending
+        } else if statusKnown, executableReady {
+            .failed
+        } else {
+            .pending
         }
-        .padding(.horizontal, 28)
-        .frame(width: self.pageWidth, height: self.contentHeight, alignment: .top)
+
+        return (install, service)
     }
 
-    func readyPage() -> some View {
-        self.onboardingPage {
-            Text("All set")
-                .font(.largeTitle.weight(.semibold))
-            self.onboardingCard {
-                if self.state.connectionMode == .unconfigured {
-                    self.featureRow(
-                        title: "Configure later",
-                        subtitle: "Pick Local or Remote in Settings → General whenever you’re ready.",
-                        systemImage: "gearshape")
-                    Divider()
-                        .padding(.vertical, 6)
-                }
-                if self.state.connectionMode == .remote {
-                    self.featureRow(
-                        title: "Remote gateway checklist",
-                        subtitle: """
-                        On your gateway host: install/update the `openclaw` package and make sure credentials exist
-                        (typically `~/.openclaw/credentials/oauth.json`). Then connect again if needed.
-                        """,
-                        systemImage: "network")
-                    Divider()
-                        .padding(.vertical, 6)
-                }
-                self.featureRow(
-                    title: "Open the menu bar panel",
-                    subtitle: "Click the OpenClaw menu bar icon for quick chat and status.",
-                    systemImage: "bubble.left.and.bubble.right")
-                self.featureActionRow(
-                    title: "Connect WhatsApp or Telegram",
-                    subtitle: "Open Settings → Channels to link channels and monitor status.",
-                    systemImage: "link",
-                    buttonTitle: "Open Settings → Channels")
-                {
-                    self.openSettings(tab: .channels)
-                }
-                self.featureRow(
-                    title: "Try Voice Wake",
-                    subtitle: "Enable Voice Wake in Settings for hands-free commands with a live transcript overlay.",
-                    systemImage: "waveform.circle")
-                self.featureRow(
-                    title: "Use the panel + Canvas",
-                    subtitle: "Open the menu bar panel for quick chat; the agent can show previews " +
-                        "and richer visuals in Canvas.",
-                    systemImage: "rectangle.inset.filled.and.person.filled")
-                self.featureActionRow(
-                    title: "Give your agent more powers",
-                    subtitle: "Enable optional skills (Peekaboo, oracle, camsnap, …) from Settings → Skills.",
-                    systemImage: "sparkles",
-                    buttonTitle: "Open Settings → Skills")
-                {
-                    self.openSettings(tab: .skills)
-                }
-                self.skillsOverview
-                Toggle("Launch at login", isOn: self.$state.launchAtLogin)
-                    .onChange(of: self.state.launchAtLogin) { _, newValue in
-                        AppStateStore.updateLaunchAtLogin(enabled: newValue)
-                    }
-            }
-        }
-        .task { await self.maybeLoadOnboardingSkills() }
+    enum InstallStepState {
+        case pending
+        case running
+        case done
+        case failed
     }
 
-    private func maybeLoadOnboardingSkills() async {
-        guard !self.didLoadOnboardingSkills else { return }
-        self.didLoadOnboardingSkills = true
-        await self.onboardingSkillsModel.refresh()
-    }
-
-    private var skillsOverview: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Divider()
-                .padding(.vertical, 6)
-
-            HStack(spacing: 10) {
-                Text("Skills included")
-                    .font(.headline)
-                Spacer(minLength: 0)
-                if self.onboardingSkillsModel.isLoading {
+    private func installStepRow(
+        title: String,
+        detail: String,
+        state: InstallStepState) -> some View
+    {
+        HStack(alignment: .top, spacing: 12) {
+            Group {
+                switch state {
+                case .pending:
+                    Image(systemName: "circle.dotted")
+                        .foregroundStyle(.tertiary)
+                case .running:
                     ProgressView()
                         .controlSize(.small)
-                } else {
-                    Button("Refresh") {
-                        Task { await self.onboardingSkillsModel.refresh() }
-                    }
-                    .buttonStyle(.link)
+                case .done:
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                case .failed:
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
                 }
             }
+            .font(.title3)
+            .frame(width: 26, height: 22)
 
-            if let error = self.onboardingSkillsModel.error {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Couldn’t load skills from the Gateway.")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    Text(
-                        "Make sure the Gateway is running and connected, " +
-                            "then hit Refresh (or open Settings → Skills).")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("Details: \(error)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } else if self.onboardingSkillsModel.skills.isEmpty {
-                Text("No skills reported yet.")
-                    .font(.footnote)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(state == .pending ? Color.secondary : Color.primary)
+                Text(detail)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(self.onboardingSkillsModel.skills) { skill in
-                            HStack(alignment: .top, spacing: 10) {
-                                Text(skill.emoji ?? "✨")
-                                    .font(.callout)
-                                    .frame(width: 22, alignment: .leading)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(skill.name)
-                                        .font(.callout.weight(.semibold))
-                                    Text(skill.description)
-                                        .font(.footnote)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                        }
-                    }
-                    .padding(10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color(NSColor.windowBackgroundColor)))
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// Outcome page for flows without a verified AI handoff. A verified AI connection
+    /// finishes onboarding directly and opens the dashboard instead.
+    func readyPage() -> some View {
+        onboardingPage {
+            Text("You’re all set!")
+                .font(.largeTitle.weight(.semibold))
+            self.onboardingCard {
+                if case let .node(name) = self.finishState.connectionCompletion {
+                    self.featureRow(
+                        title: "Node setup complete",
+                        subtitle: "This Mac is configured for \(name). Chat and account access remain separate.",
+                        systemImage: "checkmark.circle")
+                } else if let name = self.savedBrowserGatewayName {
+                    self.featureRow(title: "Gateway added", subtitle: name, systemImage: "checkmark.circle")
+                } else if self.selectedConnectionMode == .unconfigured {
+                    self.featureRow(
+                        title: "Configure later",
+                        subtitle: "Pick Local or Remote in the Connection window whenever you’re ready.",
+                        systemImage: "gearshape")
+                } else {
+                    // A joined OpenClaw ID claw owns its AI setup.
+                    self.featureRow(
+                        title: "Connected to your Gateway",
+                        subtitle: "Your remote connection is ready.",
+                        systemImage: "checkmark.circle")
                 }
-                .frame(maxHeight: 160)
             }
         }
+    }
+}
+
+extension RemoteOnboardingProbeState {
+    var isChecking: Bool {
+        if case .checking = self { return true }
+        return false
     }
 }

@@ -1,23 +1,20 @@
-import { readFileSync } from "node:fs";
 import {
-  createAccountListHelpers,
   DEFAULT_ACCOUNT_ID,
   normalizeAccountId,
   resolveAccountWithDefaultFallback,
-} from "openclaw/plugin-sdk/nextcloud-talk";
-import { normalizeResolvedSecretInputString } from "./secret-input.js";
+} from "openclaw/plugin-sdk/account-core";
+import { tryReadSecretFileSync } from "openclaw/plugin-sdk/secret-file-runtime";
+import { resolveSecretInputString } from "openclaw/plugin-sdk/secret-input";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  mergeNextcloudTalkAccountConfig,
+  resolveDefaultNextcloudTalkAccountId,
+} from "../configured-state.js";
+import {
+  resolveNextcloudTalkApiCredentialsResult,
+  type NextcloudTalkCredentialUnavailableDiagnostic,
+} from "./api-credentials.js";
 import type { CoreConfig, NextcloudTalkAccountConfig } from "./types.js";
-
-function isTruthyEnvValue(value?: string): boolean {
-  const normalized = (value ?? "").trim().toLowerCase();
-  return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on";
-}
-
-const debugAccounts = (...args: unknown[]) => {
-  if (isTruthyEnvValue(process.env.OPENCLAW_DEBUG_NEXTCLOUD_TALK_ACCOUNTS)) {
-    console.warn("[nextcloud-talk:accounts]", ...args);
-  }
-};
 
 export type ResolvedNextcloudTalkAccount = {
   accountId: string;
@@ -26,87 +23,61 @@ export type ResolvedNextcloudTalkAccount = {
   baseUrl: string;
   secret: string;
   secretSource: "env" | "secretFile" | "config" | "none";
+  tokenStatus?: "available" | "configured_unavailable" | "missing";
+  apiCredentialStatus?: "available" | "configured_unavailable" | "missing";
+  credentialDiagnostics?: NextcloudTalkCredentialUnavailableDiagnostic[];
   config: NextcloudTalkAccountConfig;
 };
 
-const {
-  listAccountIds: listNextcloudTalkAccountIdsInternal,
-  resolveDefaultAccountId: resolveDefaultNextcloudTalkAccountId,
-} = createAccountListHelpers("nextcloud-talk", {
-  normalizeAccountId,
-});
 export { resolveDefaultNextcloudTalkAccountId };
-
-export function listNextcloudTalkAccountIds(cfg: CoreConfig): string[] {
-  const ids = listNextcloudTalkAccountIdsInternal(cfg);
-  debugAccounts("listNextcloudTalkAccountIds", ids);
-  return ids;
-}
-
-function resolveAccountConfig(
-  cfg: CoreConfig,
-  accountId: string,
-): NextcloudTalkAccountConfig | undefined {
-  const accounts = cfg.channels?.["nextcloud-talk"]?.accounts;
-  if (!accounts || typeof accounts !== "object") {
-    return undefined;
-  }
-  const direct = accounts[accountId] as NextcloudTalkAccountConfig | undefined;
-  if (direct) {
-    return direct;
-  }
-  const normalized = normalizeAccountId(accountId);
-  const matchKey = Object.keys(accounts).find((key) => normalizeAccountId(key) === normalized);
-  return matchKey ? (accounts[matchKey] as NextcloudTalkAccountConfig | undefined) : undefined;
-}
-
-function mergeNextcloudTalkAccountConfig(
-  cfg: CoreConfig,
-  accountId: string,
-): NextcloudTalkAccountConfig {
-  const {
-    accounts: _ignored,
-    defaultAccount: _ignoredDefaultAccount,
-    ...base
-  } = (cfg.channels?.["nextcloud-talk"] ?? {}) as NextcloudTalkAccountConfig & {
-    accounts?: unknown;
-    defaultAccount?: unknown;
-  };
-  const account = resolveAccountConfig(cfg, accountId) ?? {};
-  return { ...base, ...account };
-}
+export { listNextcloudTalkAccountIds } from "../configured-state.js";
 
 function resolveNextcloudTalkSecret(
-  cfg: CoreConfig,
-  opts: { accountId?: string },
-): { secret: string; source: ResolvedNextcloudTalkAccount["secretSource"] } {
-  const merged = mergeNextcloudTalkAccountConfig(cfg, opts.accountId ?? DEFAULT_ACCOUNT_ID);
-
-  const envSecret = process.env.NEXTCLOUD_TALK_BOT_SECRET?.trim();
-  if (envSecret && (!opts.accountId || opts.accountId === DEFAULT_ACCOUNT_ID)) {
-    return { secret: envSecret, source: "env" };
-  }
-
-  if (merged.botSecretFile) {
-    try {
-      const fileSecret = readFileSync(merged.botSecretFile, "utf-8").trim();
-      if (fileSecret) {
-        return { secret: fileSecret, source: "secretFile" };
-      }
-    } catch {
-      // File not found or unreadable, fall through.
-    }
-  }
-
-  const inlineSecret = normalizeResolvedSecretInputString({
+  accountId: string,
+  merged: NextcloudTalkAccountConfig,
+): {
+  secret: string;
+  source: ResolvedNextcloudTalkAccount["secretSource"];
+  status: "available" | "configured_unavailable" | "missing";
+  diagnostic?: NextcloudTalkCredentialUnavailableDiagnostic;
+} {
+  const configuredSecret = resolveSecretInputString({
     value: merged.botSecret,
-    path: `channels.nextcloud-talk.accounts.${opts.accountId ?? DEFAULT_ACCOUNT_ID}.botSecret`,
+    path: `channels.nextcloud-talk.accounts.${accountId}.botSecret`,
+    mode: "inspect",
   });
-  if (inlineSecret) {
-    return { secret: inlineSecret, source: "config" };
+  if (configuredSecret.status === "configured_unavailable") {
+    return { secret: "", source: "config", status: "configured_unavailable" };
   }
 
-  return { secret: "", source: "none" };
+  const envSecret = normalizeOptionalString(process.env.NEXTCLOUD_TALK_BOT_SECRET);
+  if (envSecret && accountId === DEFAULT_ACCOUNT_ID) {
+    return { secret: envSecret, source: "env", status: "available" };
+  }
+
+  const botSecretFile = normalizeOptionalString(merged.botSecretFile);
+  if (botSecretFile) {
+    const result = tryReadSecretFileSync(
+      botSecretFile,
+      "Nextcloud Talk bot secret file",
+      { rejectSymlink: true },
+      { configPath: `channels.nextcloud-talk.accounts.${accountId}.botSecretFile` },
+    );
+    return result.status === "available"
+      ? { secret: result.value, source: "secretFile", status: "available" }
+      : {
+          secret: "",
+          source: "secretFile",
+          status: "configured_unavailable",
+          diagnostic: result.diagnostic,
+        };
+  }
+
+  if (configuredSecret.status === "available") {
+    return { secret: configuredSecret.value, source: "config", status: "available" };
+  }
+
+  return { secret: "", source: "none", status: "missing" };
 }
 
 export function resolveNextcloudTalkAccount(params: {
@@ -114,43 +85,67 @@ export function resolveNextcloudTalkAccount(params: {
   accountId?: string | null;
 }): ResolvedNextcloudTalkAccount {
   const baseEnabled = params.cfg.channels?.["nextcloud-talk"]?.enabled !== false;
+  const resolvedAccountId = params.accountId ?? resolveDefaultNextcloudTalkAccountId(params.cfg);
 
   const resolve = (accountId: string) => {
     const merged = mergeNextcloudTalkAccountConfig(params.cfg, accountId);
     const accountEnabled = merged.enabled !== false;
     const enabled = baseEnabled && accountEnabled;
-    const secretResolution = resolveNextcloudTalkSecret(params.cfg, { accountId });
+    const secretResolution = resolveNextcloudTalkSecret(accountId, merged);
     const baseUrl = merged.baseUrl?.trim()?.replace(/\/$/, "") ?? "";
-
-    debugAccounts("resolve", {
-      accountId,
-      enabled,
-      secretSource: secretResolution.source,
-      baseUrl: baseUrl ? "[set]" : "[missing]",
-    });
 
     return {
       accountId,
       enabled,
-      name: merged.name?.trim() || undefined,
+      name: normalizeOptionalString(merged.name),
       baseUrl,
       secret: secretResolution.secret,
       secretSource: secretResolution.source,
+      tokenStatus: secretResolution.status,
+      ...(secretResolution.diagnostic
+        ? { credentialDiagnostics: [secretResolution.diagnostic] }
+        : {}),
       config: merged,
     } satisfies ResolvedNextcloudTalkAccount;
   };
 
   return resolveAccountWithDefaultFallback({
-    accountId: params.accountId,
+    accountId: resolvedAccountId,
     normalizeAccountId,
     resolvePrimary: resolve,
-    hasCredential: (account) => account.secretSource !== "none",
+    hasCredential: (account) => account.tokenStatus !== "missing",
     resolveDefaultAccountId: () => resolveDefaultNextcloudTalkAccountId(params.cfg),
   });
 }
 
-export function listEnabledNextcloudTalkAccounts(cfg: CoreConfig): ResolvedNextcloudTalkAccount[] {
-  return listNextcloudTalkAccountIds(cfg)
-    .map((accountId) => resolveNextcloudTalkAccount({ cfg, accountId }))
-    .filter((account) => account.enabled);
+export function inspectNextcloudTalkAccount(params: {
+  cfg: CoreConfig;
+  accountId?: string | null;
+}) {
+  const account = resolveNextcloudTalkAccount(params);
+  const apiCredentialResolution = resolveNextcloudTalkApiCredentialsResult({
+    apiUser: account.config.apiUser,
+    apiPassword: account.config.apiPassword,
+    apiPasswordFile: account.config.apiPasswordFile,
+    configPath: `channels.nextcloud-talk.accounts.${account.accountId}.apiPasswordFile`,
+    mode: "inspect",
+  });
+  const credentialDiagnostics = [
+    ...(account.credentialDiagnostics ?? []),
+    ...(apiCredentialResolution.status === "configured_unavailable" &&
+    apiCredentialResolution.diagnostic
+      ? [apiCredentialResolution.diagnostic]
+      : []),
+  ];
+  return {
+    ...account,
+    configured: isNextcloudTalkAccountConfigured(account),
+    mode: "webhook" as const,
+    apiCredentialStatus: apiCredentialResolution.status,
+    ...(credentialDiagnostics.length > 0 ? { credentialDiagnostics } : {}),
+  };
+}
+
+export function isNextcloudTalkAccountConfigured(account: ResolvedNextcloudTalkAccount): boolean {
+  return Boolean(account.tokenStatus !== "missing" && account.baseUrl?.trim());
 }

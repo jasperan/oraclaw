@@ -1,0 +1,115 @@
+import { alawByteToLinear } from "../shared/g711.js";
+import {
+  convertPcmToMulaw8k,
+  createStreamingPcmResampler,
+  mulawToPcm,
+  pcmToMulaw,
+  resamplePcm,
+} from "../talk/audio-codec.js";
+import {
+  REALTIME_VOICE_AUDIO_FORMAT_G711_ULAW_8KHZ,
+  REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ,
+} from "../talk/provider-types.js";
+
+export type MeetingRealtimeAudioFormat = "pcm16-24khz" | "g711-ulaw-8khz";
+
+export function resolveMeetingRealtimeAudioFormat(audioFormat: MeetingRealtimeAudioFormat) {
+  return audioFormat === "g711-ulaw-8khz"
+    ? REALTIME_VOICE_AUDIO_FORMAT_G711_ULAW_8KHZ
+    : REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ;
+}
+
+export function createMeetingCapture8kEncoder(
+  source: MeetingRealtimeAudioFormat,
+  encoding: "mulaw" | "pcm16",
+) {
+  if (source === "g711-ulaw-8khz") {
+    return encoding === "mulaw" ? undefined : { process: mulawToPcm, drain: () => undefined };
+  }
+  const encode = (pcm: Buffer) => (encoding === "mulaw" ? pcmToMulaw(pcm) : pcm);
+  let resampler: ReturnType<typeof createStreamingPcmResampler> | undefined;
+  return {
+    process(pcm: Buffer): Buffer {
+      resampler ??= createStreamingPcmResampler(24_000, 8_000);
+      return encode(resampler.process(pcm));
+    },
+    drain(): Buffer | undefined {
+      if (!resampler) {
+        return undefined;
+      }
+      const tail = resampler.flush();
+      resampler = undefined;
+      return encode(tail);
+    },
+  };
+}
+
+export function convertMeetingTtsAudioForBridge(
+  audio: Buffer,
+  sampleRate: number,
+  audioFormat: MeetingRealtimeAudioFormat,
+  outputFormat?: string,
+  platformName = "meeting platform",
+): Buffer {
+  const sourceFormat = sourceTelephonyTtsFormat(outputFormat, platformName);
+  if (audioFormat === "g711-ulaw-8khz" && sourceFormat === "mulaw" && sampleRate === 8_000) {
+    return audio;
+  }
+  const pcm = decodeMeetingTelephonyTtsAudio(audio, sourceFormat);
+  return audioFormat === "g711-ulaw-8khz"
+    ? convertPcmToMulaw8k(pcm, sampleRate)
+    : resamplePcm(pcm, sampleRate, 24_000);
+}
+
+type MeetingTelephonyTtsFormat = "pcm" | "mulaw" | "alaw";
+
+function sourceTelephonyTtsFormat(
+  outputFormat: string | undefined,
+  platformName: string,
+): MeetingTelephonyTtsFormat {
+  const normalized = outputFormat?.trim().toLowerCase().replaceAll("_", "-") ?? "";
+  if (
+    !normalized ||
+    normalized === "pcm" ||
+    normalized.startsWith("pcm-") ||
+    normalized.includes("pcm16") ||
+    normalized.includes("16bit-mono-pcm")
+  ) {
+    return "pcm";
+  }
+  if (
+    normalized.includes("mu-law") ||
+    normalized.includes("mulaw") ||
+    normalized.includes("ulaw")
+  ) {
+    return "mulaw";
+  }
+  if (normalized.includes("a-law") || normalized.includes("alaw")) {
+    return "alaw";
+  }
+  throw new Error(`Unsupported telephony TTS output format for ${platformName}: ${outputFormat}`);
+}
+
+function decodeMeetingTelephonyTtsAudio(
+  audio: Buffer,
+  sourceFormat: MeetingTelephonyTtsFormat,
+): Buffer {
+  switch (sourceFormat) {
+    case "pcm":
+      return audio;
+    case "mulaw":
+      return mulawToPcm(audio);
+    case "alaw":
+      return alawToPcm(audio);
+  }
+  sourceFormat satisfies never;
+  throw new Error("Unsupported telephony TTS output format for meeting platform");
+}
+
+function alawToPcm(alaw: Buffer): Buffer {
+  const pcm = Buffer.alloc(alaw.length * 2);
+  for (let index = 0; index < alaw.length; index += 1) {
+    pcm.writeInt16LE(alawByteToLinear(alaw[index] ?? 0), index * 2);
+  }
+  return pcm;
+}

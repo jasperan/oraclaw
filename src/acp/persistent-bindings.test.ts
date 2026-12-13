@@ -1,639 +1,166 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+/** Tests configured channel-to-ACP binding resolution and generated session keys. */
+import { beforeEach, expect, it } from "vitest";
+import type { ChannelConfiguredBindingProvider } from "../channels/plugins/types.adapters.js";
 import type { OpenClawConfig } from "../config/config.js";
-const managerMocks = vi.hoisted(() => ({
-  resolveSession: vi.fn(),
-  closeSession: vi.fn(),
-  initializeSession: vi.fn(),
-  updateSessionRuntimeOptions: vi.fn(),
-}));
-const sessionMetaMocks = vi.hoisted(() => ({
-  readAcpSessionEntry: vi.fn(),
-}));
-
-vi.mock("./control-plane/manager.js", () => ({
-  getAcpSessionManager: () => ({
-    resolveSession: managerMocks.resolveSession,
-    closeSession: managerMocks.closeSession,
-    initializeSession: managerMocks.initializeSession,
-    updateSessionRuntimeOptions: managerMocks.updateSessionRuntimeOptions,
-  }),
-}));
-vi.mock("./runtime/session-meta.js", () => ({
-  readAcpSessionEntry: sessionMetaMocks.readAcpSessionEntry,
-}));
-
+import { setActivePluginRegistry } from "../plugins/runtime.js";
+import { createChannelTestPluginBase, createTestRegistry } from "../test-utils/channel-plugins.js";
 import {
-  buildConfiguredAcpSessionKey,
-  ensureConfiguredAcpBindingSession,
-  resetAcpSessionInPlace,
   resolveConfiguredAcpBindingRecord,
   resolveConfiguredAcpBindingSpecBySessionKey,
-} from "./persistent-bindings.js";
+} from "./persistent-bindings.resolve.js";
+
+type ConfiguredBinding = NonNullable<OpenClawConfig["bindings"]>[number];
+type BindingRecordInput = Parameters<typeof resolveConfiguredAcpBindingRecord>[0];
 
 const baseCfg = {
   session: { mainKey: "main", scope: "per-sender" },
-  agents: {
-    list: [{ id: "codex" }, { id: "claude" }],
-  },
+  agents: { entries: { codex: {}, claude: {} } },
 } satisfies OpenClawConfig;
 
+const defaultDiscordConversationId = "1478836151241412759";
+const defaultDiscordAccountId = "default";
+const model = "anthropic/claude-sonnet-4-6";
+
+const discordBindings: ChannelConfiguredBindingProvider = {
+  compileConfiguredBinding: ({ conversationId }) => {
+    const normalized = conversationId.trim();
+    return normalized ? { conversationId: normalized } : null;
+  },
+  matchInboundConversation: ({ compiledBinding, conversationId, parentConversationId }) => {
+    if (compiledBinding.conversationId === conversationId) {
+      return { conversationId, matchPriority: 2 };
+    }
+    if (
+      parentConversationId &&
+      parentConversationId !== conversationId &&
+      compiledBinding.conversationId === parentConversationId
+    ) {
+      return { conversationId: parentConversationId, matchPriority: 1 };
+    }
+    return null;
+  },
+};
+
+function createDiscordBinding(params: {
+  agentId?: string;
+  conversationId?: string;
+  accountId?: string;
+  acp?: Record<string, unknown>;
+}): ConfiguredBinding {
+  return {
+    type: "acp",
+    agentId: params.agentId ?? "codex",
+    match: {
+      channel: "discord",
+      accountId: params.accountId ?? defaultDiscordAccountId,
+      peer: { kind: "channel", id: params.conversationId ?? defaultDiscordConversationId },
+    },
+    ...(params.acp ? { acp: params.acp } : {}),
+  } as ConfiguredBinding;
+}
+
+function resolveBindingRecord(
+  bindings: Parameters<typeof createDiscordBinding>[0][],
+  overrides: Partial<BindingRecordInput> = {},
+  entries: NonNullable<OpenClawConfig["agents"]>["entries"] = baseCfg.agents.entries,
+) {
+  return resolveConfiguredAcpBindingRecord({
+    cfg: { ...baseCfg, agents: { entries }, bindings: bindings.map(createDiscordBinding) },
+    channel: "discord",
+    accountId: defaultDiscordAccountId,
+    conversationId: defaultDiscordConversationId,
+    ...overrides,
+  });
+}
+
 beforeEach(() => {
-  managerMocks.resolveSession.mockReset();
-  managerMocks.closeSession.mockReset().mockResolvedValue({
-    runtimeClosed: true,
-    metaCleared: true,
-  });
-  managerMocks.initializeSession.mockReset().mockResolvedValue(undefined);
-  managerMocks.updateSessionRuntimeOptions.mockReset().mockResolvedValue(undefined);
-  sessionMetaMocks.readAcpSessionEntry.mockReset().mockReturnValue(undefined);
-});
-
-describe("resolveConfiguredAcpBindingRecord", () => {
-  it("resolves discord channel ACP binding from top-level typed bindings", () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "codex",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "1478836151241412759" },
-          },
-          acp: {
-            cwd: "/repo/openclaw",
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
-
-    const resolved = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "discord",
-      accountId: "default",
-      conversationId: "1478836151241412759",
-    });
-
-    expect(resolved?.spec.channel).toBe("discord");
-    expect(resolved?.spec.conversationId).toBe("1478836151241412759");
-    expect(resolved?.spec.agentId).toBe("codex");
-    expect(resolved?.record.targetSessionKey).toContain("agent:codex:acp:binding:discord:default:");
-    expect(resolved?.record.metadata?.source).toBe("config");
-  });
-
-  it("falls back to parent discord channel when conversation is a thread id", () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "codex",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "channel-parent-1" },
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
-
-    const resolved = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "discord",
-      accountId: "default",
-      conversationId: "thread-123",
-      parentConversationId: "channel-parent-1",
-    });
-
-    expect(resolved?.spec.conversationId).toBe("channel-parent-1");
-    expect(resolved?.record.conversation.conversationId).toBe("channel-parent-1");
-  });
-
-  it("prefers direct discord thread binding over parent channel fallback", () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "codex",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "channel-parent-1" },
-          },
-        },
-        {
-          type: "acp",
-          agentId: "claude",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "thread-123" },
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
-
-    const resolved = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "discord",
-      accountId: "default",
-      conversationId: "thread-123",
-      parentConversationId: "channel-parent-1",
-    });
-
-    expect(resolved?.spec.conversationId).toBe("thread-123");
-    expect(resolved?.spec.agentId).toBe("claude");
-  });
-
-  it("prefers exact account binding over wildcard for the same discord conversation", () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "codex",
-          match: {
-            channel: "discord",
-            accountId: "*",
-            peer: { kind: "channel", id: "1478836151241412759" },
-          },
-        },
-        {
-          type: "acp",
-          agentId: "claude",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "1478836151241412759" },
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
-
-    const resolved = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "discord",
-      accountId: "default",
-      conversationId: "1478836151241412759",
-    });
-
-    expect(resolved?.spec.agentId).toBe("claude");
-  });
-
-  it("returns null when no top-level ACP binding matches the conversation", () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "codex",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "different-channel" },
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
-
-    const resolved = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "discord",
-      accountId: "default",
-      conversationId: "thread-123",
-      parentConversationId: "channel-parent-1",
-    });
-
-    expect(resolved).toBeNull();
-  });
-
-  it("resolves telegram forum topic bindings using canonical conversation ids", () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "claude",
-          match: {
-            channel: "telegram",
-            accountId: "default",
-            peer: { kind: "group", id: "-1001234567890:topic:42" },
-          },
-          acp: {
-            backend: "acpx",
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
-
-    const canonical = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "telegram",
-      accountId: "default",
-      conversationId: "-1001234567890:topic:42",
-    });
-    const splitIds = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "telegram",
-      accountId: "default",
-      conversationId: "42",
-      parentConversationId: "-1001234567890",
-    });
-
-    expect(canonical?.spec.conversationId).toBe("-1001234567890:topic:42");
-    expect(splitIds?.spec.conversationId).toBe("-1001234567890:topic:42");
-    expect(canonical?.spec.agentId).toBe("claude");
-    expect(canonical?.spec.backend).toBe("acpx");
-    expect(splitIds?.record.targetSessionKey).toBe(canonical?.record.targetSessionKey);
-  });
-
-  it("skips telegram non-group topic configs", () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "claude",
-          match: {
-            channel: "telegram",
-            accountId: "default",
-            peer: { kind: "group", id: "123456789:topic:42" },
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
-
-    const resolved = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "telegram",
-      accountId: "default",
-      conversationId: "123456789:topic:42",
-    });
-    expect(resolved).toBeNull();
-  });
-
-  it("applies agent runtime ACP defaults for bound conversations", () => {
-    const cfg = {
-      ...baseCfg,
-      agents: {
-        list: [
-          { id: "main" },
-          {
-            id: "coding",
-            runtime: {
-              type: "acp",
-              acp: {
-                agent: "codex",
-                backend: "acpx",
-                mode: "oneshot",
-                cwd: "/workspace/repo-a",
-              },
-            },
-          },
-        ],
+  setActivePluginRegistry(
+    createTestRegistry([
+      {
+        pluginId: "discord",
+        plugin: { ...createChannelTestPluginBase({ id: "discord" }), bindings: discordBindings },
+        source: "test",
       },
-      bindings: [
-        {
-          type: "acp",
-          agentId: "coding",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "1478836151241412759" },
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
+    ]),
+  );
+});
 
-    const resolved = resolveConfiguredAcpBindingRecord({
-      cfg,
+it("resolves discord channel ACP binding from top-level typed bindings", () => {
+  const resolved = resolveBindingRecord(
+    [{ acp: { cwd: "/repo/openclaw" } }],
+    {},
+    {
+      codex: { model: { primary: model } },
+    },
+  );
+  expect(resolved).toMatchObject({
+    spec: {
       channel: "discord",
-      accountId: "default",
-      conversationId: "1478836151241412759",
-    });
-
-    expect(resolved?.spec.agentId).toBe("coding");
-    expect(resolved?.spec.acpAgentId).toBe("codex");
-    expect(resolved?.spec.mode).toBe("oneshot");
-    expect(resolved?.spec.cwd).toBe("/workspace/repo-a");
-    expect(resolved?.spec.backend).toBe("acpx");
+      conversationId: defaultDiscordConversationId,
+      agentId: "codex",
+      model,
+    },
+    record: {
+      targetSessionKey: expect.stringContaining("agent:codex:acp:binding:discord:default:"),
+      metadata: { source: "config" },
+    },
   });
 });
 
-describe("resolveConfiguredAcpBindingSpecBySessionKey", () => {
-  it("maps a configured discord binding session key back to its spec", () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "codex",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "1478836151241412759" },
-          },
-          acp: {
-            backend: "acpx",
-          },
+it("prefers exact account binding over wildcard for the same discord conversation", () => {
+  expect(resolveBindingRecord([{ accountId: "*" }, { agentId: "claude" }])?.spec.agentId).toBe(
+    "claude",
+  );
+});
+
+it("returns null when no top-level ACP binding matches the conversation", () => {
+  expect(
+    resolveBindingRecord([{ conversationId: "different-channel" }], {
+      conversationId: "thread-123",
+      parentConversationId: "channel-parent-1",
+    }),
+  ).toBeNull();
+});
+
+it("applies agent runtime ACP defaults for bound conversations", () => {
+  const entries = {
+    main: {},
+    coding: {
+      runtime: {
+        type: "acp",
+        acp: {
+          agent: "codex",
+          backend: "acpx",
+          mode: "oneshot",
+          cwd: "/workspace/repo-a",
         },
-      ],
-    } satisfies OpenClawConfig;
-
-    const resolved = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "discord",
-      accountId: "default",
-      conversationId: "1478836151241412759",
-    });
-    const spec = resolveConfiguredAcpBindingSpecBySessionKey({
-      cfg,
-      sessionKey: resolved?.record.targetSessionKey ?? "",
-    });
-
-    expect(spec?.channel).toBe("discord");
-    expect(spec?.conversationId).toBe("1478836151241412759");
-    expect(spec?.agentId).toBe("codex");
-    expect(spec?.backend).toBe("acpx");
+      },
+    },
+  } satisfies NonNullable<OpenClawConfig["agents"]>["entries"];
+  expect(resolveBindingRecord([{ agentId: "coding" }], {}, entries)?.spec).toMatchObject({
+    agentId: "coding",
+    acpAgentId: "codex",
+    mode: "oneshot",
+    cwd: "/workspace/repo-a",
+    backend: "acpx",
   });
+});
 
-  it("returns null for unknown session keys", () => {
-    const spec = resolveConfiguredAcpBindingSpecBySessionKey({
+it("returns null for unknown session keys", () => {
+  expect(
+    resolveConfiguredAcpBindingSpecBySessionKey({
       cfg: baseCfg,
       sessionKey: "agent:main:acp:binding:discord:default:notfound",
-    });
-    expect(spec).toBeNull();
-  });
-
-  it("prefers exact account ACP settings over wildcard when session keys collide", () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "codex",
-          match: {
-            channel: "discord",
-            accountId: "*",
-            peer: { kind: "channel", id: "1478836151241412759" },
-          },
-          acp: {
-            backend: "wild",
-          },
-        },
-        {
-          type: "acp",
-          agentId: "codex",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "1478836151241412759" },
-          },
-          acp: {
-            backend: "exact",
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
-
-    const resolved = resolveConfiguredAcpBindingRecord({
-      cfg,
-      channel: "discord",
-      accountId: "default",
-      conversationId: "1478836151241412759",
-    });
-    const spec = resolveConfiguredAcpBindingSpecBySessionKey({
-      cfg,
-      sessionKey: resolved?.record.targetSessionKey ?? "",
-    });
-
-    expect(spec?.backend).toBe("exact");
-  });
+    }),
+  ).toBeNull();
 });
 
-describe("buildConfiguredAcpSessionKey", () => {
-  it("is deterministic for the same conversation binding", () => {
-    const sessionKeyA = buildConfiguredAcpSessionKey({
-      channel: "discord",
-      accountId: "default",
-      conversationId: "1478836151241412759",
-      agentId: "codex",
-      mode: "persistent",
-    });
-    const sessionKeyB = buildConfiguredAcpSessionKey({
-      channel: "discord",
-      accountId: "default",
-      conversationId: "1478836151241412759",
-      agentId: "codex",
-      mode: "persistent",
-    });
-    expect(sessionKeyA).toBe(sessionKeyB);
-  });
-});
-
-describe("ensureConfiguredAcpBindingSession", () => {
-  it("keeps an existing ready session when configured binding omits cwd", async () => {
-    const spec = {
-      channel: "discord" as const,
-      accountId: "default",
-      conversationId: "1478836151241412759",
-      agentId: "codex",
-      mode: "persistent" as const,
-    };
-    const sessionKey = buildConfiguredAcpSessionKey(spec);
-    managerMocks.resolveSession.mockReturnValue({
-      kind: "ready",
-      sessionKey,
-      meta: {
-        backend: "acpx",
-        agent: "codex",
-        runtimeSessionName: "existing",
-        mode: "persistent",
-        runtimeOptions: { cwd: "/workspace/openclaw" },
-        state: "idle",
-        lastActivityAt: Date.now(),
-      },
-    });
-
-    const ensured = await ensureConfiguredAcpBindingSession({
-      cfg: baseCfg,
-      spec,
-    });
-
-    expect(ensured).toEqual({ ok: true, sessionKey });
-    expect(managerMocks.closeSession).not.toHaveBeenCalled();
-    expect(managerMocks.initializeSession).not.toHaveBeenCalled();
-  });
-
-  it("reinitializes a ready session when binding config explicitly sets mismatched cwd", async () => {
-    const spec = {
-      channel: "discord" as const,
-      accountId: "default",
-      conversationId: "1478836151241412759",
-      agentId: "codex",
-      mode: "persistent" as const,
-      cwd: "/workspace/repo-a",
-    };
-    const sessionKey = buildConfiguredAcpSessionKey(spec);
-    managerMocks.resolveSession.mockReturnValue({
-      kind: "ready",
-      sessionKey,
-      meta: {
-        backend: "acpx",
-        agent: "codex",
-        runtimeSessionName: "existing",
-        mode: "persistent",
-        runtimeOptions: { cwd: "/workspace/other-repo" },
-        state: "idle",
-        lastActivityAt: Date.now(),
-      },
-    });
-
-    const ensured = await ensureConfiguredAcpBindingSession({
-      cfg: baseCfg,
-      spec,
-    });
-
-    expect(ensured).toEqual({ ok: true, sessionKey });
-    expect(managerMocks.closeSession).toHaveBeenCalledTimes(1);
-    expect(managerMocks.closeSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionKey,
-        clearMeta: false,
-      }),
-    );
-    expect(managerMocks.initializeSession).toHaveBeenCalledTimes(1);
-  });
-
-  it("initializes ACP session with runtime agent override when provided", async () => {
-    const spec = {
-      channel: "discord" as const,
-      accountId: "default",
-      conversationId: "1478836151241412759",
-      agentId: "coding",
-      acpAgentId: "codex",
-      mode: "persistent" as const,
-    };
-    managerMocks.resolveSession.mockReturnValue({ kind: "none" });
-
-    const ensured = await ensureConfiguredAcpBindingSession({
-      cfg: baseCfg,
-      spec,
-    });
-
-    expect(ensured.ok).toBe(true);
-    expect(managerMocks.initializeSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        agent: "codex",
-      }),
-    );
-  });
-});
-
-describe("resetAcpSessionInPlace", () => {
-  it("reinitializes from configured binding when ACP metadata is missing", async () => {
-    const cfg = {
-      ...baseCfg,
-      bindings: [
-        {
-          type: "acp",
-          agentId: "claude",
-          match: {
-            channel: "discord",
-            accountId: "default",
-            peer: { kind: "channel", id: "1478844424791396446" },
-          },
-          acp: {
-            mode: "persistent",
-            backend: "acpx",
-          },
-        },
-      ],
-    } satisfies OpenClawConfig;
-    const sessionKey = buildConfiguredAcpSessionKey({
-      channel: "discord",
-      accountId: "default",
-      conversationId: "1478844424791396446",
-      agentId: "claude",
-      mode: "persistent",
-      backend: "acpx",
-    });
-    managerMocks.resolveSession.mockReturnValue({ kind: "none" });
-
-    const result = await resetAcpSessionInPlace({
-      cfg,
-      sessionKey,
-      reason: "new",
-    });
-
-    expect(result).toEqual({ ok: true });
-    expect(managerMocks.initializeSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionKey,
-        agent: "claude",
-        mode: "persistent",
-        backendId: "acpx",
-      }),
-    );
-  });
-
-  it("does not clear ACP metadata before reinitialize succeeds", async () => {
-    const sessionKey = "agent:claude:acp:binding:discord:default:9373ab192b2317f4";
-    sessionMetaMocks.readAcpSessionEntry.mockReturnValue({
-      acp: {
-        agent: "claude",
-        mode: "persistent",
-        backend: "acpx",
-        runtimeOptions: { cwd: "/home/bob/clawd" },
-      },
-    });
-    managerMocks.initializeSession.mockRejectedValueOnce(new Error("backend unavailable"));
-
-    const result = await resetAcpSessionInPlace({
-      cfg: baseCfg,
-      sessionKey,
-      reason: "reset",
-    });
-
-    expect(result).toEqual({ ok: false, error: "backend unavailable" });
-    expect(managerMocks.closeSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionKey,
-        clearMeta: false,
-      }),
-    );
-  });
-
-  it("preserves harness agent ids during in-place reset even when not in agents.list", async () => {
-    const cfg = {
-      ...baseCfg,
-      agents: {
-        list: [{ id: "main" }, { id: "coding" }],
-      },
-    } satisfies OpenClawConfig;
-    const sessionKey = "agent:coding:acp:binding:discord:default:9373ab192b2317f4";
-    sessionMetaMocks.readAcpSessionEntry.mockReturnValue({
-      acp: {
-        agent: "codex",
-        mode: "persistent",
-        backend: "acpx",
-      },
-    });
-
-    const result = await resetAcpSessionInPlace({
-      cfg,
-      sessionKey,
-      reason: "reset",
-    });
-
-    expect(result).toEqual({ ok: true });
-    expect(managerMocks.initializeSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionKey,
-        agent: "codex",
-      }),
-    );
-  });
+it("prefers exact account ACP settings over wildcard when session keys collide", () => {
+  const bindings = [{ accountId: "*", acp: { backend: "wild" } }, { acp: { backend: "exact" } }];
+  expect(
+    resolveConfiguredAcpBindingSpecBySessionKey({
+      cfg: { ...baseCfg, bindings: bindings.map(createDiscordBinding) },
+      sessionKey: resolveBindingRecord(bindings)?.record.targetSessionKey ?? "",
+    })?.backend,
+  ).toBe("exact");
 });

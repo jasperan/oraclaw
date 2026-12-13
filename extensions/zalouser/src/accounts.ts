@@ -1,116 +1,73 @@
-import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "openclaw/plugin-sdk/account-id";
-import { createAccountListHelpers, type OpenClawConfig } from "openclaw/plugin-sdk/zalouser";
+import {
+  createAccountListHelpers,
+  resolveChannelMediaMaxBytes,
+} from "openclaw/plugin-sdk/account-helpers";
+import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "openclaw/plugin-sdk/account-resolution";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { ResolvedZalouserAccount, ZalouserAccountConfig, ZalouserConfig } from "./types.js";
-import { checkZaloAuthenticated, getZaloUserInfo } from "./zalo-js.js";
+
+const loadZalouserAccountsRuntime = createLazyRuntimeModule(() => import("./zalo-js.js"));
 
 const {
   listAccountIds: listZalouserAccountIds,
   resolveDefaultAccountId: resolveDefaultZalouserAccountId,
-} = createAccountListHelpers("zalouser");
+  resolveAccountConfig: resolveMergedZalouserAccountConfig,
+} = createAccountListHelpers<ZalouserAccountConfig>("zalouser", {
+  omitKeys: ["defaultAccount"],
+  implicitDefaultAccount: {
+    channelKeys: ["profile"],
+    envVars: ["ZALOUSER_PROFILE", "ZCA_PROFILE"],
+  },
+});
 export { listZalouserAccountIds, resolveDefaultZalouserAccountId };
 
-function resolveAccountConfig(
-  cfg: OpenClawConfig,
-  accountId: string,
-): ZalouserAccountConfig | undefined {
-  const accounts = (cfg.channels?.zalouser as ZalouserConfig | undefined)?.accounts;
-  if (!accounts || typeof accounts !== "object") {
-    return undefined;
-  }
-  return accounts[accountId] as ZalouserAccountConfig | undefined;
-}
-
-function mergeZalouserAccountConfig(cfg: OpenClawConfig, accountId: string): ZalouserAccountConfig {
-  const raw = (cfg.channels?.zalouser ?? {}) as ZalouserConfig;
-  const { accounts: _ignored, defaultAccount: _ignored2, ...base } = raw;
-  const account = resolveAccountConfig(cfg, accountId) ?? {};
-  return { ...base, ...account };
-}
-
 function resolveProfile(config: ZalouserAccountConfig, accountId: string): string {
-  if (config.profile?.trim()) {
-    return config.profile.trim();
-  }
-  if (process.env.ZALOUSER_PROFILE?.trim()) {
-    return process.env.ZALOUSER_PROFILE.trim();
-  }
-  if (process.env.ZCA_PROFILE?.trim()) {
-    return process.env.ZCA_PROFILE.trim();
-  }
-  if (accountId !== DEFAULT_ACCOUNT_ID) {
-    return accountId;
-  }
-  return "default";
-}
-
-export async function resolveZalouserAccount(params: {
-  cfg: OpenClawConfig;
-  accountId?: string | null;
-}): Promise<ResolvedZalouserAccount> {
-  const accountId = normalizeAccountId(params.accountId);
-  const baseEnabled =
-    (params.cfg.channels?.zalouser as ZalouserConfig | undefined)?.enabled !== false;
-  const merged = mergeZalouserAccountConfig(params.cfg, accountId);
-  const accountEnabled = merged.enabled !== false;
-  const enabled = baseEnabled && accountEnabled;
-  const profile = resolveProfile(merged, accountId);
-  const authenticated = await checkZaloAuthenticated(profile);
-
-  return {
-    accountId,
-    name: merged.name?.trim() || undefined,
-    enabled,
-    profile,
-    authenticated,
-    config: merged,
-  };
+  return (
+    config.profile?.trim() ||
+    process.env.ZALOUSER_PROFILE?.trim() ||
+    process.env.ZCA_PROFILE?.trim() ||
+    (accountId !== DEFAULT_ACCOUNT_ID ? accountId : "default")
+  );
 }
 
 export function resolveZalouserAccountSync(params: {
   cfg: OpenClawConfig;
   accountId?: string | null;
 }): ResolvedZalouserAccount {
-  const accountId = normalizeAccountId(params.accountId);
+  const accountId = normalizeAccountId(
+    params.accountId ?? resolveDefaultZalouserAccountId(params.cfg),
+  );
   const baseEnabled =
     (params.cfg.channels?.zalouser as ZalouserConfig | undefined)?.enabled !== false;
-  const merged = mergeZalouserAccountConfig(params.cfg, accountId);
-  const accountEnabled = merged.enabled !== false;
-  const enabled = baseEnabled && accountEnabled;
-  const profile = resolveProfile(merged, accountId);
+  const accountConfig = resolveMergedZalouserAccountConfig(params.cfg, accountId);
+  const merged = {
+    ...accountConfig,
+    // Groups stay allowlisted unless explicitly opened.
+    groupPolicy: accountConfig.groupPolicy ?? "allowlist",
+  };
 
   return {
     accountId,
-    name: merged.name?.trim() || undefined,
-    enabled,
-    profile,
+    name: normalizeOptionalString(merged.name),
+    enabled: baseEnabled && merged.enabled !== false,
+    profile: resolveProfile(merged, accountId),
     authenticated: false,
+    mediaMaxBytes: resolveChannelMediaMaxBytes({
+      cfg: params.cfg,
+      accountId,
+      resolveChannelLimitMb: () => merged.mediaMaxMb,
+    }),
     config: merged,
   };
 }
 
-export async function listEnabledZalouserAccounts(
-  cfg: OpenClawConfig,
-): Promise<ResolvedZalouserAccount[]> {
-  const ids = listZalouserAccountIds(cfg);
-  const accounts = await Promise.all(
-    ids.map((accountId) => resolveZalouserAccount({ cfg, accountId })),
-  );
-  return accounts.filter((account) => account.enabled);
-}
-
-export async function getZcaUserInfo(
+export async function checkZcaAuthenticated(
   profile: string,
-): Promise<{ userId?: string; displayName?: string } | null> {
-  const info = await getZaloUserInfo(profile);
-  if (!info) {
-    return null;
-  }
-  return {
-    userId: info.userId,
-    displayName: info.displayName,
-  };
+  options?: { credentialPersistence?: "persist" | "read-only" },
+): Promise<boolean> {
+  return await (await loadZalouserAccountsRuntime()).checkZaloAuthenticated(profile, options);
 }
-
-export { checkZaloAuthenticated as checkZcaAuthenticated };
 
 export type { ResolvedZalouserAccount } from "./types.js";

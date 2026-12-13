@@ -1,15 +1,26 @@
+import util from "node:util";
+import { expectDefined } from "@openclaw/normalization-core";
+import { extractErrorCode } from "@openclaw/normalization-core/error-coercion";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
 import { Chalk } from "chalk";
 import type { Logger as TsLogger } from "tslog";
-import { isVerbose } from "../globals.js";
-import { defaultRuntime, type RuntimeEnv } from "../runtime.js";
-import { clearActiveProgressLine } from "../terminal/progress-line.js";
+import { clearActiveProgressLine } from "../../packages/terminal-core/src/progress-line.js";
+import { isVerbose } from "../global-state.js";
+import { hasInternalDiagnosticEventInterest } from "../infra/diagnostic-event-listener-presence.js";
+import { areDiagnosticsEnabledForProcess } from "../infra/diagnostic-events.js";
+import { defaultRuntime, type OutputRuntimeEnv, type RuntimeEnv } from "../runtime.js";
 import {
   formatConsoleTimestamp,
+  formatJsonConsoleLine,
   getConsoleSettings,
   shouldLogSubsystemToConsole,
 } from "./console.js";
-import { type LogLevel, levelToMinLevel } from "./levels.js";
+import { type LogLevel, isLogLevelEnabled } from "./levels.js";
 import { getChildLogger, isFileLogLevelEnabled } from "./logger.js";
+import { redactLogRecordForTransport, redactSensitiveText } from "./redact.js";
 import { loggingState } from "./state.js";
 
 type LogObj = { date?: Date } & Record<string, unknown>;
@@ -27,124 +38,87 @@ export type SubsystemLogger = {
   child: (name: string) => SubsystemLogger;
 };
 
-function shouldLogToConsole(level: LogLevel, settings: { level: LogLevel }): boolean {
-  if (settings.level === "silent") {
-    return false;
-  }
-  const current = levelToMinLevel(level);
-  const min = levelToMinLevel(settings.level);
-  return current <= min;
-}
-
 type ChalkInstance = InstanceType<typeof Chalk>;
 
-const inspectValue: ((value: unknown) => string) | null = (() => {
-  const getBuiltinModule = (
-    process as NodeJS.Process & {
-      getBuiltinModule?: (id: string) => unknown;
-    }
-  ).getBuiltinModule;
-  if (typeof getBuiltinModule !== "function") {
-    return null;
-  }
-  try {
-    const utilNamespace = getBuiltinModule("util") as {
-      inspect?: (value: unknown) => string;
-    };
-    return typeof utilNamespace.inspect === "function" ? utilNamespace.inspect : null;
-  } catch {
-    return null;
-  }
-})();
-
 function formatRuntimeArg(arg: unknown): string {
-  if (typeof arg === "string") {
-    return arg;
-  }
-  if (inspectValue) {
-    return inspectValue(arg);
-  }
-  try {
-    return JSON.stringify(arg);
-  } catch {
-    return String(arg);
-  }
+  return typeof arg === "string" ? arg : util.inspect(arg);
 }
 
 function isRichConsoleEnv(): boolean {
-  const term = (process.env.TERM ?? "").toLowerCase();
+  const term = normalizeLowercaseStringOrEmpty(process.env.TERM);
   if (process.env.COLORTERM || process.env.TERM_PROGRAM) {
     return true;
   }
   return term.length > 0 && term !== "dumb";
 }
 
-function getColorForConsole(): ChalkInstance {
-  const hasForceColor =
-    typeof process.env.FORCE_COLOR === "string" &&
-    process.env.FORCE_COLOR.trim().length > 0 &&
-    process.env.FORCE_COLOR.trim() !== "0";
-  if (process.env.NO_COLOR && !hasForceColor) {
-    return new Chalk({ level: 0 });
-  }
-  const hasTty = Boolean(process.stdout.isTTY || process.stderr.isTTY);
-  return hasTty || isRichConsoleEnv() ? new Chalk({ level: 1 }) : new Chalk({ level: 0 });
-}
+const consoleColors: [ChalkInstance?, ChalkInstance?] = [];
 
 const SUBSYSTEM_COLORS = ["cyan", "green", "yellow", "blue", "magenta", "red"] as const;
-const SUBSYSTEM_COLOR_OVERRIDES: Record<string, (typeof SUBSYSTEM_COLORS)[number]> = {
-  "gmail-watcher": "blue",
-};
-const SUBSYSTEM_PREFIXES_TO_DROP = ["gateway", "channels", "providers"] as const;
+const SUBSYSTEM_COLOR_OVERRIDES = new Map<string, (typeof SUBSYSTEM_COLORS)[number]>([
+  ["gmail-watcher", "blue"],
+]);
+const SUBSYSTEM_PREFIXES_TO_DROP = new Set(["gateway", "channels", "providers"]);
 const SUBSYSTEM_MAX_SEGMENTS = 2;
-// Keep local to avoid importing channel registry into hot logging paths.
-const CHANNEL_SUBSYSTEM_PREFIXES = new Set<string>([
-  "telegram",
-  "whatsapp",
+const CHANNEL_SUBSYSTEM_PREFIXES = new Set([
+  "clickclack",
   "discord",
-  "irc",
+  "feishu",
   "googlechat",
-  "slack",
-  "signal",
   "imessage",
+  "irc",
+  "line",
+  "matrix",
+  "mattermost",
+  "msteams",
+  "nextcloud-talk",
+  "nostr",
+  "openclaw-weixin",
+  "qqbot",
+  "signal",
+  "slack",
+  "synology-chat",
+  "telegram",
+  "tlon",
+  "twitch",
+  "webchat",
+  "wecom",
+  "whatsapp",
+  "yuanbao",
+  "zalo",
+  "zalouser",
 ]);
 
-function pickSubsystemColor(color: ChalkInstance, subsystem: string): ChalkInstance {
-  const override = SUBSYSTEM_COLOR_OVERRIDES[subsystem];
+function pickSubsystemColor(subsystem: string): (typeof SUBSYSTEM_COLORS)[number] {
+  const override = SUBSYSTEM_COLOR_OVERRIDES.get(subsystem);
   if (override) {
-    return color[override];
+    return override;
   }
   let hash = 0;
   for (let i = 0; i < subsystem.length; i += 1) {
     hash = (hash * 31 + subsystem.charCodeAt(i)) | 0;
   }
   const idx = Math.abs(hash) % SUBSYSTEM_COLORS.length;
-  const name = SUBSYSTEM_COLORS[idx];
-  return color[name];
+  return expectDefined(SUBSYSTEM_COLORS[idx], "subsystem colors entry at idx");
 }
 
 function formatSubsystemForConsole(subsystem: string): string {
   const parts = subsystem.split("/").filter(Boolean);
   const original = parts.join("/") || subsystem;
-  while (
-    parts.length > 0 &&
-    SUBSYSTEM_PREFIXES_TO_DROP.includes(parts[0] as (typeof SUBSYSTEM_PREFIXES_TO_DROP)[number])
-  ) {
+  while (parts[0] !== undefined && SUBSYSTEM_PREFIXES_TO_DROP.has(parts[0])) {
     parts.shift();
   }
-  if (parts.length === 0) {
+  const first = parts.at(0);
+  if (first === undefined) {
     return original;
   }
-  if (CHANNEL_SUBSYSTEM_PREFIXES.has(parts[0])) {
-    return parts[0];
+  if (CHANNEL_SUBSYSTEM_PREFIXES.has(normalizeLowercaseStringOrEmpty(first))) {
+    return first;
   }
-  if (parts.length > SUBSYSTEM_MAX_SEGMENTS) {
-    return parts.slice(-SUBSYSTEM_MAX_SEGMENTS).join("/");
-  }
-  return parts.join("/");
+  return parts.slice(-SUBSYSTEM_MAX_SEGMENTS).join("/");
 }
 
-export function stripRedundantSubsystemPrefixForConsole(
+function stripRedundantSubsystemPrefixForConsole(
   message: string,
   displaySubsystem: string,
 ): string {
@@ -152,23 +126,23 @@ export function stripRedundantSubsystemPrefixForConsole(
     return message;
   }
 
-  // Common duplication: "[discord] discord: ..." (when a message manually includes the subsystem tag).
   if (message.startsWith("[")) {
     const closeIdx = message.indexOf("]");
     if (closeIdx > 1) {
       const bracketTag = message.slice(1, closeIdx);
-      if (bracketTag.toLowerCase() === displaySubsystem.toLowerCase()) {
-        let i = closeIdx + 1;
-        while (message[i] === " ") {
-          i += 1;
-        }
-        return message.slice(i);
+      if (
+        normalizeLowercaseStringOrEmpty(bracketTag) ===
+        normalizeLowercaseStringOrEmpty(displaySubsystem)
+      ) {
+        return message.slice(closeIdx + 1).replace(/^ */, "");
       }
     }
   }
 
   const prefix = message.slice(0, displaySubsystem.length);
-  if (prefix.toLowerCase() !== displaySubsystem.toLowerCase()) {
+  if (
+    normalizeLowercaseStringOrEmpty(prefix) !== normalizeLowercaseStringOrEmpty(displaySubsystem)
+  ) {
     return message;
   }
 
@@ -177,77 +151,155 @@ export function stripRedundantSubsystemPrefixForConsole(
     return message;
   }
 
-  let i = displaySubsystem.length;
-  while (message[i] === " ") {
-    i += 1;
-  }
-  if (message[i] === ":") {
-    i += 1;
-  }
-  while (message[i] === " ") {
-    i += 1;
-  }
-  return message.slice(i);
+  return message.slice(displaySubsystem.length).replace(/^ *:? */, "");
 }
 
-function formatConsoleLine(opts: {
-  level: LogLevel;
-  subsystem: string;
-  message: string;
-  style: "pretty" | "compact" | "json";
-  meta?: Record<string, unknown>;
-}): string {
-  const displaySubsystem =
-    opts.style === "json" ? opts.subsystem : formatSubsystemForConsole(opts.subsystem);
-  if (opts.style === "json") {
-    return JSON.stringify({
-      time: formatConsoleTimestamp("json"),
-      level: opts.level,
-      subsystem: displaySubsystem,
-      message: opts.message,
-      ...opts.meta,
-    });
-  }
-  const color = getColorForConsole();
+function createConsoleLineFormatter(subsystem: string) {
+  const displaySubsystem = formatSubsystemForConsole(subsystem);
   const prefix = `[${displaySubsystem}]`;
-  const prefixColor = pickSubsystemColor(color, displaySubsystem);
-  const levelColor =
-    opts.level === "error" || opts.level === "fatal"
-      ? color.red
-      : opts.level === "warn"
-        ? color.yellow
-        : opts.level === "debug" || opts.level === "trace"
-          ? color.gray
-          : color.cyan;
-  const displayMessage = stripRedundantSubsystemPrefixForConsole(opts.message, displaySubsystem);
-  const time = (() => {
-    if (opts.style === "pretty") {
-      return color.gray(formatConsoleTimestamp("pretty"));
-    }
-    if (loggingState.consoleTimestampPrefix) {
-      return color.gray(formatConsoleTimestamp(opts.style));
-    }
-    return "";
-  })();
-  const prefixToken = prefixColor(prefix);
-  const head = [time, prefixToken].filter(Boolean).join(" ");
-  return `${head} ${levelColor(displayMessage)}`;
+  const prefixColor = pickSubsystemColor(displaySubsystem);
+  return (level: LogLevel, message: string, style: "pretty" | "compact"): string => {
+    const hasForceColor =
+      typeof process.env.FORCE_COLOR === "string" &&
+      process.env.FORCE_COLOR.trim().length > 0 &&
+      process.env.FORCE_COLOR.trim() !== "0";
+    const colorLevel =
+      hasForceColor ||
+      (!process.env.NO_COLOR &&
+        (process.stdout.isTTY || process.stderr.isTTY || isRichConsoleEnv()))
+        ? 1
+        : 0;
+    const color = (consoleColors[colorLevel] ??= new Chalk({ level: colorLevel }));
+    const levelColor =
+      level === "error" || level === "fatal"
+        ? color.red
+        : level === "warn"
+          ? color.yellow
+          : level === "debug" || level === "trace"
+            ? color.gray
+            : color.cyan;
+    const redactedMessage = redactSensitiveText(message);
+    const displayMessage = stripRedundantSubsystemPrefixForConsole(
+      redactedMessage,
+      displaySubsystem,
+    );
+    const time =
+      style === "pretty" || loggingState.consoleTimestampPrefix
+        ? color.gray(formatConsoleTimestamp(style))
+        : "";
+    const prefixToken = color[prefixColor](prefix);
+    const head = time ? `${time} ${prefixToken}` : prefixToken;
+    return `${head} ${levelColor(displayMessage)}`;
+  };
 }
 
-function writeConsoleLine(level: LogLevel, line: string) {
+function writeConsoleLine(level: LogLevel, line: string, opts: { redacted?: boolean } = {}) {
   clearActiveProgressLine();
   const sanitized =
     process.platform === "win32" && process.env.GITHUB_ACTIONS === "true"
       ? line.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "?").replace(/[\uD800-\uDFFF]/g, "?")
       : line;
+  const redacted = opts.redacted ? sanitized : redactSensitiveText(sanitized);
   const sink = loggingState.rawConsole ?? console;
   if (loggingState.forceConsoleToStderr || level === "error" || level === "fatal") {
-    (sink.error ?? console.error)(sanitized);
+    (sink.error ?? console.error)(redacted);
   } else if (level === "warn") {
-    (sink.warn ?? console.warn)(sanitized);
+    (sink.warn ?? console.warn)(redacted);
   } else {
-    (sink.log ?? console.log)(sanitized);
+    (sink.log ?? console.log)(redacted);
   }
+}
+
+function shouldSuppressProbeConsoleLine(params: {
+  level: LogLevel;
+  suppressProbeMessages: boolean;
+  message?: string | null;
+  meta?: Record<string, unknown>;
+}): boolean {
+  if (isVerbose()) {
+    return false;
+  }
+  if (params.level === "error" || params.level === "fatal") {
+    return false;
+  }
+  const message = typeof params.message === "string" ? params.message : "";
+  if (!params.suppressProbeMessages) {
+    return false;
+  }
+  const runLikeId =
+    typeof params.meta?.runId === "string"
+      ? params.meta.runId
+      : typeof params.meta?.sessionId === "string"
+        ? params.meta.sessionId
+        : undefined;
+  if (runLikeId?.startsWith("probe-")) {
+    return true;
+  }
+  return /(sessionId|runId)=probe-/.test(message);
+}
+
+const CONSOLE_META_LEVELS = new Set<LogLevel>(["warn", "error", "fatal"]);
+const CONSOLE_META_MAX_CHARS = 2048;
+
+function formatConsoleMetaValue(value: unknown): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value === "string") {
+    return /[\s=\p{Cc}]/u.test(value) || value.length === 0
+      ? stringifyConsoleMetaValue(value)
+      : value;
+  }
+  if (value === null || typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return stringifyConsoleMetaValue(value);
+}
+
+function stringifyConsoleMetaValue(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[\u007f-\u009f\u2028\u2029]/gu,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+function prepareLogMetaRecord(
+  meta: Record<string, unknown>,
+  stackHeadOnly = false,
+): Record<string, unknown> {
+  let prepared: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(meta)) {
+    if (value instanceof Error) {
+      prepared ??= { ...meta };
+      prepared[key] = {
+        name: value.name,
+        message: value.message,
+        errorCode: extractErrorCode(value),
+        stack: stackHeadOnly ? value.stack?.split("\n").slice(0, 6).join("\n") : value.stack,
+      };
+    }
+  }
+  return prepared ?? meta;
+}
+
+function formatConsoleMeta(meta: Record<string, unknown>): string {
+  let redacted: Record<string, unknown>;
+  try {
+    redacted = redactLogRecordForTransport(meta);
+  } catch {
+    return "";
+  }
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(redacted)) {
+    const rendered = formatConsoleMetaValue(value);
+    if (rendered !== undefined) {
+      parts.push(`${key}=${rendered}`);
+    }
+  }
+  const joined = parts.join(" ");
+  return joined.length > CONSOLE_META_MAX_CHARS
+    ? `${joined.slice(0, CONSOLE_META_MAX_CHARS)}...(truncated)`
+    : joined;
 }
 
 function logToFile(
@@ -259,136 +311,199 @@ function logToFile(
   if (level === "silent") {
     return;
   }
-  const safeLevel = level;
-  const method = (fileLogger as unknown as Record<string, unknown>)[safeLevel] as
-    | ((...args: unknown[]) => void)
-    | undefined;
-  if (typeof method !== "function") {
-    return;
-  }
   if (meta && Object.keys(meta).length > 0) {
-    method.call(fileLogger, meta, message);
+    fileLogger[level](meta, message);
   } else {
-    method.call(fileLogger, message);
+    fileLogger[level](message);
   }
 }
 
 export function createSubsystemLogger(subsystem: string): SubsystemLogger {
-  let fileLogger: TsLogger<LogObj> | null = null;
-  const getFileLogger = () => {
-    if (!fileLogger) {
-      fileLogger = getChildLogger({ subsystem });
+  const resolvedSubsystem = normalizeOptionalString(subsystem) ?? "unknown";
+  const suppressProbeMessages =
+    resolvedSubsystem === "agent/embedded" ||
+    resolvedSubsystem.startsWith("agent/embedded/") ||
+    resolvedSubsystem === "model-fallback" ||
+    resolvedSubsystem.startsWith("model-fallback/");
+  let fileChild: TsLogger<LogObj> | undefined;
+  let fileChildWithoutStack: TsLogger<LogObj> | undefined;
+  let formatConsoleLine: ReturnType<typeof createConsoleLineFormatter> | undefined;
+
+  const getFileLogger = (level: LogLevel) => {
+    fileChild ??= getChildLogger({ subsystem: resolvedSubsystem });
+    if (
+      level === "error" ||
+      level === "fatal" ||
+      (level !== "info" &&
+        areDiagnosticsEnabledForProcess() &&
+        hasInternalDiagnosticEventInterest("log.record"))
+    ) {
+      return fileChild;
     }
-    return fileLogger;
+    if (!fileChildWithoutStack) {
+      fileChildWithoutStack = fileChild.getSubLogger({ stack: { capture: "off" } });
+      fileChildWithoutStack.settings.parentNames = fileChild.settings.parentNames;
+    }
+    return fileChildWithoutStack;
   };
-  const emit = (level: LogLevel, message: string, meta?: Record<string, unknown>) => {
+
+  const emitLog = (level: LogLevel, message: string, meta?: Record<string, unknown>) => {
     const consoleSettings = getConsoleSettings();
     const consoleEnabled =
-      shouldLogToConsole(level, { level: consoleSettings.level }) &&
-      shouldLogSubsystemToConsole(subsystem);
+      meta?.consoleMessage !== false &&
+      isLogLevelEnabled(level, consoleSettings.level) &&
+      shouldLogSubsystemToConsole(resolvedSubsystem);
     const fileEnabled = isFileLogLevelEnabled(level);
     if (!consoleEnabled && !fileEnabled) {
       return;
     }
     let consoleMessageOverride: string | undefined;
     let fileMeta = meta;
+    let consoleFields = meta;
     if (meta && Object.keys(meta).length > 0) {
-      const { consoleMessage, ...rest } = meta as Record<string, unknown> & {
-        consoleMessage?: unknown;
-      };
+      const { consoleMessage, ...rest } = meta;
       if (typeof consoleMessage === "string") {
         consoleMessageOverride = consoleMessage;
       }
-      fileMeta = Object.keys(rest).length > 0 ? rest : undefined;
+      fileMeta = Object.keys(rest).length > 0 ? prepareLogMetaRecord(rest) : undefined;
+      consoleFields = fileMeta && consoleEnabled ? prepareLogMetaRecord(rest, true) : undefined;
     }
     if (fileEnabled) {
-      logToFile(getFileLogger(), level, message, fileMeta);
+      logToFile(getFileLogger(level), level, message, fileMeta);
     }
     if (!consoleEnabled) {
       return;
     }
-    const consoleMessage = consoleMessageOverride ?? message;
+    const consoleMeta =
+      consoleSettings.style !== "json" &&
+      consoleMessageOverride === undefined &&
+      consoleFields &&
+      CONSOLE_META_LEVELS.has(level)
+        ? formatConsoleMeta(consoleFields)
+        : "";
+    const consoleMessage =
+      consoleMessageOverride ?? (consoleMeta ? `${message} ${consoleMeta}` : message);
     if (
-      !isVerbose() &&
-      subsystem === "agent/embedded" &&
-      /(sessionId|runId)=probe-/.test(consoleMessage)
+      shouldSuppressProbeConsoleLine({
+        level,
+        suppressProbeMessages,
+        message: consoleMessage,
+        meta: consoleFields,
+      })
     ) {
       return;
     }
-    const line = formatConsoleLine({
+    writeConsoleLine(
       level,
-      subsystem,
-      message: consoleSettings.style === "json" ? message : consoleMessage,
-      style: consoleSettings.style,
-      meta: fileMeta,
-    });
-    writeConsoleLine(level, line);
-  };
-  const isConsoleEnabled = (level: LogLevel): boolean => {
-    const consoleSettings = getConsoleSettings();
-    return (
-      shouldLogToConsole(level, { level: consoleSettings.level }) &&
-      shouldLogSubsystemToConsole(subsystem)
+      consoleSettings.style === "json"
+        ? formatJsonConsoleLine({
+            level,
+            subsystem: resolvedSubsystem,
+            message,
+            meta: consoleFields,
+          })
+        : (formatConsoleLine ??= createConsoleLineFormatter(resolvedSubsystem))(
+            level,
+            consoleMessage,
+            consoleSettings.style,
+          ),
+      { redacted: true },
     );
   };
-  const isFileEnabled = (level: LogLevel): boolean => isFileLogLevelEnabled(level);
 
-  const logger: SubsystemLogger = {
-    subsystem,
-    isEnabled: (level, target = "any") => {
+  return {
+    subsystem: resolvedSubsystem,
+    isEnabled(level, target = "any") {
+      const isConsoleEnabled =
+        isLogLevelEnabled(level, getConsoleSettings().level) &&
+        shouldLogSubsystemToConsole(resolvedSubsystem);
+      const isFileEnabled = isFileLogLevelEnabled(level);
       if (target === "console") {
-        return isConsoleEnabled(level);
+        return isConsoleEnabled;
       }
       if (target === "file") {
-        return isFileEnabled(level);
+        return isFileEnabled;
       }
-      return isConsoleEnabled(level) || isFileEnabled(level);
+      return isConsoleEnabled || isFileEnabled;
     },
-    trace: (message, meta) => emit("trace", message, meta),
-    debug: (message, meta) => emit("debug", message, meta),
-    info: (message, meta) => emit("info", message, meta),
-    warn: (message, meta) => emit("warn", message, meta),
-    error: (message, meta) => emit("error", message, meta),
-    fatal: (message, meta) => emit("fatal", message, meta),
-    raw: (message) => {
-      if (isFileEnabled("info")) {
-        logToFile(getFileLogger(), "info", message, { raw: true });
+    trace(message, meta) {
+      emitLog("trace", message, meta);
+    },
+    debug(message, meta) {
+      emitLog("debug", message, meta);
+    },
+    info(message, meta) {
+      emitLog("info", message, meta);
+    },
+    warn(message, meta) {
+      emitLog("warn", message, meta);
+    },
+    error(message, meta) {
+      emitLog("error", message, meta);
+    },
+    fatal(message, meta) {
+      emitLog("fatal", message, meta);
+    },
+    raw(message) {
+      if (isFileLogLevelEnabled("info")) {
+        logToFile(getFileLogger("info"), "info", message, { raw: true });
       }
-      if (isConsoleEnabled("info")) {
+      const consoleSettings = getConsoleSettings();
+      if (
+        isLogLevelEnabled("info", consoleSettings.level) &&
+        shouldLogSubsystemToConsole(resolvedSubsystem)
+      ) {
         if (
-          !isVerbose() &&
-          subsystem === "agent/embedded" &&
-          /(sessionId|runId)=probe-/.test(message)
+          shouldSuppressProbeConsoleLine({
+            level: "info",
+            suppressProbeMessages,
+            message,
+          })
         ) {
           return;
         }
-        writeConsoleLine("info", message);
+        writeConsoleLine(
+          "info",
+          consoleSettings.style === "json"
+            ? formatJsonConsoleLine({
+                level: "info",
+                subsystem: resolvedSubsystem,
+                message,
+              })
+            : message,
+          { redacted: consoleSettings.style === "json" },
+        );
       }
     },
-    child: (name) => createSubsystemLogger(`${subsystem}/${name}`),
+    child(name) {
+      return createSubsystemLogger(`${resolvedSubsystem}/${name}`);
+    },
   };
-  return logger;
 }
 
 export function runtimeForLogger(
   logger: SubsystemLogger,
   exit: RuntimeEnv["exit"] = defaultRuntime.exit,
-): RuntimeEnv {
-  const formatArgs = (...args: unknown[]) =>
-    args
-      .map((arg) => formatRuntimeArg(arg))
-      .join(" ")
-      .trim();
+): OutputRuntimeEnv {
   return {
-    log: (...args: unknown[]) => logger.info(formatArgs(...args)),
-    error: (...args: unknown[]) => logger.error(formatArgs(...args)),
+    log(...args) {
+      if (logger.isEnabled("info")) {
+        logger.info(args.map(formatRuntimeArg).join(" ").trim());
+      }
+    },
+    error(...args) {
+      if (logger.isEnabled("error")) {
+        logger.error(args.map(formatRuntimeArg).join(" ").trim());
+      }
+    },
+    writeStdout(value) {
+      logger.info(value);
+    },
+    writeJson(value: unknown, space = 2) {
+      if (logger.isEnabled("info")) {
+        logger.info(JSON.stringify(value, undefined, space > 0 ? space : undefined));
+      }
+    },
     exit,
   };
-}
-
-export function createSubsystemRuntime(
-  subsystem: string,
-  exit: RuntimeEnv["exit"] = defaultRuntime.exit,
-): RuntimeEnv {
-  return runtimeForLogger(createSubsystemLogger(subsystem), exit);
 }

@@ -1,0 +1,120 @@
+import { describe, expect, it, vi } from "vitest";
+import type { OpenClawConfig } from "../config/types.js";
+import type { SpeechProviderPlugin } from "../plugins/types.js";
+import { createSpeechProviderRegistry } from "./provider-registry-core.js";
+import { speechProvider as provider } from "./speech-provider.test-support.js";
+import {
+  resolveTtsProviderAsync,
+  resolvePreparedTtsProvider,
+  resolveTtsProviderOrder,
+} from "./tts-provider-resolution.js";
+import { resolveTtsConfig, type TtsUserPrefs } from "./tts-settings.js";
+
+const mocks = vi.hoisted(() => ({
+  canonicalizeSpeechProviderId: vi.fn((providerId: string | undefined) => {
+    const normalized = providerId?.trim().toLowerCase();
+    return normalized === "edge" ? "microsoft" : normalized || undefined;
+  }),
+  getSpeechProvider: vi.fn(),
+  listSpeechProviders: vi.fn(),
+}));
+
+vi.mock("./provider-registry.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./provider-registry.js")>()),
+  canonicalizeSpeechProviderId: mocks.canonicalizeSpeechProviderId,
+  getSpeechProvider: mocks.getSpeechProvider,
+  listSpeechProviders: mocks.listSpeechProviders,
+}));
+
+describe("speech provider registry", () => {
+  const select = (
+    cfg: OpenClawConfig,
+    prefs: TtsUserPrefs,
+    providers: readonly SpeechProviderPlugin[],
+    configuredByProvider = new Map<string, boolean>(),
+  ) => {
+    mocks.listSpeechProviders.mockReturnValue(providers);
+    return resolvePreparedTtsProvider({
+      config: resolveTtsConfig(cfg),
+      prefs,
+      configuredByProvider,
+    });
+  };
+  const personaCfg = (extra: OpenClawConfig["tts"] = {}) =>
+    ({
+      tts: { persona: "p", personas: { p: { provider: "persona-provider" } }, ...extra },
+    }) as OpenClawConfig;
+  it("resolves deterministic fallback order and aliases from a supplied provider inventory", () => {
+    const inventory = [
+      provider("openai", { aliases: ["oai"], autoSelectOrder: 5 }),
+      provider("google", { autoSelectOrder: 1 }),
+      provider("azure", { autoSelectOrder: 1 }),
+      provider("elevenlabs", { autoSelectOrder: 3 }),
+    ];
+
+    const order = resolveTtsProviderOrder(" OAI ", undefined, inventory);
+    expect(order).toEqual(["openai", "azure", "google", "elevenlabs"]);
+  });
+
+  it("preserves explicit selection", () => {
+    mocks.canonicalizeSpeechProviderId.mockReturnValueOnce("openai");
+    expect(
+      select({}, { tts: { provider: "oai" } }, [provider("openai", { aliases: ["oai"] })]),
+    ).toBe("openai");
+    expect(select({ tts: { provider: "custom" } }, {}, [])).toBe("custom");
+  });
+
+  it("keeps persona selection conditional on provider availability", () => {
+    mocks.getSpeechProvider.mockReturnValueOnce(provider("persona-provider"));
+
+    expect(select(personaCfg(), {}, [])).toBe("persona-provider");
+    expect(select(personaCfg(), {}, [provider("fallback")], new Map([["fallback", true]]))).toBe(
+      "fallback",
+    );
+  });
+
+  it("falls through an unregistered persona to tts.provider on every path", async () => {
+    const cfg = personaCfg({ provider: "custom" });
+    const ready = provider("ready", { isConfigured: () => true });
+    mocks.getSpeechProvider.mockReturnValue(undefined);
+
+    expect(select(cfg, {}, [ready], new Map([["ready", true]]))).toBe("custom");
+    expect(await resolveTtsProviderAsync(resolveTtsConfig(cfg), "/unused", undefined, {})).toBe(
+      "custom",
+    );
+  });
+
+  it("selects providers through async availability and observes subsequent changes", async () => {
+    let configured = true;
+    const isConfigured = vi.fn(() => {
+      throw new Error("sync availability must not run");
+    });
+    const first = provider("first", {
+      autoSelectOrder: 1,
+      isConfigured,
+      resolveConfig: () => ({ apiKey: "fixture-key" }),
+      isConfiguredAsync: async ({ providerConfig }) =>
+        configured && providerConfig.apiKey === "fixture-key",
+    });
+    const fallback = provider("fallback", { autoSelectOrder: 2 });
+    const availableProviders = [first, fallback];
+    const config = resolveTtsConfig({});
+    const registry = createSpeechProviderRegistry({
+      getProvider: (id) => availableProviders.find((entry) => entry.id === id),
+      listProviders: () => availableProviders,
+    });
+
+    expect(await resolveTtsProviderAsync(config, "/unused", registry, {})).toBe("first");
+    configured = false;
+    expect(await resolveTtsProviderAsync(config, "/unused", registry, {})).toBe("fallback");
+  });
+
+  it("canonicalizes a voice-model alias omitted from the supplied inventory", () => {
+    const inventory = [provider("openai")];
+    const cfg = {
+      agents: { defaults: { voiceModel: { primary: "edge/edge-tts" } } },
+    } as OpenClawConfig;
+
+    expect(resolveTtsProviderOrder("openai", cfg, inventory)).toEqual(["openai", "microsoft"]);
+  });
+});

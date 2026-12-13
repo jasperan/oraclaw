@@ -1,342 +1,410 @@
-import { execFile, spawn } from "node:child_process";
-import fs from "node:fs";
-import path from "node:path";
-import process from "node:process";
-import { promisify } from "node:util";
-import { danger, shouldLogVerbose } from "../globals.js";
-import { logDebug, logError } from "../logger.js";
-import { resolveCommandStdio } from "./spawn-utils.js";
+import {
+  asPositiveFiniteNumber,
+  resolveOptionalIntegerOption,
+  resolveTimerTimeoutMs,
+} from "@openclaw/normalization-core/number-coercion";
+import { decodeWindowsOutputBuffer } from "../infra/windows-encoding.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { hasChildProcessExited, releaseChildProcessOutputAfterExit } from "./child-process.js";
+import type { CommandInputOptions } from "./command-stdin-file.js";
+import {
+  appendCapturedOutput,
+  resolveMaxOutputBytes,
+  type CapturedBytes,
+  type CommandOutputStream,
+} from "./exec-output.js";
+import {
+  CommandProcessCleanupError,
+  createSanitizedCommandError,
+  hasCommandProcessCleanupError,
+  readCommandProcessCleanup,
+  readCommandProcessFailure,
+} from "./exec-result.js";
+import { runCommandWithTimeout } from "./exec-runner.js";
+import {
+  COMMAND_PROCESS_TREE_KILL_GRACE_MS,
+  resolveCommandProcessSignal,
+  retainCommandProcessCleanup,
+  spawnCommand,
+  waitForCommandSpawn,
+} from "./exec-spawn.js";
+import type { ProcessExecutionIntent } from "./linux-exec-cgroup.js";
+import { setProcessTimeout } from "./process-deadline.js";
+import { BrokerChild } from "./spawn-broker/child.js";
+export { runCommandWithTimeout, runUtf8CommandWithTimeout } from "./exec-runner.js";
+export type { CommandOptions } from "./exec-runner.js";
+export { isPlainCommandExitFailure, resolveProcessExitCode } from "./exec-result.js";
+export type { SpawnResult } from "./exec-result.js";
+export { resolveCommandEnv, shouldSpawnWithShell, spawnCommand } from "./exec-spawn.js";
 
-const execFileAsync = promisify(execFile);
+const DEFAULT_EXEC_MAX_BUFFER_BYTES = 1024 * 1024;
 
-const WINDOWS_UNSAFE_CMD_CHARS_RE = /[&|<>^%\r\n]/;
+export type RunExecOptions = CommandInputOptions & {
+  timeoutMs?: number;
+  maxBuffer?: number;
+  logOutput?: boolean;
+  cwd?: string;
+  baseEnv?: NodeJS.ProcessEnv;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  onOutputChunk?: (chunk: Buffer, stream: CommandOutputStream) => void;
+};
 
-function isWindowsBatchCommand(resolvedCommand: string): boolean {
-  if (process.platform !== "win32") {
-    return false;
-  }
-  const ext = path.extname(resolvedCommand).toLowerCase();
-  return ext === ".cmd" || ext === ".bat";
+function decodeExecOutput(buffer: Uint8Array): string {
+  return decodeWindowsOutputBuffer({
+    buffer: Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength),
+  });
 }
 
-function escapeForCmdExe(arg: string): string {
-  // Reject cmd metacharacters to avoid injection when we must pass a single command line.
-  if (WINDOWS_UNSAFE_CMD_CHARS_RE.test(arg)) {
-    throw new Error(
-      `Unsafe Windows cmd.exe argument detected: ${JSON.stringify(arg)}. ` +
-        "Pass an explicit shell-wrapper argv at the call site instead.",
-    );
-  }
-  // Quote when needed; double inner quotes for cmd parsing.
-  if (!arg.includes(" ") && !arg.includes('"')) {
-    return arg;
-  }
-  return `"${arg.replace(/"/g, '""')}"`;
-}
-
-function buildCmdExeCommandLine(resolvedCommand: string, args: string[]): string {
-  return [escapeForCmdExe(resolvedCommand), ...args.map(escapeForCmdExe)].join(" ");
-}
-
-/**
- * On Windows, Node 18.20.2+ (CVE-2024-27980) rejects spawning .cmd/.bat directly
- * without shell, causing EINVAL. Resolve npm/npx to node + cli script so we
- * spawn node.exe instead of npm.cmd.
- */
-function resolveNpmArgvForWindows(argv: string[]): string[] | null {
-  if (process.platform !== "win32" || argv.length === 0) {
-    return null;
-  }
-  const basename = path
-    .basename(argv[0])
-    .toLowerCase()
-    .replace(/\.(cmd|exe|bat)$/, "");
-  const cliName = basename === "npx" ? "npx-cli.js" : basename === "npm" ? "npm-cli.js" : null;
-  if (!cliName) {
-    return null;
-  }
-  const nodeDir = path.dirname(process.execPath);
-  const cliPath = path.join(nodeDir, "node_modules", "npm", "bin", cliName);
-  if (!fs.existsSync(cliPath)) {
-    // Bun-based runs don't ship npm-cli.js next to process.execPath.
-    // Fall back to npm.cmd/npx.cmd so we still route through cmd wrapper
-    // (avoids direct .cmd spawn EINVAL on patched Node).
-    const command = argv[0] ?? "";
-    const ext = path.extname(command).toLowerCase();
-    const shimmedCommand = ext ? command : `${command}.cmd`;
-    return [shimmedCommand, ...argv.slice(1)];
-  }
-  return [process.execPath, cliPath, ...argv.slice(1)];
-}
-
-/**
- * Resolves a command for Windows compatibility.
- * On Windows, non-.exe commands (like pnpm, yarn) are resolved to .cmd; npm/npx
- * are handled by resolveNpmArgvForWindows to avoid spawn EINVAL (no direct .cmd).
- */
-function resolveCommand(command: string): string {
-  if (process.platform !== "win32") {
-    return command;
-  }
-  const basename = path.basename(command).toLowerCase();
-  const ext = path.extname(basename);
-  if (ext) {
-    return command;
-  }
-  const cmdCommands = ["pnpm", "yarn"];
-  if (cmdCommands.includes(basename)) {
-    return `${command}.cmd`;
-  }
-  return command;
-}
-
-export function shouldSpawnWithShell(params: {
-  resolvedCommand: string;
-  platform: NodeJS.Platform;
-}): boolean {
-  // SECURITY: never enable `shell` for argv-based execution.
-  // `shell` routes through cmd.exe on Windows, which turns untrusted argv values
-  // (like chat prompts passed as CLI args) into command-injection primitives.
-  // If you need a shell, use an explicit shell-wrapper argv (e.g. `cmd.exe /c ...`)
-  // and validate/escape at the call site.
-  void params;
-  return false;
-}
-
-// Simple promise-wrapped execFile with optional verbosity logging.
 export async function runExec(
   command: string,
   args: string[],
-  opts: number | { timeoutMs?: number; maxBuffer?: number; cwd?: string } = 10_000,
+  opts: number | RunExecOptions = 10_000,
 ): Promise<{ stdout: string; stderr: string }> {
-  const options =
-    typeof opts === "number"
-      ? { timeout: opts, encoding: "utf8" as const }
-      : {
-          timeout: opts.timeoutMs,
-          maxBuffer: opts.maxBuffer,
-          cwd: opts.cwd,
-          encoding: "utf8" as const,
-        };
+  const resolvedOptions: RunExecOptions = typeof opts === "number" ? { timeoutMs: opts } : opts;
+  const timeout =
+    typeof resolvedOptions.timeoutMs === "number"
+      ? resolveTimerTimeoutMs(resolvedOptions.timeoutMs, 1)
+      : undefined;
+  const maxBuffer = resolvedOptions.maxBuffer ?? DEFAULT_EXEC_MAX_BUFFER_BYTES;
+  const { input, stdinFile, stdinFileDescriptor } = resolvedOptions;
+  if (input !== undefined && stdinFileDescriptor !== undefined) {
+    throw new Error("runExec accepts either input or stdinFileDescriptor, not both");
+  }
+  let acceptingOutput = true;
+  let awaitingStartup = true;
+  let deadlineExpired = false;
+  let releaseCancellation = () => {};
   try {
-    const argv = [command, ...args];
-    let execCommand: string;
-    let execArgs: string[];
-    if (process.platform === "win32") {
-      const resolved = resolveNpmArgvForWindows(argv);
-      if (resolved) {
-        execCommand = resolved[0] ?? "";
-        execArgs = resolved.slice(1);
-      } else {
-        execCommand = resolveCommand(command);
-        execArgs = args;
+    const subprocess = spawnCommand([command, ...args], {
+      baseEnv: resolvedOptions.baseEnv,
+      cancelSignal: resolvedOptions.signal,
+      cwd: resolvedOptions.cwd,
+      encoding: "buffer",
+      executionTimeoutMs: timeout,
+      env: resolvedOptions.env,
+      forceKillAfterDelay: COMMAND_PROCESS_TREE_KILL_GRACE_MS,
+      input,
+      maxBuffer,
+      reject: true,
+      stdinFile,
+      stdin:
+        (stdinFileDescriptor as 0 | undefined) ??
+        (input === undefined && !stdinFile ? "ignore" : undefined),
+      stripFinalNewline: false,
+    });
+    const startupCanceled =
+      !stdinFile &&
+      subprocess.nodeChildProcess instanceof BrokerChild &&
+      subprocess.pid === undefined
+        ? createDeferredCore<never>()
+        : undefined;
+    const signal = resolveCommandProcessSignal(resolvedOptions.signal);
+    let cancellationOpen = true;
+    let deadline: ReturnType<typeof setProcessTimeout> | undefined;
+    const stopCommand = (reason: "timeout" | "signal") => {
+      if (!cancellationOpen) {
+        return;
       }
-    } else {
-      execCommand = resolveCommand(command);
-      execArgs = args;
+      releaseCancellation();
+      if (reason === "timeout") {
+        if (hasChildProcessExited(subprocess.nodeChildProcess)) {
+          return;
+        }
+        deadlineExpired = true;
+        subprocess.kill();
+      }
+      if (!awaitingStartup || !startupCanceled) {
+        return;
+      }
+      acceptingOutput = false;
+      const flags = {
+        failed: true,
+        timedOut: reason === "timeout",
+        isCanceled: reason === "signal",
+        isMaxBuffer: false,
+        isTerminated: false,
+      };
+      const error = createSanitizedCommandError(flags);
+      startupCanceled.reject(
+        Object.assign(error, flags, {
+          shortMessage: error.message,
+          stdout: "",
+          stderr: "",
+          cleanup: "uncertain",
+        }),
+      );
+    };
+    const onAbort = () => stopCommand("signal");
+    releaseCancellation = () => {
+      cancellationOpen = false;
+      deadline?.clear();
+      signal?.removeEventListener("abort", onAbort);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (timeout !== undefined) {
+      deadline = setProcessTimeout(() => stopCommand("timeout"), timeout);
     }
-    const useCmdWrapper = isWindowsBatchCommand(execCommand);
-    const { stdout, stderr } = useCmdWrapper
-      ? await execFileAsync(
-          process.env.ComSpec ?? "cmd.exe",
-          ["/d", "/s", "/c", buildCmdExeCommandLine(execCommand, execArgs)],
-          { ...options, windowsVerbatimArguments: true },
-        )
-      : await execFileAsync(execCommand, execArgs, options);
-    if (shouldLogVerbose()) {
-      if (stdout.trim()) {
-        logDebug(stdout.trim());
-      }
-      if (stderr.trim()) {
-        logError(stderr.trim());
-      }
+    if (signal?.aborted) {
+      onAbort();
     }
-    return { stdout, stderr };
+    const completion = (async () => {
+      if (subprocess.pid === undefined) {
+        await waitForCommandSpawn(subprocess);
+      }
+      awaitingStartup = false;
+      const releaseOutput = releaseChildProcessOutputAfterExit(subprocess.nodeChildProcess);
+      let observer = acceptingOutput ? resolvedOptions.onOutputChunk : undefined;
+      const observe = (chunk: Buffer, stream: CommandOutputStream) => {
+        try {
+          observer?.(chunk, stream);
+        } catch {
+          observer = undefined;
+        }
+      };
+      const onStdout = (chunk: Buffer) => observe(chunk, "stdout");
+      const onStderr = (chunk: Buffer) => observe(chunk, "stderr");
+      if (observer) {
+        subprocess.nodeChildProcess.stdout?.on("data", onStdout);
+        subprocess.nodeChildProcess.stderr?.on("data", onStderr);
+      }
+      const result = await subprocess.finally(() => {
+        releaseCancellation();
+        releaseOutput();
+        subprocess.nodeChildProcess.stdout?.off("data", onStdout);
+        subprocess.nodeChildProcess.stderr?.off("data", onStderr);
+      });
+      if (deadlineExpired) {
+        const error = createSanitizedCommandError({ timedOut: true });
+        throw Object.assign(error, result, {
+          failed: true,
+          timedOut: true,
+          shortMessage: error.message,
+        });
+      }
+      const { stdout, stderr } = result;
+      const decodedStdout = decodeExecOutput(stdout);
+      const decodedStderr = decodeExecOutput(stderr);
+      if (acceptingOutput && resolvedOptions.logOutput !== false) {
+        const [{ shouldLogVerbose }, { logDebug, logError }] = await Promise.all([
+          import("../globals.js"),
+          import("../logger.js"),
+        ]);
+        if (shouldLogVerbose()) {
+          if (decodedStdout.trim()) {
+            logDebug(decodedStdout.trim());
+          }
+          if (decodedStderr.trim()) {
+            logError(decodedStderr.trim());
+          }
+        }
+      }
+      return { stdout: decodedStdout, stderr: decodedStderr };
+    })();
+    retainCommandProcessCleanup(
+      completion.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return await (startupCanceled
+      ? Promise.race([completion, startupCanceled.promise])
+      : completion);
   } catch (err) {
-    if (shouldLogVerbose()) {
-      logError(danger(`Command failed: ${command} ${args.join(" ")}`));
+    releaseCancellation();
+    if (err && typeof err === "object") {
+      const errorWithOutput = err as {
+        code?: string | number;
+        exitCode?: unknown;
+        stdout?: unknown;
+        stderr?: unknown;
+        timedOut?: boolean;
+      };
+      if (deadlineExpired || errorWithOutput.timedOut) {
+        const message = createSanitizedCommandError({ timedOut: true }).message;
+        if (err instanceof Error) {
+          err.stack = err.stack?.replace(err.message, message);
+        }
+        Object.assign(err, { failed: true, timedOut: true, message, shortMessage: message });
+      }
+      if (errorWithOutput.code === undefined && typeof errorWithOutput.exitCode === "number") {
+        errorWithOutput.code = errorWithOutput.exitCode;
+      }
+      if (errorWithOutput.stdout instanceof Uint8Array) {
+        errorWithOutput.stdout = decodeExecOutput(errorWithOutput.stdout);
+      }
+      if (errorWithOutput.stderr instanceof Uint8Array) {
+        errorWithOutput.stderr = decodeExecOutput(errorWithOutput.stderr);
+      }
+    }
+    if (resolvedOptions.logOutput !== false) {
+      const logging = await Promise.all([import("../globals.js"), import("../logger.js")]).catch(
+        () => undefined,
+      );
+      if (logging) {
+        const [{ danger, shouldLogVerbose }, { logError }] = logging;
+        if (shouldLogVerbose()) {
+          logError(danger(`Command failed: ${command}`));
+        }
+      }
     }
     throw err;
+  } finally {
+    acceptingOutput = false;
+    releaseCancellation();
   }
 }
 
-export type SpawnResult = {
-  pid?: number;
-  stdout: string;
-  stderr: string;
+export type BufferedCommandOptions = {
+  executionIntent?: ProcessExecutionIntent;
+  executionScopeKey?: string;
+  timeoutMs?: number;
+  noOutputTimeoutMs?: number;
+  cwd?: string;
+  input?: string | Uint8Array;
+  baseEnv?: NodeJS.ProcessEnv;
+  env?: NodeJS.ProcessEnv;
+  preparedEnv?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  maxOutputBytes?: number | { stdout?: number; stderr?: number };
+  maxCombinedOutputBytes?: number;
+  discardOutput?: { stdout?: boolean; stderr?: boolean };
+  tolerateOutputError?: { stdout?: boolean; stderr?: boolean };
+  terminateOnOutputError?: boolean | { stdout?: boolean; stderr?: boolean };
+  killProcessTree?: boolean;
+  killGraceMs?: number;
+};
+
+export type BufferedCommandResult = {
+  stdout: Buffer;
+  stderr: Buffer;
   code: number | null;
   signal: NodeJS.Signals | null;
   killed: boolean;
-  termination: "exit" | "timeout" | "no-output-timeout" | "signal";
-  noOutputTimedOut?: boolean;
+  termination: "exit" | "timeout" | "no-output-timeout" | "signal" | "output-limit" | "error";
+  outputLimitStream?: CommandOutputStream;
+  errorStream?: CommandOutputStream;
+  error?: Error;
 };
 
-export type CommandOptions = {
-  timeoutMs: number;
-  cwd?: string;
-  input?: string;
-  env?: NodeJS.ProcessEnv;
-  windowsVerbatimArguments?: boolean;
-  noOutputTimeoutMs?: number;
-};
+export async function runCommandBuffered(
+  argv: string[],
+  options: BufferedCommandOptions = {},
+): Promise<BufferedCommandResult> {
+  if (options.signal?.aborted) {
+    return {
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      code: null,
+      signal: null,
+      killed: false,
+      termination: "signal",
+      ...(options.signal.reason instanceof Error ? { error: options.signal.reason } : {}),
+    };
+  }
 
-export function resolveCommandEnv(params: {
-  argv: string[];
-  env?: NodeJS.ProcessEnv;
-  baseEnv?: NodeJS.ProcessEnv;
-}): NodeJS.ProcessEnv {
-  const baseEnv = params.baseEnv ?? process.env;
-  const argv = params.argv;
-  const shouldSuppressNpmFund = (() => {
-    const cmd = path.basename(argv[0] ?? "");
-    if (cmd === "npm" || cmd === "npm.cmd" || cmd === "npm.exe") {
+  const stdout: CapturedBytes = { chunks: [], bytes: 0, truncatedBytes: 0 };
+  const stderr: CapturedBytes = { chunks: [], bytes: 0, truncatedBytes: 0 };
+  const maxCombinedOutputBytes =
+    resolveOptionalIntegerOption(asPositiveFiniteNumber(options.maxCombinedOutputBytes), {
+      min: 1,
+    }) ?? Number.POSITIVE_INFINITY;
+  let outputLimitStream: CommandOutputStream | undefined;
+  const appendChunk = (chunk: Buffer, stream: CommandOutputStream): boolean => {
+    if (options.discardOutput?.[stream]) {
       return true;
     }
-    if (cmd === "node" || cmd === "node.exe") {
-      const script = argv[1] ?? "";
-      return script.includes("npm-cli.js");
+    const capture = stream === "stdout" ? stdout : stderr;
+    const maxBytes = Math.min(
+      resolveMaxOutputBytes(options.maxOutputBytes, stream),
+      maxCombinedOutputBytes - (stream === "stdout" ? stderr.bytes : stdout.bytes),
+    );
+    const truncatedBytes = capture.truncatedBytes;
+    appendCapturedOutput(capture, chunk, maxBytes, "head");
+    if (capture.truncatedBytes > truncatedBytes) {
+      outputLimitStream ??= stream;
+      return false;
     }
-    return false;
-  })();
+    return true;
+  };
+  const capturedOutput = ({ chunks, bytes }: CapturedBytes) => {
+    if (bytes === 0) {
+      return Buffer.alloc(0);
+    }
+    const first = chunks[0];
+    return first?.byteLength === bytes && first.buffer.byteLength === bytes
+      ? first
+      : Buffer.concat(chunks, bytes);
+  };
 
-  const mergedEnv = params.env ? { ...baseEnv, ...params.env } : { ...baseEnv };
-  const resolvedEnv = Object.fromEntries(
-    Object.entries(mergedEnv)
-      .filter(([, value]) => value !== undefined)
-      .map(([key, value]) => [key, String(value)]),
-  );
-  if (shouldSuppressNpmFund) {
-    if (resolvedEnv.NPM_CONFIG_FUND == null) {
-      resolvedEnv.NPM_CONFIG_FUND = "false";
-    }
-    if (resolvedEnv.npm_config_fund == null) {
-      resolvedEnv.npm_config_fund = "false";
-    }
+  try {
+    const result = await runCommandWithTimeout(argv, {
+      executionIntent: options.executionIntent,
+      executionScopeKey: options.executionScopeKey,
+      baseEnv: options.baseEnv,
+      preparedEnv: options.preparedEnv,
+      cwd: options.cwd,
+      env: options.env,
+      input: options.input,
+      killProcessTree: options.killProcessTree ?? true,
+      killGraceMs: options.killGraceMs,
+      onOutputChunk: appendChunk,
+      outputCapture: "discard",
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+      noOutputTimeoutMs: options.noOutputTimeoutMs,
+      tolerateOutputError: {
+        stdout: options.discardOutput?.stdout || options.tolerateOutputError?.stdout,
+        stderr: options.discardOutput?.stderr || options.tolerateOutputError?.stderr,
+      },
+      terminateOnOutputError: options.terminateOnOutputError,
+    });
+    const termination: BufferedCommandResult["termination"] = result.outputLimitExceeded
+      ? "output-limit"
+      : result.termination;
+    const pendingCleanup = readCommandProcessCleanup(result);
+    const cleanupError = pendingCleanup
+      ? await pendingCleanup.then(
+          (cleanup) => (cleanup === "uncertain" ? new CommandProcessCleanupError() : undefined),
+          (cause: unknown) => new CommandProcessCleanupError({ cause }),
+        )
+      : result.cleanup === "uncertain"
+        ? new CommandProcessCleanupError()
+        : undefined;
+    return {
+      stdout: capturedOutput(stdout),
+      stderr: capturedOutput(stderr),
+      code: termination === "exit" ? result.code : null,
+      signal: result.signal,
+      killed: result.killed,
+      termination,
+      ...(outputLimitStream ? { outputLimitStream } : {}),
+      ...(result.outputErrorStream ? { errorStream: result.outputErrorStream } : {}),
+      ...(cleanupError ? { error: cleanupError } : {}),
+    };
+  } catch (error) {
+    const commandError = error instanceof Error ? error : new Error("Command execution failed");
+    const metadata = commandError as Error & {
+      exitCode?: unknown;
+      outputErrorStream?: unknown;
+    };
+    const errorStream =
+      metadata.outputErrorStream === "stdout" || metadata.outputErrorStream === "stderr"
+        ? metadata.outputErrorStream
+        : undefined;
+    return {
+      stdout: capturedOutput(stdout),
+      stderr: capturedOutput(stderr),
+      code: typeof metadata.exitCode === "number" ? metadata.exitCode : null,
+      signal: null,
+      killed: false,
+      termination: "error",
+      ...(errorStream ? { errorStream } : {}),
+      error:
+        readCommandProcessFailure(commandError)?.cleanup === "uncertain" &&
+        !hasCommandProcessCleanupError(commandError)
+          ? new CommandProcessCleanupError({ cause: commandError })
+          : commandError,
+    };
   }
-  return resolvedEnv;
-}
-
-export async function runCommandWithTimeout(
-  argv: string[],
-  optionsOrTimeout: number | CommandOptions,
-): Promise<SpawnResult> {
-  const options: CommandOptions =
-    typeof optionsOrTimeout === "number" ? { timeoutMs: optionsOrTimeout } : optionsOrTimeout;
-  const { timeoutMs, cwd, input, env, noOutputTimeoutMs } = options;
-  const { windowsVerbatimArguments } = options;
-  const hasInput = input !== undefined;
-  const resolvedEnv = resolveCommandEnv({ argv, env });
-
-  const stdio = resolveCommandStdio({ hasInput, preferInherit: true });
-  const finalArgv = process.platform === "win32" ? (resolveNpmArgvForWindows(argv) ?? argv) : argv;
-  const resolvedCommand = finalArgv !== argv ? (finalArgv[0] ?? "") : resolveCommand(argv[0] ?? "");
-  const useCmdWrapper = isWindowsBatchCommand(resolvedCommand);
-  const child = spawn(
-    useCmdWrapper ? (process.env.ComSpec ?? "cmd.exe") : resolvedCommand,
-    useCmdWrapper
-      ? ["/d", "/s", "/c", buildCmdExeCommandLine(resolvedCommand, finalArgv.slice(1))]
-      : finalArgv.slice(1),
-    {
-      stdio,
-      cwd,
-      env: resolvedEnv,
-      windowsVerbatimArguments: useCmdWrapper ? true : windowsVerbatimArguments,
-      ...(shouldSpawnWithShell({ resolvedCommand, platform: process.platform })
-        ? { shell: true }
-        : {}),
-    },
-  );
-  // Spawn with inherited stdin (TTY) so tools like `pi` stay interactive when needed.
-  return await new Promise((resolve, reject) => {
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let timedOut = false;
-    let noOutputTimedOut = false;
-    let noOutputTimer: NodeJS.Timeout | null = null;
-    const shouldTrackOutputTimeout =
-      typeof noOutputTimeoutMs === "number" &&
-      Number.isFinite(noOutputTimeoutMs) &&
-      noOutputTimeoutMs > 0;
-
-    const clearNoOutputTimer = () => {
-      if (!noOutputTimer) {
-        return;
-      }
-      clearTimeout(noOutputTimer);
-      noOutputTimer = null;
-    };
-
-    const armNoOutputTimer = () => {
-      if (!shouldTrackOutputTimeout || settled) {
-        return;
-      }
-      clearNoOutputTimer();
-      noOutputTimer = setTimeout(() => {
-        if (settled) {
-          return;
-        }
-        noOutputTimedOut = true;
-        if (typeof child.kill === "function") {
-          child.kill("SIGKILL");
-        }
-      }, Math.floor(noOutputTimeoutMs));
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (typeof child.kill === "function") {
-        child.kill("SIGKILL");
-      }
-    }, timeoutMs);
-    armNoOutputTimer();
-
-    if (hasInput && child.stdin) {
-      child.stdin.write(input ?? "");
-      child.stdin.end();
-    }
-
-    child.stdout?.on("data", (d) => {
-      stdout += d.toString();
-      armNoOutputTimer();
-    });
-    child.stderr?.on("data", (d) => {
-      stderr += d.toString();
-      armNoOutputTimer();
-    });
-    child.on("error", (err) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      clearNoOutputTimer();
-      reject(err);
-    });
-    child.on("close", (code, signal) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      clearNoOutputTimer();
-      const termination = noOutputTimedOut
-        ? "no-output-timeout"
-        : timedOut
-          ? "timeout"
-          : signal != null
-            ? "signal"
-            : "exit";
-      resolve({
-        pid: child.pid ?? undefined,
-        stdout,
-        stderr,
-        code,
-        signal,
-        killed: child.killed,
-        termination,
-        noOutputTimedOut,
-      });
-    });
-  });
 }

@@ -1,132 +1,135 @@
-import type { LocationMessageEventContent, MatrixClient } from "@vector-im/matrix-bot-sdk";
+import { resolveHumanDelayConfig } from "openclaw/plugin-sdk/agent-runtime";
 import {
-  DEFAULT_ACCOUNT_ID,
-  createScopedPairingAccess,
+  hasFinalInboundReplyDispatch,
+  resolveInboundReplyDispatchCounts,
+} from "openclaw/plugin-sdk/channel-inbound";
+import type { ChannelIngressMonitorLifecycle } from "openclaw/plugin-sdk/channel-outbound";
+import {
   createReplyPrefixOptions,
   createTypingCallbacks,
-  dispatchReplyFromConfigWithSettledDispatcher,
-  evaluateGroupRouteAccessForPolicy,
-  formatAllowlistMatchMeta,
-  logInboundDrop,
   logTypingFailure,
-  resolveInboundSessionEnvelopeContext,
-  resolveControlCommandGate,
-  type PluginRuntime,
-  type RuntimeEnv,
-  type RuntimeLogger,
-} from "openclaw/plugin-sdk/matrix";
-import type { CoreConfig, MatrixRoomConfig, ReplyToMode } from "../../types.js";
-import { fetchEventSummary } from "../actions/summary.js";
+} from "openclaw/plugin-sdk/channel-outbound";
+import { extractErrorCode } from "openclaw/plugin-sdk/error-runtime";
+import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
+import { getAgentScopedMediaLocalRoots } from "openclaw/plugin-sdk/media-local-roots";
+import { getGlobalHookRunner } from "openclaw/plugin-sdk/plugin-runtime";
+import { resolveInboundLastRouteSessionKey } from "openclaw/plugin-sdk/routing";
+import { resolvePinnedMainDmOwnerFromAllowlist } from "openclaw/plugin-sdk/security-runtime";
+import { asOptionalRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { prepareMatrixReplyPayload } from "../../outbound.js";
+import { isPollEventType } from "../poll-types.js";
+import type { LocationMessageEventContent } from "../sdk.js";
+import { RelationType } from "../send/types.js";
+import { normalizeMatrixUserId } from "./allowlist.js";
+import { createMatrixEventContextResolver } from "./event-context.js";
+import { resolveMatrixInboundContext } from "./handler-context.js";
+import { createMatrixDraftController } from "./handler-draft-controller.js";
 import {
-  formatPollAsText,
-  isPollStartType,
-  parsePollStartContent,
-  type PollStartContent,
-} from "../poll-types.js";
-import { reactMatrixMessage, sendMessageMatrix, sendTypingMatrix } from "../send.js";
-import { enforceMatrixDirectMessageAccess, resolveMatrixAccessState } from "./access-policy.js";
+  hasBundledMatrixReplacementRelation,
+  markTrackedRoomIfFirst,
+  resolveMatrixCurrentContent,
+  shouldDeferMatrixAudioPreflightForRoomIngress,
+} from "./handler-helpers.js";
 import {
-  normalizeMatrixAllowList,
-  resolveMatrixAllowListMatch,
-  resolveMatrixAllowListMatches,
-} from "./allowlist.js";
-import {
-  resolveMatrixBodyForAgent,
-  resolveMatrixInboundSenderLabel,
-  resolveMatrixSenderUsername,
-} from "./inbound-body.js";
+  resolveMatrixIngressAccess,
+  type MatrixIngressAccessParams,
+} from "./handler-ingress-access.js";
+import { resolveMatrixIngressContent } from "./handler-ingress-content.js";
+import { createMatrixReplyDispatcher } from "./handler-reply-dispatcher.js";
+import { loadMatrixSendModule } from "./handler-runtime.js";
+import { createMatrixHandlerState } from "./handler-state.js";
+import type { MatrixHandlerRuntimeConfig, MatrixMonitorHandlerParams } from "./handler-types.js";
 import { resolveMatrixLocation, type MatrixLocationPayload } from "./location.js";
-import { downloadMatrixMedia } from "./media.js";
-import { resolveMentions } from "./mentions.js";
-import { deliverMatrixReplies } from "./replies.js";
-import { resolveMatrixRoomConfig } from "./rooms.js";
-import { resolveMatrixThreadRootId, resolveMatrixThreadTarget } from "./threads.js";
-import type { MatrixRawEvent, RoomMessageEventContent } from "./types.js";
-import { EventType, RelationType } from "./types.js";
+import { createRoomHistoryTracker } from "./room-history.js";
+import type { MatrixRawEvent } from "./types.js";
+import { EventType } from "./types.js";
+import { isMatrixVerificationRoomMessage } from "./verification-utils.js";
 
-export type MatrixMonitorHandlerParams = {
-  client: MatrixClient;
-  core: PluginRuntime;
-  cfg: CoreConfig;
-  runtime: RuntimeEnv;
-  logger: RuntimeLogger;
-  logVerboseMessage: (message: string) => void;
-  allowFrom: string[];
-  roomsConfig: Record<string, MatrixRoomConfig> | undefined;
-  mentionRegexes: ReturnType<PluginRuntime["channel"]["mentions"]["buildMentionRegexes"]>;
-  groupPolicy: "open" | "allowlist" | "disabled";
-  replyToMode: ReplyToMode;
-  threadReplies: "off" | "inbound" | "always";
-  dmEnabled: boolean;
-  dmPolicy: "open" | "pairing" | "allowlist" | "disabled";
-  textLimit: number;
-  mediaMaxBytes: number;
-  startupMs: number;
-  startupGraceMs: number;
-  directTracker: {
-    isDirectMessage: (params: {
-      roomId: string;
-      senderId: string;
-      selfUserId: string;
-    }) => Promise<boolean>;
-  };
-  getRoomInfo: (
-    roomId: string,
-  ) => Promise<{ name?: string; canonicalAlias?: string; altAliases: string[] }>;
-  getMemberDisplayName: (roomId: string, userId: string) => Promise<string>;
-  accountId?: string | null;
-};
+// Core emits this stable error code across the plugin boundary; Matrix cannot import the
+// core lifecycle module that owns it. Keep the notice actionable or replay will dead-end.
+const SESSION_RESTART_RECOVERY_TOMBSTONE_ERROR_CODE = "SESSION_RESTART_RECOVERY_TOMBSTONE";
+const RESTART_RECOVERY_TOMBSTONE_NOTICE =
+  "This session ended during gateway restart recovery and cannot accept more messages. Send /new or /reset to start a replacement session.";
 
 export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParams) {
   const {
     client,
     core,
-    cfg,
+    cfg: startupConfig,
+    accountId,
     runtime,
     logger,
     logVerboseMessage,
-    allowFrom,
-    roomsConfig,
-    mentionRegexes,
-    groupPolicy,
+    allowFromResolvedEntries = [],
+    groupAllowFromResolvedEntries = [],
+    configuredBotUserIds = new Set<string>(),
     replyToMode,
-    threadReplies,
-    dmEnabled,
-    dmPolicy,
-    textLimit,
-    mediaMaxBytes,
-    startupMs,
-    startupGraceMs,
+    streaming,
+    previewToolProgressEnabled,
+    blockStreamingEnabled,
+    historyLimit,
     directTracker,
-    getRoomInfo,
     getMemberDisplayName,
-    accountId,
   } = params;
-  const resolvedAccountId = accountId?.trim() || DEFAULT_ACCOUNT_ID;
-  const pairing = createScopedPairingAccess({
+  const handlerConfig: MatrixHandlerRuntimeConfig = {
+    ...params,
+    allowFromResolvedEntries,
+    groupAllowFromResolvedEntries,
+    configuredBotUserIds,
+  };
+  const handlerState = createMatrixHandlerState({
     core,
-    channel: "matrix",
-    accountId: resolvedAccountId,
+    accountId,
+    runtime,
+    allowFromResolvedEntries,
+    groupAllowFromResolvedEntries,
   });
+  const resolveThreadContext = createMatrixEventContextResolver({
+    kind: "thread",
+    client,
+    getMemberDisplayName,
+    logVerboseMessage,
+  });
+  const resolveReplyContext = createMatrixEventContextResolver({
+    kind: "reply",
+    client,
+    getMemberDisplayName,
+    logVerboseMessage,
+  });
+  const roomHistoryTracker = createRoomHistoryTracker();
+  const roomIngressQueue = new KeyedAsyncQueue();
+  const sharedDmContextNoticeRooms = new Set<string>();
 
-  return async (roomId: string, event: MatrixRawEvent) => {
+  const handleRoomMessage = async (
+    roomId: string,
+    event: MatrixRawEvent,
+    lifecycle: ChannelIngressMonitorLifecycle,
+  ) => {
+    const eventId = typeof event.event_id === "string" ? event.event_id.trim() : "";
+    let draftControllerRef: Awaited<ReturnType<typeof createMatrixDraftController>> | undefined;
     try {
       const eventType = event.type;
       if (eventType === EventType.RoomMessageEncrypted) {
-        // Encrypted messages are decrypted automatically by @vector-im/matrix-bot-sdk with crypto enabled
+        // Encrypted payloads are decrypted by durable ingress before delivery.
         return;
       }
 
-      const isPollEvent = isPollStartType(eventType);
-      const locationContent = event.content as unknown as LocationMessageEventContent;
+      const isPollEvent = isPollEventType(eventType);
+      const isReactionEvent = eventType === EventType.Reaction;
+      const locationContent = event.content as LocationMessageEventContent;
       const isLocationEvent =
         eventType === EventType.Location ||
         (eventType === EventType.RoomMessage && locationContent.msgtype === EventType.Location);
-      if (eventType !== EventType.RoomMessage && !isPollEvent && !isLocationEvent) {
+      if (
+        eventType !== EventType.RoomMessage &&
+        !isPollEvent &&
+        !isLocationEvent &&
+        !isReactionEvent
+      ) {
         return;
       }
       logVerboseMessage(
-        `matrix: room.message recv room=${roomId} type=${eventType} id=${event.event_id ?? "unknown"}`,
+        `matrix: inbound event room=${roomId} type=${eventType} id=${event.event_id ?? "unknown"}`,
       );
       if (event.unsigned?.redacted_because) {
         return;
@@ -135,557 +138,460 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       if (!senderId) {
         return;
       }
-      const selfUserId = await client.getUserId();
-      if (senderId === selfUserId) {
-        return;
-      }
       const eventTs = event.origin_server_ts;
-      const eventAge = event.unsigned?.age;
-      if (typeof eventTs === "number" && eventTs < startupMs - startupGraceMs) {
-        return;
-      }
-      if (
-        typeof eventTs !== "number" &&
-        typeof eventAge === "number" &&
-        eventAge > startupGraceMs
-      ) {
-        return;
-      }
-
-      const roomInfo = await getRoomInfo(roomId);
-      const roomName = roomInfo.name;
-      const roomAliases = [roomInfo.canonicalAlias ?? "", ...roomInfo.altAliases].filter(Boolean);
-
-      let content = event.content as unknown as RoomMessageEventContent;
-      if (isPollEvent) {
-        const pollStartContent = event.content as unknown as PollStartContent;
-        const pollSummary = parsePollStartContent(pollStartContent);
-        if (pollSummary) {
-          pollSummary.eventId = event.event_id ?? "";
-          pollSummary.roomId = roomId;
-          pollSummary.sender = senderId;
-          const senderDisplayName = await getMemberDisplayName(roomId, senderId);
-          pollSummary.senderName = senderDisplayName;
-          const pollText = formatPollAsText(pollSummary);
-          content = {
-            msgtype: "m.text",
-            body: pollText,
-          } as unknown as RoomMessageEventContent;
-        } else {
-          return;
+      const readIngressPrefix = async () => {
+        const selfUserId = await client.getUserId();
+        if (senderId === selfUserId) {
+          return undefined;
         }
-      }
+        const content = resolveMatrixCurrentContent(locationContent);
 
-      const locationPayload: MatrixLocationPayload | null = resolveMatrixLocation({
-        eventType,
-        content: content as LocationMessageEventContent,
-      });
-
-      const relates = content["m.relates_to"];
-      if (relates && "rel_type" in relates) {
-        if (relates.rel_type === RelationType.Replace) {
-          return;
-        }
-      }
-
-      const isDirectMessage = await directTracker.isDirectMessage({
-        roomId,
-        senderId,
-        selfUserId,
-      });
-      const isRoom = !isDirectMessage;
-
-      const roomConfigInfo = isRoom
-        ? resolveMatrixRoomConfig({
-            rooms: roomsConfig,
-            roomId,
-            aliases: roomAliases,
-            name: roomName,
+        if (
+          eventType === EventType.RoomMessage &&
+          isMatrixVerificationRoomMessage({
+            msgtype: content.msgtype,
+            body: content.body,
           })
-        : undefined;
-      const roomConfig = roomConfigInfo?.config;
-      const roomMatchMeta = roomConfigInfo
-        ? `matchKey=${roomConfigInfo.matchKey ?? "none"} matchSource=${
-            roomConfigInfo.matchSource ?? "none"
-          }`
-        : "matchKey=none matchSource=none";
-
-      if (isRoom) {
-        const routeAccess = evaluateGroupRouteAccessForPolicy({
-          groupPolicy,
-          routeAllowlistConfigured: Boolean(roomConfigInfo?.allowlistConfigured),
-          routeMatched: Boolean(roomConfig),
-          routeEnabled: roomConfigInfo?.allowed ?? true,
-        });
-        if (!routeAccess.allowed) {
-          if (routeAccess.reason === "route_disabled") {
-            logVerboseMessage(`matrix: room disabled room=${roomId} (${roomMatchMeta})`);
-          } else if (routeAccess.reason === "empty_allowlist") {
-            logVerboseMessage(`matrix: drop room message (no allowlist, ${roomMatchMeta})`);
-          } else if (routeAccess.reason === "route_not_allowlisted") {
-            logVerboseMessage(`matrix: drop room message (not in allowlist, ${roomMatchMeta})`);
-          }
-          return;
+        ) {
+          logVerboseMessage(`matrix: skip verification/system room message room=${roomId}`);
+          return undefined;
         }
-      }
 
-      const senderName = await getMemberDisplayName(roomId, senderId);
-      const senderUsername = resolveMatrixSenderUsername(senderId);
-      const senderLabel = resolveMatrixInboundSenderLabel({
-        senderName,
-        senderId,
-        senderUsername,
-      });
-      const groupAllowFrom = cfg.channels?.matrix?.groupAllowFrom ?? [];
-      const { access, effectiveAllowFrom, effectiveGroupAllowFrom, groupAllowConfigured } =
-        await resolveMatrixAccessState({
-          isDirectMessage,
-          resolvedAccountId,
-          dmPolicy,
-          groupPolicy,
-          allowFrom,
-          groupAllowFrom,
+        const locationPayload: MatrixLocationPayload | null = resolveMatrixLocation({
+          eventType,
+          content,
+        });
+
+        const relates = asOptionalRecord(content["m.relates_to"]);
+        if (relates?.rel_type === RelationType.Replace) {
+          return undefined;
+        }
+        if (hasBundledMatrixReplacementRelation(event)) {
+          return undefined;
+        }
+        const directMessage = await directTracker.isDirectMessage({
+          roomId,
           senderId,
-          readStoreForDmPolicy: pairing.readStoreForDmPolicy,
+          selfUserId,
         });
-
-      if (isDirectMessage) {
-        const allowedDirectMessage = await enforceMatrixDirectMessageAccess({
-          dmEnabled,
-          dmPolicy,
-          accessDecision: access.decision,
-          senderId,
-          senderName,
-          effectiveAllowFrom,
-          upsertPairingRequest: pairing.upsertPairingRequest,
-          sendPairingReply: async (text) => {
-            await sendMessageMatrix(`room:${roomId}`, text, { client });
-          },
-          logVerboseMessage,
-        });
-        if (!allowedDirectMessage) {
-          return;
-        }
-      }
-
-      const roomUsers = roomConfig?.users ?? [];
-      if (isRoom && roomUsers.length > 0) {
-        const userMatch = resolveMatrixAllowListMatch({
-          allowList: normalizeMatrixAllowList(roomUsers),
-          userId: senderId,
-        });
-        if (!userMatch.allowed) {
-          logVerboseMessage(
-            `matrix: blocked sender ${senderId} (room users allowlist, ${roomMatchMeta}, ${formatAllowlistMatchMeta(
-              userMatch,
-            )})`,
-          );
-          return;
-        }
-      }
-      if (isRoom && roomUsers.length === 0 && groupAllowConfigured && access.decision !== "allow") {
-        const groupAllowMatch = resolveMatrixAllowListMatch({
-          allowList: effectiveGroupAllowFrom,
-          userId: senderId,
-        });
-        if (!groupAllowMatch.allowed) {
-          logVerboseMessage(
-            `matrix: blocked sender ${senderId} (groupAllowFrom, ${roomMatchMeta}, ${formatAllowlistMatchMeta(
-              groupAllowMatch,
-            )})`,
-          );
-          return;
-        }
-      }
-      if (isRoom) {
-        logVerboseMessage(`matrix: allow room ${roomId} (${roomMatchMeta})`);
-      }
-
-      const rawBody =
-        locationPayload?.text ?? (typeof content.body === "string" ? content.body.trim() : "");
-      let media: {
-        path: string;
-        contentType?: string;
-        placeholder: string;
-      } | null = null;
-      const contentUrl =
-        "url" in content && typeof content.url === "string" ? content.url : undefined;
-      const contentFile =
-        "file" in content && content.file && typeof content.file === "object"
-          ? content.file
-          : undefined;
-      const mediaUrl = contentUrl ?? contentFile?.url;
-      if (!rawBody && !mediaUrl) {
-        return;
-      }
-
-      const contentInfo =
-        "info" in content && content.info && typeof content.info === "object"
-          ? (content.info as { mimetype?: string; size?: number })
-          : undefined;
-      const contentType = contentInfo?.mimetype;
-      const contentSize = typeof contentInfo?.size === "number" ? contentInfo.size : undefined;
-      if (mediaUrl?.startsWith("mxc://")) {
-        try {
-          media = await downloadMatrixMedia({
-            client,
-            mxcUrl: mediaUrl,
-            contentType,
-            sizeBytes: contentSize,
-            maxBytes: mediaMaxBytes,
-            file: contentFile,
-          });
-        } catch (err) {
-          logVerboseMessage(`matrix: media download failed: ${String(err)}`);
-        }
-      }
-
-      const bodyText = rawBody || media?.placeholder || "";
-      if (!bodyText) {
-        return;
-      }
-
-      const { wasMentioned, hasExplicitMention } = resolveMentions({
-        content,
-        userId: selfUserId,
-        text: bodyText,
-        mentionRegexes,
-      });
-      const allowTextCommands = core.channel.commands.shouldHandleTextCommands({
-        cfg,
-        surface: "matrix",
-      });
-      const useAccessGroups = cfg.commands?.useAccessGroups !== false;
-      const senderAllowedForCommands = resolveMatrixAllowListMatches({
-        allowList: effectiveAllowFrom,
-        userId: senderId,
-      });
-      const senderAllowedForGroup = groupAllowConfigured
-        ? resolveMatrixAllowListMatches({
-            allowList: effectiveGroupAllowFrom,
-            userId: senderId,
-          })
-        : false;
-      const senderAllowedForRoomUsers =
-        isRoom && roomUsers.length > 0
-          ? resolveMatrixAllowListMatches({
-              allowList: normalizeMatrixAllowList(roomUsers),
-              userId: senderId,
-            })
-          : false;
-      const hasControlCommandInMessage = core.channel.text.hasControlCommand(bodyText, cfg);
-      const commandGate = resolveControlCommandGate({
-        useAccessGroups,
-        authorizers: [
-          { configured: effectiveAllowFrom.length > 0, allowed: senderAllowedForCommands },
-          { configured: roomUsers.length > 0, allowed: senderAllowedForRoomUsers },
-          { configured: groupAllowConfigured, allowed: senderAllowedForGroup },
-        ],
-        allowTextCommands,
-        hasControlCommand: hasControlCommandInMessage,
-      });
-      const commandAuthorized = commandGate.commandAuthorized;
-      if (isRoom && commandGate.shouldBlock) {
-        logInboundDrop({
-          log: logVerboseMessage,
-          channel: "matrix",
-          reason: "control command (unauthorized)",
-          target: senderId,
-        });
-        return;
-      }
-      const shouldRequireMention = isRoom
-        ? roomConfig?.autoReply === true
-          ? false
-          : roomConfig?.autoReply === false
-            ? true
-            : typeof roomConfig?.requireMention === "boolean"
-              ? roomConfig?.requireMention
-              : true
-        : false;
-      const shouldBypassMention =
-        allowTextCommands &&
-        isRoom &&
-        shouldRequireMention &&
-        !wasMentioned &&
-        !hasExplicitMention &&
-        commandAuthorized &&
-        hasControlCommandInMessage;
-      const canDetectMention = mentionRegexes.length > 0 || hasExplicitMention;
-      if (isRoom && shouldRequireMention && !wasMentioned && !shouldBypassMention) {
-        logger.info("skipping room message", { roomId, reason: "no-mention" });
-        return;
-      }
-
-      const messageId = event.event_id ?? "";
-      const replyToEventId = content["m.relates_to"]?.["m.in_reply_to"]?.event_id;
-      const threadRootId = resolveMatrixThreadRootId({ event, content });
-      const threadTarget = resolveMatrixThreadTarget({
-        threadReplies,
-        messageId,
-        threadRootId,
-        isThreadRoot: false, // @vector-im/matrix-bot-sdk doesn't have this info readily available
-      });
-
-      const baseRoute = core.channel.routing.resolveAgentRoute({
-        cfg,
-        channel: "matrix",
-        accountId,
-        peer: {
-          kind: isDirectMessage ? "direct" : "channel",
-          id: isDirectMessage ? senderId : roomId,
-        },
-      });
-
-      const route = {
-        ...baseRoute,
-        sessionKey: threadRootId
-          ? `${baseRoute.sessionKey}:thread:${threadRootId}`
-          : baseRoute.sessionKey,
+        return { content, isDirectMessage: directMessage, locationPayload, selfUserId };
       };
-
-      let threadStarterBody: string | undefined;
-      let threadLabel: string | undefined;
-      let parentSessionKey: string | undefined;
-
-      if (threadRootId) {
-        const existingSession = core.channel.session.readSessionUpdatedAt({
-          storePath: core.channel.session.resolveStorePath(cfg.session?.store, {
-            agentId: baseRoute.agentId,
-          }),
-          sessionKey: route.sessionKey,
+      const ingressContext = {
+        handler: handlerConfig,
+        roomId,
+        event,
+        eventTs: eventTs ?? undefined,
+        senderId,
+        roomHistoryTracker,
+      };
+      const continueIngress = async (paramsLocal: MatrixIngressAccessParams) => {
+        const access = await resolveMatrixIngressAccess({
+          ...ingressContext,
+          params: paramsLocal,
+          isReactionEvent,
+          readStoreAllowFrom: handlerState.readStoreAllowFrom,
+          shouldSendPairingReply: handlerState.shouldSendPairingReply,
+          resolveLiveAccountAllowlists: handlerState.resolveLiveAccountAllowlists,
         });
-
-        if (existingSession === undefined) {
-          try {
-            const rootEvent = await fetchEventSummary(client, roomId, threadRootId);
-            if (rootEvent?.body) {
-              const rootSenderName = rootEvent.sender
-                ? await getMemberDisplayName(roomId, rootEvent.sender)
-                : undefined;
-
-              threadStarterBody = core.channel.reply.formatAgentEnvelope({
-                channel: "Matrix",
-                from: rootSenderName ?? rootEvent.sender ?? "Unknown",
-                timestamp: rootEvent.timestamp,
-                envelope: core.channel.reply.resolveEnvelopeFormatOptions(cfg),
-                body: rootEvent.body,
-              });
-
-              threadLabel = `Matrix thread in ${roomName ?? roomId}`;
-              parentSessionKey = baseRoute.sessionKey;
-            }
-          } catch (err) {
-            logVerboseMessage(
-              `matrix: failed to fetch thread root ${threadRootId}: ${String(err)}`,
-            );
-          }
+        if (!access) {
+          return undefined;
         }
-      }
-
-      const envelopeFrom = isDirectMessage ? senderName : (roomName ?? roomId);
-      const textWithId = threadRootId
-        ? `${bodyText}\n[matrix event id: ${messageId} room: ${roomId} thread: ${threadRootId}]`
-        : `${bodyText}\n[matrix event id: ${messageId} room: ${roomId}]`;
-      const { storePath, envelopeOptions, previousTimestamp } =
-        resolveInboundSessionEnvelopeContext({
-          cfg,
-          agentId: route.agentId,
-          sessionKey: route.sessionKey,
+        return await resolveMatrixIngressContent({
+          ...ingressContext,
+          params: paramsLocal,
+          access,
+          eventType,
+          isPollEvent,
+          resolveThreadContext,
         });
-      const body = core.channel.reply.formatInboundEnvelope({
-        channel: "Matrix",
-        from: envelopeFrom,
-        timestamp: eventTs ?? undefined,
-        previousTimestamp,
-        envelope: envelopeOptions,
-        body: textWithId,
-        chatType: isDirectMessage ? "direct" : "channel",
-        senderLabel,
-      });
-
-      const groupSystemPrompt = roomConfig?.systemPrompt?.trim() || undefined;
-      const ctxPayload = core.channel.reply.finalizeInboundContext({
-        Body: body,
-        BodyForAgent: resolveMatrixBodyForAgent({
-          isDirectMessage,
-          bodyText,
-          senderLabel,
-        }),
-        RawBody: bodyText,
-        CommandBody: bodyText,
-        From: isDirectMessage ? `matrix:${senderId}` : `matrix:channel:${roomId}`,
-        To: `room:${roomId}`,
-        SessionKey: route.sessionKey,
-        AccountId: route.accountId,
-        ChatType: threadRootId ? "thread" : isDirectMessage ? "direct" : "channel",
-        ConversationLabel: envelopeFrom,
-        SenderName: senderName,
-        SenderId: senderId,
-        SenderUsername: senderUsername,
-        GroupSubject: isRoom ? (roomName ?? roomId) : undefined,
-        GroupChannel: isRoom ? (roomInfo.canonicalAlias ?? roomId) : undefined,
-        GroupSystemPrompt: isRoom ? groupSystemPrompt : undefined,
-        Provider: "matrix" as const,
-        Surface: "matrix" as const,
-        WasMentioned: isRoom ? wasMentioned : undefined,
-        MessageSid: messageId,
-        ReplyToId: threadTarget ? undefined : (replyToEventId ?? undefined),
-        MessageThreadId: threadTarget,
-        Timestamp: eventTs ?? undefined,
-        MediaPath: media?.path,
-        MediaType: media?.contentType,
-        MediaUrl: media?.path,
-        ...locationPayload?.context,
-        CommandAuthorized: commandAuthorized,
-        CommandSource: "text" as const,
-        OriginatingChannel: "matrix" as const,
-        OriginatingTo: `room:${roomId}`,
-        ThreadStarterBody: threadStarterBody,
-        ThreadLabel: threadLabel,
-        ParentSessionKey: parentSessionKey,
-      });
-
-      await core.channel.session.recordInboundSession({
-        storePath,
-        sessionKey: ctxPayload.SessionKey ?? route.sessionKey,
-        ctx: ctxPayload,
-        updateLastRoute: isDirectMessage
-          ? {
-              sessionKey: route.mainSessionKey,
-              channel: "matrix",
-              to: `room:${roomId}`,
-              accountId: route.accountId,
-            }
-          : undefined,
-        onRecordError: (err) => {
-          logger.warn("failed updating session meta", {
-            error: String(err),
-            storePath,
-            sessionKey: ctxPayload.SessionKey ?? route.sessionKey,
-          });
-        },
-      });
-
-      const preview = bodyText.slice(0, 200).replace(/\n/g, "\\n");
-      logVerboseMessage(`matrix inbound: room=${roomId} from=${senderId} preview="${preview}"`);
-
-      const ackReaction = (cfg.messages?.ackReaction ?? "").trim();
-      const ackScope = cfg.messages?.ackReactionScope ?? "group-mentions";
-      const shouldAckReaction = () =>
-        Boolean(
-          ackReaction &&
-          core.channel.reactions.shouldAckReaction({
-            scope: ackScope,
-            isDirect: isDirectMessage,
-            isGroup: isRoom,
-            isMentionableGroup: isRoom,
-            requireMention: Boolean(shouldRequireMention),
-            canDetectMention,
-            effectiveWasMentioned: wasMentioned || shouldBypassMention,
-            shouldBypassMention,
-          }),
-        );
-      if (shouldAckReaction() && messageId) {
-        reactMatrixMessage(roomId, messageId, ackReaction, client).catch((err) => {
-          logVerboseMessage(`matrix react failed for room ${roomId}: ${String(err)}`);
-        });
+      };
+      const ingressResult =
+        historyLimit > 0
+          ? await roomIngressQueue.enqueue(roomId, async () => {
+              const prefix = await readIngressPrefix();
+              if (!prefix) {
+                return undefined;
+              }
+              if (prefix.isDirectMessage) {
+                return { deferredPrefix: prefix } as const;
+              }
+              const result = await continueIngress({
+                ...prefix,
+                audioPreflightMode: shouldDeferMatrixAudioPreflightForRoomIngress({
+                  content: prefix.content,
+                  cfg: startupConfig,
+                })
+                  ? "defer"
+                  : "run",
+              });
+              return result && "deferredPrefix" in result
+                ? { deferredPrefix: result.deferredPrefix }
+                : { ingressResult: result };
+            })
+          : undefined;
+      const resolvedIngressResult =
+        historyLimit > 0
+          ? ingressResult?.deferredPrefix
+            ? await continueIngress(ingressResult.deferredPrefix)
+            : ingressResult?.ingressResult
+          : await (async () => {
+              const prefix = await readIngressPrefix();
+              if (!prefix) {
+                return undefined;
+              }
+              return await continueIngress(prefix);
+            })();
+      if (!resolvedIngressResult) {
+        return;
       }
-
-      const replyTarget = ctxPayload.To;
-      if (!replyTarget) {
-        runtime.error?.("matrix: missing reply target");
+      if ("deferredPrefix" in resolvedIngressResult) {
         return;
       }
 
-      let didSendReply = false;
-      const tableMode = core.channel.text.resolveMarkdownTableMode({
+      const {
         cfg,
-        channel: "matrix",
-        accountId: route.accountId,
+        liveDmAllowFrom,
+        route: _route,
+        roomConfig,
+        isDirectMessage,
+        isRoom,
+        bodyText,
+        messageId,
+        triggerSnapshot,
+        threadRootId,
+        thread,
+        botLoopProtection,
+      } = resolvedIngressResult;
+
+      // Keep the per-room ingress gate focused on ordering-sensitive state updates.
+      // Prompt/session enrichment below can run concurrently after the history snapshot is fixed.
+      const inboundContext = await resolveMatrixInboundContext({
+        ...ingressContext,
+        ingress: resolvedIngressResult,
+        resolveThreadContext,
+        resolveReplyContext,
+        sharedDmContextNoticeRooms,
       });
+      if (!inboundContext) {
+        return;
+      }
+      const {
+        replyToEventId,
+        threadTarget,
+        storePath,
+        ctxPayload,
+        replyTarget,
+        sharedDmContextNotice,
+      } = inboundContext;
+      const mediaLocalRoots = getAgentScopedMediaLocalRoots(cfg, _route.agentId);
       const { onModelSelected, ...prefixOptions } = createReplyPrefixOptions({
         cfg,
-        agentId: route.agentId,
+        agentId: _route.agentId,
         channel: "matrix",
-        accountId: route.accountId,
+        accountId: _route.accountId,
       });
-      const typingCallbacks = createTypingCallbacks({
-        start: () => sendTypingMatrix(roomId, true, undefined, client),
-        stop: () => sendTypingMatrix(roomId, false, undefined, client),
-        onStartError: (err) => {
-          logTypingFailure({
-            log: logVerboseMessage,
-            channel: "matrix",
-            action: "start",
-            target: roomId,
-            error: err,
-          });
-        },
-        onStopError: (err) => {
-          logTypingFailure({
-            log: logVerboseMessage,
-            channel: "matrix",
-            action: "stop",
-            target: roomId,
-            error: err,
-          });
-        },
-      });
-      const { dispatcher, replyOptions, markDispatchIdle } =
-        core.channel.reply.createReplyDispatcherWithTyping({
-          ...prefixOptions,
-          humanDelay: core.channel.reply.resolveHumanDelayConfig(cfg, route.agentId),
-          typingCallbacks,
-          deliver: async (payload) => {
-            await deliverMatrixReplies({
-              replies: [payload],
-              roomId,
-              client,
-              runtime,
-              textLimit,
-              replyToMode,
-              threadId: threadTarget,
-              accountId: route.accountId,
-              tableMode,
-            });
-            didSendReply = true;
-          },
-          onError: (err, info) => {
-            runtime.error?.(`matrix ${info.kind} reply failed: ${String(err)}`);
-          },
+      const sendTyping = async (isTyping: boolean) => {
+        const { sendTypingMatrix } = await loadMatrixSendModule();
+        await sendTypingMatrix(roomId, isTyping, { client });
+      };
+      const onTypingError = (action: "start" | "stop", error: unknown) => {
+        logTypingFailure({
+          log: logVerboseMessage,
+          channel: "matrix",
+          action,
+          target: roomId,
+          error,
         });
-
-      const { queuedFinal, counts } = await dispatchReplyFromConfigWithSettledDispatcher({
+      };
+      const typingCallbacks = createTypingCallbacks({
+        start: () => sendTyping(true),
+        stop: () => sendTyping(false),
+        onStartError: (err) => onTypingError("start", err),
+        onStopError: (err) => onTypingError("stop", err),
+      });
+      // Matrix drafts are provider-visible before outbound modifiers run. Keep them off when a
+      // hook can rewrite or cancel so the original payload cannot escape the delivery gate.
+      const hookRunner = getGlobalHookRunner();
+      const allowProviderPreview = !(
+        (hookRunner?.hasHooks("reply_payload_sending") ?? false) ||
+        (hookRunner?.hasHooks("message_sending") ?? false)
+      );
+      const draftController = await createMatrixDraftController({
+        streaming: allowProviderPreview ? streaming : "off",
+        previewToolProgressEnabled: allowProviderPreview && previewToolProgressEnabled,
+        replyToMode,
+        messageId,
+        threadTarget,
+        accountConfig: params.accountConfig,
         cfg,
-        ctxPayload,
-        dispatcher,
-        onSettled: () => {
-          markDispatchIdle();
-        },
-        replyOptions: {
-          ...replyOptions,
-          skillFilter: roomConfig?.skills,
-          onModelSelected,
+        accountId: _route.accountId,
+        roomId,
+        client,
+        logVerboseMessage,
+      });
+      const { draftStream } = draftController;
+      draftControllerRef = draftController;
+      const replyDispatcher = createMatrixReplyDispatcher({
+        cfg,
+        prefixOptions,
+        humanDelay: resolveHumanDelayConfig(cfg, _route.agentId),
+        typingCallbacks,
+        streaming,
+        draftStream,
+        draftController,
+        client,
+        roomId,
+        runtime,
+        replyToMode,
+        threadTarget,
+        replyToEventId: replyToEventId ?? undefined,
+        accountId: _route.accountId,
+        mediaLocalRoots,
+        logVerboseMessage,
+      });
+      const { deliverReply, onReplyError, turnDispatcherOptions } = replyDispatcher;
+      const pinnedMainDmOwner = isDirectMessage
+        ? resolvePinnedMainDmOwnerFromAllowlist({
+            dmScope: cfg.session?.dmScope,
+            allowFrom: liveDmAllowFrom,
+            normalizeEntry: normalizeMatrixUserId,
+          })
+        : null;
+
+      const inboundLastRouteSessionKey = resolveInboundLastRouteSessionKey({
+        route: _route,
+        sessionKey: _route.sessionKey,
+      });
+      const turnResultPromise = core.channel.inbound.run({
+        channel: "matrix",
+        accountId: _route.accountId,
+        raw: event,
+        turnAdoptionLifecycle: lifecycle,
+        adapter: {
+          ingest: () => ({
+            id: messageId,
+            rawText: bodyText,
+            textForAgent: ctxPayload.BodyForAgent,
+            textForCommands: ctxPayload.CommandBody,
+            raw: event,
+          }),
+          resolveTurn: () => ({
+            cfg,
+            channel: "matrix",
+            accountId: _route.accountId,
+            route: { agentId: _route.agentId, sessionKey: _route.sessionKey },
+            ctxPayload,
+            botLoopProtection,
+            record: {
+              updateLastRoute: isDirectMessage
+                ? {
+                    sessionKey: inboundLastRouteSessionKey,
+                    channel: "matrix",
+                    to: `room:${roomId}`,
+                    accountId: _route.accountId,
+                    mainDmOwnerPin:
+                      inboundLastRouteSessionKey === _route.mainSessionKey && pinnedMainDmOwner
+                        ? {
+                            ownerRecipient: pinnedMainDmOwner,
+                            senderRecipient: normalizeMatrixUserId(senderId),
+                            onSkip: ({
+                              ownerRecipient,
+                              senderRecipient,
+                            }: {
+                              ownerRecipient: string;
+                              senderRecipient: string;
+                            }) => {
+                              logVerboseMessage(
+                                `matrix: skip main-session last route for ${senderRecipient} (pinned owner ${ownerRecipient})`,
+                              );
+                            },
+                          }
+                        : undefined,
+                  }
+                : undefined,
+              onRecordError: (err) => {
+                logger.warn("failed updating session meta", {
+                  error: String(err),
+                  storePath,
+                  sessionKey: ctxPayload.SessionKey ?? _route.sessionKey,
+                });
+              },
+            },
+            afterRecord: async () => {
+              if (
+                sharedDmContextNotice &&
+                markTrackedRoomIfFirst(sharedDmContextNoticeRooms, roomId)
+              ) {
+                try {
+                  await client.sendMessage(roomId, {
+                    msgtype: "m.notice",
+                    body: sharedDmContextNotice,
+                  });
+                } catch (err) {
+                  logVerboseMessage(
+                    `matrix: failed sending shared DM session notice room=${roomId}: ${String(err)}`,
+                  );
+                }
+              }
+            },
+            delivery: {
+              observeMessageSent: true,
+              preparePayload: prepareMatrixReplyPayload,
+              durable: replyDispatcher.durable,
+              deliver: deliverReply,
+              onError: (err, info) => onReplyError(err, info as Parameters<typeof onReplyError>[1]),
+            },
+            dispatcherOptions: {
+              ...turnDispatcherOptions,
+              onSettled: () => draftController.cancelProgressDraft(),
+            },
+            replyOptions: {
+              skillFilter: roomConfig?.skills,
+              // Preserve explicit block streaming with draft previews: drafts update the live
+              // block, while block deliveries finalize completed blocks as separate events.
+              disableBlockStreaming: !blockStreamingEnabled,
+              onPartialReply: draftStream
+                ? (payload) => draftController.onPartialReply(payload.text ?? "")
+                : undefined,
+              // Reset draft boundary bookkeeping on assistant message
+              // boundaries so post-tool blocks stream from a fresh
+              // cumulative payload (payload.text resets upstream).
+              onAssistantMessageStart: draftStream
+                ? () => {
+                    draftController.resetDraftBlockOffsets();
+                    draftController.beginAssistantMessage();
+                    return false;
+                  }
+                : undefined,
+              onQueuedFollowupAdmitted: draftStream
+                ? draftController.resetDraftDeliveryState
+                : undefined,
+              ...draftController.buildPreviewToolProgressReplyOptions(),
+              onObservedReplyDelivery: draftStream
+                ? () => draftController.previewLifecycle.observeDelivery({ visibleReplySent: true })
+                : undefined,
+              onModelSelected,
+            },
+          }),
         },
       });
-      if (!queuedFinal) {
+      let turnResult: Awaited<typeof turnResultPromise>;
+      try {
+        turnResult = await turnResultPromise;
+      } catch (err) {
+        if (extractErrorCode(err) !== SESSION_RESTART_RECOVERY_TOMBSTONE_ERROR_CODE) {
+          throw err;
+        }
+        try {
+          const { sendMessageMatrix } = await loadMatrixSendModule();
+          await sendMessageMatrix(roomId, RESTART_RECOVERY_TOMBSTONE_NOTICE, {
+            cfg,
+            client,
+            accountId: _route.accountId,
+            replyToId: threadTarget || replyToMode === "off" ? undefined : messageId,
+            fallbackReplyToId: threadTarget,
+            threadId: threadTarget,
+            deliveryQueueId: `matrix:restart-recovery-tombstone:${_route.accountId}:${roomId}:${eventId}`,
+            deliveryPartIndex: 0,
+            deliveryPartCount: 1,
+            extraContent: { msgtype: "m.notice" },
+          });
+        } catch (noticeError) {
+          runtime.error?.(
+            `matrix: failed completing restart-recovery tombstone notice room=${roomId} id=${eventId || "unknown"}: ${String(noticeError)}`,
+          );
+          throw noticeError;
+        }
         return;
       }
-      didSendReply = true;
-      const finalCount = counts.final;
+      if (!turnResult.dispatched) {
+        return;
+      }
+      const { dispatchResult } = turnResult;
+      const { queuedFinal } = dispatchResult;
+      const failedDeliveryKind = draftController.previewLifecycle.finalFailed
+        ? "final"
+        : !queuedFinal && replyDispatcher.nonFinalReplyDeliveryFailed()
+          ? "non-final"
+          : undefined;
+      if (failedDeliveryKind) {
+        logVerboseMessage(
+          `matrix: ${failedDeliveryKind} reply delivery failed room=${roomId} id=${messageId}; turn already adopted`,
+        );
+        return;
+      }
+      // Advance the per-agent watermark now that the reply succeeded (or no reply was needed).
+      // Only advance to the snapshot position — messages added during async processing remain
+      // visible for the next trigger.
+      if (isRoom && triggerSnapshot) {
+        roomHistoryTracker.consumeHistory(
+          _route.agentId,
+          roomId,
+          triggerSnapshot,
+          messageId,
+          threadRootId ? thread.threadId : undefined,
+        );
+      }
+      if (!hasFinalInboundReplyDispatch(dispatchResult)) {
+        return;
+      }
+      const finalCount = resolveInboundReplyDispatchCounts(dispatchResult).final;
       logVerboseMessage(
         `matrix: delivered ${finalCount} reply${finalCount === 1 ? "" : "ies"} to ${replyTarget}`,
       );
-      if (didSendReply) {
-        const previewText = bodyText.replace(/\s+/g, " ").slice(0, 160);
-        core.system.enqueueSystemEvent(`Matrix message from ${senderName}: ${previewText}`, {
-          sessionKey: route.sessionKey,
-          contextKey: `matrix:message:${roomId}:${messageId || "unknown"}`,
-        });
-      }
     } catch (err) {
+      const draftController = draftControllerRef;
+      if (draftController?.draftStream?.eventId()) {
+        // A Matrix-accepted preview is the only visible reply after an abort.
+        draftController.previewLifecycle.retainPreview();
+      }
       runtime.error?.(`matrix handler failed: ${String(err)}`);
+      throw err;
+    } finally {
+      // Stop the draft stream timer so partial drafts don't leak if the
+      // model run throws or times out mid-stream.
+      const draftStream = draftControllerRef?.draftStream;
+      if (draftStream) {
+        await draftStream.stop().catch(() => undefined);
+        await draftControllerRef?.previewLifecycle.cleanup();
+        await draftStream.cleanupPending();
+      }
     }
   };
+
+  const shouldAwaitDecryption = async (roomId: string, event: MatrixRawEvent): Promise<boolean> => {
+    const senderId = event.sender;
+    if (!senderId || event.unsigned?.redacted_because) {
+      return false;
+    }
+    const selfUserId = await client.getUserId();
+    if (senderId === selfUserId) {
+      return false;
+    }
+    if (await directTracker.isDirectMessage({ roomId, senderId, selfUserId })) {
+      // Preserve DM key recovery without sending a pairing reply for ciphertext.
+      return true;
+    }
+    const access = await resolveMatrixIngressAccess({
+      handler: handlerConfig,
+      roomId,
+      event,
+      eventTs: event.origin_server_ts ?? undefined,
+      senderId,
+      roomHistoryTracker,
+      params: {
+        content: event.content,
+        isDirectMessage: false,
+        locationPayload: null,
+        selfUserId,
+      },
+      isReactionEvent: false,
+      readStoreAllowFrom: handlerState.readStoreAllowFrom,
+      shouldSendPairingReply: handlerState.shouldSendPairingReply,
+      resolveLiveAccountAllowlists: handlerState.resolveLiveAccountAllowlists,
+    });
+    return access !== undefined;
+  };
+
+  return Object.assign(handleRoomMessage, { shouldAwaitDecryption });
 }

@@ -1,288 +1,151 @@
-import type { OpenClawConfig } from "../config/config.js";
-import { coerceSecretRef, hasConfiguredSecretInput } from "../config/types.secrets.js";
+/** Collects Gateway auth secret surfaces for secrets runtime preparation. */
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { createGatewayCredentialPlan } from "../gateway/credential-planner.js";
+import { GATEWAY_AUTH_SURFACE_PATHS } from "../gateway/secret-input-paths.js";
 import type { SecretDefaults } from "./runtime-shared.js";
 import { isRecord } from "./shared.js";
 
-const GATEWAY_TOKEN_ENV_KEYS = ["OPENCLAW_GATEWAY_TOKEN", "CLAWDBOT_GATEWAY_TOKEN"] as const;
-const GATEWAY_PASSWORD_ENV_KEYS = [
-  "OPENCLAW_GATEWAY_PASSWORD",
-  "CLAWDBOT_GATEWAY_PASSWORD",
-] as const;
+export { GATEWAY_AUTH_SURFACE_PATHS } from "../gateway/secret-input-paths.js";
 
-export const GATEWAY_AUTH_SURFACE_PATHS = [
-  "gateway.auth.token",
-  "gateway.auth.password",
-  "gateway.remote.token",
-  "gateway.remote.password",
-] as const;
+type GatewayAuthSurfacePath = (typeof GATEWAY_AUTH_SURFACE_PATHS)[number];
 
-export type GatewayAuthSurfacePath = (typeof GATEWAY_AUTH_SURFACE_PATHS)[number];
-
-export type GatewayAuthSurfaceState = {
-  path: GatewayAuthSurfacePath;
+/** Active/inactive decision for one gateway credential SecretRef surface. */
+type GatewayAuthSurfaceState = {
   active: boolean;
   reason: string;
   hasSecretRef: boolean;
 };
 
-export type GatewayAuthSurfaceStateMap = Record<GatewayAuthSurfacePath, GatewayAuthSurfaceState>;
+/** Complete state map keyed by every known gateway credential surface path. */
+type GatewayAuthSurfaceStateMap = Record<GatewayAuthSurfacePath, GatewayAuthSurfaceState>;
 
-function readNonEmptyEnv(env: NodeJS.ProcessEnv, names: readonly string[]): string | undefined {
-  for (const name of names) {
-    const raw = env[name];
-    if (typeof raw !== "string") {
-      continue;
-    }
-    const trimmed = raw.trim();
-    if (trimmed.length > 0) {
-      return trimmed;
-    }
-  }
-  return undefined;
+function unconfiguredGatewayAuthSurface(): GatewayAuthSurfaceState {
+  return { active: false, reason: "gateway configuration is not set.", hasSecretRef: false };
 }
 
-function formatAuthMode(mode: string | undefined): string {
-  return mode ?? "unset";
-}
-
-function describeRemoteConfiguredSurface(parts: {
-  remoteMode: boolean;
-  remoteUrlConfigured: boolean;
-  tailscaleRemoteExposure: boolean;
-}): string {
-  const reasons: string[] = [];
-  if (parts.remoteMode) {
-    reasons.push('gateway.mode is "remote"');
-  }
-  if (parts.remoteUrlConfigured) {
-    reasons.push("gateway.remote.url is configured");
-  }
-  if (parts.tailscaleRemoteExposure) {
-    reasons.push('gateway.tailscale.mode is "serve" or "funnel"');
-  }
-  return reasons.join("; ");
-}
-
-function createState(params: {
-  path: GatewayAuthSurfacePath;
-  active: boolean;
-  reason: string;
-  hasSecretRef: boolean;
-}): GatewayAuthSurfaceState {
-  return {
-    path: params.path,
-    active: params.active,
-    reason: params.reason,
-    hasSecretRef: params.hasSecretRef,
-  };
-}
-
+/** Evaluates which gateway credential SecretRefs can affect the effective auth plan. */
 export function evaluateGatewayAuthSurfaceStates(params: {
   config: OpenClawConfig;
   env: NodeJS.ProcessEnv;
   defaults?: SecretDefaults;
 }): GatewayAuthSurfaceStateMap {
-  const defaults = params.defaults ?? params.config.secrets?.defaults;
   const gateway = params.config.gateway as Record<string, unknown> | undefined;
   if (!isRecord(gateway)) {
     return {
-      "gateway.auth.token": createState({
-        path: "gateway.auth.token",
-        active: false,
-        reason: "gateway configuration is not set.",
-        hasSecretRef: false,
-      }),
-      "gateway.auth.password": createState({
-        path: "gateway.auth.password",
-        active: false,
-        reason: "gateway configuration is not set.",
-        hasSecretRef: false,
-      }),
-      "gateway.remote.token": createState({
-        path: "gateway.remote.token",
-        active: false,
-        reason: "gateway configuration is not set.",
-        hasSecretRef: false,
-      }),
-      "gateway.remote.password": createState({
-        path: "gateway.remote.password",
-        active: false,
-        reason: "gateway configuration is not set.",
-        hasSecretRef: false,
-      }),
+      "gateway.auth.token": unconfiguredGatewayAuthSurface(),
+      "gateway.auth.password": unconfiguredGatewayAuthSurface(),
+      "gateway.remote.token": unconfiguredGatewayAuthSurface(),
+      "gateway.remote.password": unconfiguredGatewayAuthSurface(),
     };
   }
   const auth = isRecord(gateway?.auth) ? gateway.auth : undefined;
   const remote = isRecord(gateway?.remote) ? gateway.remote : undefined;
-  const authMode = auth && typeof auth.mode === "string" ? auth.mode : undefined;
+  const plan = createGatewayCredentialPlan({
+    config: params.config,
+    env: params.env,
+    defaults: params.defaults,
+  });
 
-  const hasAuthTokenRef = coerceSecretRef(auth?.token, defaults) !== null;
-  const hasAuthPasswordRef = coerceSecretRef(auth?.password, defaults) !== null;
-  const hasRemoteTokenRef = coerceSecretRef(remote?.token, defaults) !== null;
-  const hasRemotePasswordRef = coerceSecretRef(remote?.password, defaults) !== null;
-
-  const envToken = readNonEmptyEnv(params.env, GATEWAY_TOKEN_ENV_KEYS);
-  const envPassword = readNonEmptyEnv(params.env, GATEWAY_PASSWORD_ENV_KEYS);
-  const localTokenConfigured = hasConfiguredSecretInput(auth?.token, defaults);
-  const localPasswordConfigured = hasConfiguredSecretInput(auth?.password, defaults);
-  const remoteTokenConfigured = hasConfiguredSecretInput(remote?.token, defaults);
-  const passwordSourceConfigured = Boolean(envPassword || localPasswordConfigured);
-
-  const localTokenCanWin =
-    authMode !== "password" && authMode !== "none" && authMode !== "trusted-proxy";
-  const localTokenSurfaceActive =
-    localTokenCanWin &&
-    !envToken &&
-    (authMode === "token" || (authMode === undefined && !passwordSourceConfigured));
-  const tokenCanWin = Boolean(envToken || localTokenConfigured || remoteTokenConfigured);
-  const passwordCanWin =
-    authMode === "password" ||
-    (authMode !== "token" && authMode !== "none" && authMode !== "trusted-proxy" && !tokenCanWin);
-
-  const remoteMode = gateway?.mode === "remote";
-  const remoteUrlConfigured = typeof remote?.url === "string" && remote.url.trim().length > 0;
-  const tailscale =
-    isRecord(gateway?.tailscale) && typeof gateway.tailscale.mode === "string"
-      ? gateway.tailscale
-      : undefined;
-  const tailscaleRemoteExposure = tailscale?.mode === "serve" || tailscale?.mode === "funnel";
-  const remoteEnabled = remote?.enabled !== false;
-  const remoteConfiguredSurface = remoteMode || remoteUrlConfigured || tailscaleRemoteExposure;
-  const remoteTokenFallbackActive = localTokenCanWin && !envToken && !localTokenConfigured;
-  const remoteTokenActive = remoteEnabled && (remoteConfiguredSurface || remoteTokenFallbackActive);
-  const remotePasswordFallbackActive = !envPassword && !localPasswordConfigured && passwordCanWin;
-  const remotePasswordActive =
-    remoteEnabled && (remoteConfiguredSurface || remotePasswordFallbackActive);
-
-  const authPasswordReason = (() => {
+  const localReason = (kind: "token" | "password") => {
     if (!auth) {
       return "gateway.auth is not configured.";
     }
-    if (passwordCanWin) {
-      return authMode === "password"
+    const password = kind === "password";
+    if (password && plan.localPasswordCanWin) {
+      return plan.authMode === "password"
         ? 'gateway.auth.mode is "password".'
-        : "no token source can win, so password auth can win.";
+        : "no local token source can win, so local password auth can win.";
     }
-    if (authMode === "token" || authMode === "none" || authMode === "trusted-proxy") {
-      return `gateway.auth.mode is "${authMode}".`;
+    if (
+      plan.authMode === "token" ||
+      plan.authMode === "none" ||
+      plan.authMode === "trusted-proxy" ||
+      (!password && plan.authMode === "password")
+    ) {
+      return `gateway.auth.mode is "${plan.authMode}".`;
     }
-    if (envToken) {
+    if (plan.envToken) {
       return "gateway token env var is configured.";
     }
-    if (localTokenConfigured) {
-      return "gateway.auth.token is configured.";
+    if (password) {
+      if (plan.localToken.configured) {
+        return "gateway.auth.token is configured.";
+      }
+      return "token auth can win.";
     }
-    if (remoteTokenConfigured) {
-      return "gateway.remote.token is configured.";
-    }
-    return "token auth can win.";
-  })();
-
-  const authTokenReason = (() => {
-    if (!auth) {
-      return "gateway.auth is not configured.";
-    }
-    if (authMode === "token") {
-      return envToken ? "gateway token env var is configured." : 'gateway.auth.mode is "token".';
-    }
-    if (authMode === "password" || authMode === "none" || authMode === "trusted-proxy") {
-      return `gateway.auth.mode is "${authMode}".`;
-    }
-    if (envToken) {
-      return "gateway token env var is configured.";
-    }
-    if (envPassword) {
+    if (plan.envPassword) {
       return "gateway password env var is configured.";
     }
-    if (localPasswordConfigured) {
+    if (plan.localPassword.configured) {
       return "gateway.auth.password is configured.";
     }
     return "token auth can win (mode is unset and no password source is configured).";
-  })();
+  };
+  const authPasswordReason = localReason("password");
+  const authTokenReason = localReason("token");
 
-  const remoteSurfaceReason = describeRemoteConfiguredSurface({
-    remoteMode,
-    remoteUrlConfigured,
-    tailscaleRemoteExposure,
-  });
+  const remoteSurfaceReason = [
+    plan.remoteMode && 'gateway.mode is "remote"',
+    plan.remoteUrlConfigured && "gateway.remote.url is configured",
+    plan.tailscaleRemoteExposure && 'gateway.tailscale.mode is "serve" or "funnel"',
+  ]
+    .filter(Boolean)
+    .join("; ");
 
-  const remoteTokenReason = (() => {
+  // Remote credentials can also be local fallbacks; preserve each winning-source diagnostic.
+  const remoteReason = (kind: "token" | "password") => {
     if (!remote) {
       return "gateway.remote is not configured.";
     }
-    if (!remoteEnabled) {
-      return "gateway.remote.enabled is false.";
-    }
-    if (remoteConfiguredSurface) {
+    if (plan.remoteConfiguredSurface) {
       return `remote surface is active: ${remoteSurfaceReason}.`;
     }
-    if (remoteTokenFallbackActive) {
-      return "local token auth can win and no env/auth token is configured.";
+    const token = kind === "token";
+    if (token ? plan.remoteTokenFallbackActive : plan.remotePasswordFallbackActive) {
+      return token
+        ? "local token auth can win and no env/auth token is configured."
+        : "password auth can win and no env/auth password is configured.";
     }
-    if (!localTokenCanWin) {
-      return `token auth cannot win with gateway.auth.mode="${formatAuthMode(authMode)}".`;
-    }
-    if (envToken) {
-      return "gateway token env var is configured.";
-    }
-    if (localTokenConfigured) {
-      return "gateway.auth.token is configured.";
-    }
-    return "remote token fallback is not active.";
-  })();
-
-  const remotePasswordReason = (() => {
-    if (!remote) {
-      return "gateway.remote is not configured.";
-    }
-    if (!remoteEnabled) {
-      return "gateway.remote.enabled is false.";
-    }
-    if (remoteConfiguredSurface) {
-      return `remote surface is active: ${remoteSurfaceReason}.`;
-    }
-    if (remotePasswordFallbackActive) {
-      return "password auth can win and no env/auth password is configured.";
-    }
-    if (!passwordCanWin) {
-      if (authMode === "token" || authMode === "none" || authMode === "trusted-proxy") {
-        return `password auth cannot win with gateway.auth.mode="${authMode}".`;
+    if (!(token ? plan.localTokenCanWin : plan.passwordCanWin)) {
+      if (
+        token ||
+        plan.authMode === "token" ||
+        plan.authMode === "none" ||
+        plan.authMode === "trusted-proxy"
+      ) {
+        return `${kind} auth cannot win with gateway.auth.mode="${plan.authMode ?? "unset"}".`;
       }
       return "a token source can win, so password auth cannot win.";
     }
-    if (envPassword) {
-      return "gateway password env var is configured.";
+    if (token ? plan.envToken : plan.envPassword) {
+      return `gateway ${kind} env var is configured.`;
     }
-    if (localPasswordConfigured) {
-      return "gateway.auth.password is configured.";
+    if ((token ? plan.localToken : plan.localPassword).configured) {
+      return `gateway.auth.${kind} is configured.`;
     }
-    return "remote password fallback is not active.";
-  })();
+    return `remote ${kind} fallback is not active.`;
+  };
 
   return {
-    "gateway.auth.token": createState({
-      path: "gateway.auth.token",
-      active: localTokenSurfaceActive,
+    "gateway.auth.token": {
+      active: plan.localTokenSurfaceActive,
       reason: authTokenReason,
-      hasSecretRef: hasAuthTokenRef,
-    }),
-    "gateway.auth.password": createState({
-      path: "gateway.auth.password",
-      active: passwordCanWin,
+      hasSecretRef: plan.localToken.hasSecretRef,
+    },
+    "gateway.auth.password": {
+      active: plan.localPasswordCanWin,
       reason: authPasswordReason,
-      hasSecretRef: hasAuthPasswordRef,
-    }),
-    "gateway.remote.token": createState({
-      path: "gateway.remote.token",
-      active: remoteTokenActive,
-      reason: remoteTokenReason,
-      hasSecretRef: hasRemoteTokenRef,
-    }),
-    "gateway.remote.password": createState({
-      path: "gateway.remote.password",
-      active: remotePasswordActive,
-      reason: remotePasswordReason,
-      hasSecretRef: hasRemotePasswordRef,
-    }),
+      hasSecretRef: plan.localPassword.hasSecretRef,
+    },
+    "gateway.remote.token": {
+      active: plan.remoteTokenActive,
+      reason: remoteReason("token"),
+      hasSecretRef: plan.remoteToken.hasSecretRef,
+    },
+    "gateway.remote.password": {
+      active: plan.remotePasswordActive,
+      reason: remoteReason("password"),
+      hasSecretRef: plan.remotePassword.hasSecretRef,
+    },
   };
 }

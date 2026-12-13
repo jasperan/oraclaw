@@ -1,11 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import process from "node:process";
 
-export type ChildProcessBridgeOptions = {
-  signals?: NodeJS.Signals[];
-  onSignal?: (signal: NodeJS.Signals) => void;
-};
-
 const defaultSignals: NodeJS.Signals[] =
   process.platform === "win32"
     ? ["SIGTERM", "SIGINT", "SIGBREAK"]
@@ -13,24 +8,24 @@ const defaultSignals: NodeJS.Signals[] =
 
 export function attachChildProcessBridge(
   child: ChildProcess,
-  { signals = defaultSignals, onSignal }: ChildProcessBridgeOptions = {},
+  onSignal?: (signal: NodeJS.Signals) => void,
 ): { detach: () => void } {
   const listeners = new Map<NodeJS.Signals, () => void>();
-  for (const signal of signals) {
+  let childExited = false;
+  for (const signal of defaultSignals) {
     const listener = (): void => {
+      if (childExited) {
+        return;
+      }
       onSignal?.(signal);
       try {
         child.kill(signal);
-      } catch {
-        // ignore
-      }
+      } catch {}
     };
     try {
       process.on(signal, listener);
       listeners.set(signal, listener);
-    } catch {
-      // Unsupported signal on this platform.
-    }
+    } catch {}
   }
 
   const detach = (): void => {
@@ -40,8 +35,10 @@ export function attachChildProcessBridge(
     listeners.clear();
   };
 
-  child.once("exit", detach);
-  child.once("error", detach);
+  child.once("exit", () => {
+    childExited = true;
+  });
+  child.once("close", detach);
 
   return { detach };
 }

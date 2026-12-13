@@ -1,0 +1,121 @@
+title: Blank stops and provider failures in model fallback
+
+scenario:
+  id: mixed-reasoning-blank-model-fallback
+  surface: runtime
+  coverage:
+    primary:
+      - agent-runtime.failure-recovery-empty-response-recovery
+      - channels.qa-channel-final-reply
+    secondary:
+      - agent-runtime.failure-recovery-retry-policy
+  objective: Distinguish a normally completed blank reply from a failed provider response.
+  successCriteria:
+    - A reasoning item followed by a whitespace-only final retries on the primary, then reports no answer without calling the backup.
+    - A failed provider response reaches the backup, whose answer is delivered exactly once.
+  docsRefs:
+    - docs/concepts/model-failover.md
+    - docs/channels/qa-channel.md
+  codeRefs:
+    - extensions/qa-lab/src/providers/mock-openai/server.ts
+    - src/agents/embedded-agent-runner/run/terminal-resolution.ts
+    - src/agents/model-fallback-runner.ts
+  execution:
+    kind: flow
+    providerMode: mock-openai
+    retryCount: 0
+    summary: Check the model requests and channel outcome for a blank stop and a provider failure.
+    config:
+      promptPrefix: "Mixed reasoning blank fallback QA check: "
+      backupReply: MODEL-FALLBACK-VISIBLE-OK
+
+flow:
+  steps:
+    - name: keeps blank recovery on the primary and delivers the backup after a provider failure
+      actions:
+        - call: waitForGatewayHealthy
+          args:
+            - ref: env
+            - 60000
+        - call: reset
+        - set: primary
+          value:
+            expr: splitModelRef(env.primaryModel).model
+        - set: backup
+          value:
+            expr: splitModelRef(env.alternateModel).model
+        - assert:
+            expr: primary !== backup
+            message: this scenario requires distinct models
+        - set: traces
+          value:
+            expr: "[]"
+        - forEach:
+            items: [blank stop, provider failure]
+            item: trigger
+            actions:
+              - set: prompt
+                value:
+                  expr: config.promptPrefix + trigger
+              - set: cursor
+                value:
+                  expr: "(await fetchJson(`${env.mock.baseUrl}/debug/request-cursor`)).cursor"
+              - set: start
+                value:
+                  expr: state.getSnapshot().messages.length
+              - call: startAgentRun
+                saveAs: started
+                args:
+                  - ref: env
+                  - sessionKey:
+                      expr: "`agent:qa:mixed-reasoning-blank:${randomUUID()}`"
+                    message:
+                      ref: prompt
+              - call: env.gateway.call
+                saveAs: waited
+                args:
+                  - agent.wait
+                  - runId:
+                      ref: started.runId
+                    timeoutMs: 45000
+                  - timeoutMs: 50000
+              - set: requests
+                value:
+                  expr: "(await fetchJson(`${env.mock.baseUrl}/debug/requests?after=${cursor}`)).filter(r => r.allInputText.includes(prompt))"
+              - set: models
+                value:
+                  expr: requests.map(r => r.model)
+              - assert:
+                  expr: requests.every(r => !r.plannedToolName)
+                  message: neither turn should call a tool
+              - if:
+                  expr: "trigger === 'blank stop'"
+                  then:
+                    - assert:
+                        expr: "waited.status === 'error' && /no answer was returned/i.test(waited.error) && requests.length === 3 && requests.every(r => r.model === primary && r.outcome === 'success')"
+                        message:
+                          expr: "`expected bounded primary retries and a no-answer error, got ${models} / ${JSON.stringify(waited)}`"
+                  else:
+                    - assert:
+                        expr: "waited.status === 'ok' && requests.length >= 2 && requests.slice(0, -1).every(r => r.model === primary && r.errorCode === 'response_failed_no_details') && requests.at(-1).model === backup && requests.at(-1).outcome === 'success'"
+                        message:
+                          expr: "`expected failed primary requests then one successful backup, got ${models} / ${JSON.stringify(waited)}`"
+                    - call: waitForCondition
+                      args:
+                        - lambda:
+                            expr: state.getSnapshot().messages.slice(start).some(m => m.direction === 'outbound' && m.conversation.id === 'qa-operator' && m.text === config.backupReply)
+                        - 30000
+                        - 100
+                    - call: sleep
+                      args: [300]
+                    - set: replies
+                      value:
+                        expr: state.getSnapshot().messages.slice(start).filter(m => m.direction === 'outbound' && m.conversation.id === 'qa-operator').map(m => m.text)
+                    - assert:
+                        expr: replies.length === 1 && replies[0] === config.backupReply
+                        message:
+                          expr: "`expected exactly one backup reply, got ${JSON.stringify(replies)}`"
+              - set: traces
+                value:
+                  expr: "[...traces, { trigger, models, status: waited.status }]"
+      detailsExpr: JSON.stringify(traces)

@@ -1,6 +1,6 @@
 ---
 name: things-mac
-description: Manage Things 3 via the `things` CLI on macOS (add/update projects+todos via URL scheme; read/search/list from the local Things database). Use when a user asks OpenClaw to add a task to Things, list inbox/today/upcoming, search tasks, or inspect projects/areas/tags.
+description: "Add, update, list, search, or inspect Things 3 todos, inbox, today, projects, areas, and tags on macOS."
 homepage: https://github.com/ossianhempel/things3-cli
 metadata:
   {
@@ -72,13 +72,13 @@ Examples: modify a todo (needs auth token)
 - Notes append/prepend: `things update --id <UUID> --auth-token <TOKEN> --append-notes "..."` / `--prepend-notes "..."`
 - Move lists: `things update --id <UUID> --auth-token <TOKEN> --list "Travel" --heading "Before"`
 - Tags replace/add: `things update --id <UUID> --auth-token <TOKEN> --tags "a,b"` / `things update --id <UUID> --auth-token <TOKEN> --add-tags "a,b"`
-- Complete/cancel (soft-delete-ish): `things update --id <UUID> --auth-token <TOKEN> --completed` / `--canceled`
+- Complete or cancel (status change, not deletion): `things update --id <UUID> --auth-token <TOKEN> --completed` / `--canceled`
 - Safe preview: `things --dry-run update --id <UUID> --auth-token <TOKEN> --completed`
 
 Delete a todo?
 
-- Not supported by `things3-cli` right now (no “delete/move-to-trash” write command; `things trash` is read-only listing).
-- Options: use Things UI to delete/trash, or mark as `--completed` / `--canceled` via `things update`.
+- Not supported by `things3-cli` right now (no "delete/move-to-trash" write command; `things trash` is read-only listing).
+- Use the Things UI to delete or trash the todo. Do not mark it completed or canceled as a substitute.
 
 Notes
 

@@ -1,185 +1,349 @@
-import { describe, expect, it, vi } from "vitest";
+import { PassThrough } from "node:stream";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
-import type { RuntimeEnv } from "../runtime.js";
+import type { SkillInstallOption } from "../skills/discovery/status.types.js";
+import { withMockedPlatform } from "../test-utils/vitest-spies.js";
+import { createClackPrompter } from "../wizard/clack-prompter.js";
+import { runWizardWithPromptNavigation } from "../wizard/navigation-prompter.js";
 import type { WizardPrompter } from "../wizard/prompts.js";
+import { makePrompter, makeRuntime } from "./setup/__tests__/test-utils.js";
 
-// Module under test imports these at module scope.
-vi.mock("../agents/skills-status.js", () => ({
+const mocks = vi.hoisted(() => ({
   buildWorkspaceSkillStatus: vi.fn(),
-}));
-vi.mock("../agents/skills-install.js", () => ({
   installSkill: vi.fn(),
+  resolveInstallerKindReadiness: vi.fn(),
+  detectBinary: vi.fn(),
+  isContainerEnvironment: vi.fn(),
+  resolveBrewExecutable: vi.fn(),
+}));
+
+vi.mock("../skills/discovery/status.js", () => ({
+  buildWorkspaceSkillStatus: mocks.buildWorkspaceSkillStatus,
+}));
+vi.mock("../skills/lifecycle/install.js", () => ({
+  installSkill: mocks.installSkill,
+  resolveInstallerKindReadiness: mocks.resolveInstallerKindReadiness,
+  MIN_AUTO_GO_VERSION: "1.21",
+}));
+vi.mock("../infra/container-environment.js", () => ({
+  isContainerEnvironment: mocks.isContainerEnvironment,
+}));
+vi.mock("../infra/brew.js", () => ({
+  resolveBrewExecutable: mocks.resolveBrewExecutable,
 }));
 vi.mock("./onboard-helpers.js", () => ({
-  detectBinary: vi.fn(),
-  resolveNodeManagerOptions: vi.fn(() => [
-    { value: "npm", label: "npm" },
-    { value: "pnpm", label: "pnpm" },
-    { value: "bun", label: "bun" },
-  ]),
+  detectBinary: mocks.detectBinary,
 }));
 
-import { installSkill } from "../agents/skills-install.js";
-import { buildWorkspaceSkillStatus } from "../agents/skills-status.js";
-import { detectBinary } from "./onboard-helpers.js";
 import { setupSkills } from "./onboard-skills.js";
 
 function createBundledSkill(params: {
   name: string;
-  description: string;
-  bins: string[];
-  os?: string[];
-  installLabel: string;
-}): {
-  name: string;
-  description: string;
-  source: string;
-  bundled: boolean;
-  filePath: string;
-  baseDir: string;
-  skillKey: string;
-  always: boolean;
-  disabled: boolean;
-  blockedByAllowlist: boolean;
-  eligible: boolean;
-  requirements: {
-    bins: string[];
-    anyBins: string[];
-    env: string[];
-    config: string[];
-    os: string[];
-  };
-  missing: { bins: string[]; anyBins: string[]; env: string[]; config: string[]; os: string[] };
-  configChecks: [];
-  install: Array<{ id: string; kind: string; label: string; bins: string[] }>;
-} {
+  description?: string;
+  bins?: string[];
+  installLabel?: string;
+  installKind?: SkillInstallOption["kind"];
+}) {
+  const bins = params.bins ?? [params.name];
   return {
     name: params.name,
-    description: params.description,
+    description: params.description ?? params.name,
     source: "openclaw-bundled",
     bundled: true,
-    filePath: `/tmp/skills/${params.name}`,
-    baseDir: `/tmp/skills/${params.name}`,
-    skillKey: params.name,
-    always: false,
     disabled: false,
     blockedByAllowlist: false,
     eligible: false,
-    requirements: { bins: params.bins, anyBins: [], env: [], config: [], os: params.os ?? [] },
-    missing: { bins: params.bins, anyBins: [], env: [], config: [], os: params.os ?? [] },
-    configChecks: [],
-    install: [{ id: "brew", kind: "brew", label: params.installLabel, bins: params.bins }],
+    missing: { bins, os: [] },
+    install: [
+      {
+        id: params.installKind ?? "brew",
+        kind: params.installKind ?? "brew",
+        label: params.installLabel ?? `Install ${params.name}`,
+        bins,
+      },
+    ],
+  };
+}
+
+function createNodeSkill() {
+  return createBundledSkill({ name: "node-helper", installKind: "node" });
+}
+
+const createBrewSkill = () => createBundledSkill({ name: "video-frames", bins: ["ffmpeg"] });
+
+function createWorkspaceSkill(
+  params: Parameters<typeof createBundledSkill>[0],
+): ReturnType<typeof createBundledSkill> {
+  return {
+    ...createBundledSkill(params),
+    source: "openclaw-workspace",
+    bundled: false,
   };
 }
 
 function mockMissingBrewStatus(skills: Array<ReturnType<typeof createBundledSkill>>): void {
-  vi.mocked(detectBinary).mockResolvedValue(false);
-  vi.mocked(installSkill).mockResolvedValue({
+  mocks.detectBinary.mockResolvedValue(false);
+  mocks.resolveBrewExecutable.mockReturnValue(undefined);
+  mocks.installSkill.mockResolvedValue({
     ok: true,
     message: "Installed",
     stdout: "",
     stderr: "",
     code: 0,
   });
-  vi.mocked(buildWorkspaceSkillStatus).mockReturnValue({
+  mocks.buildWorkspaceSkillStatus.mockReturnValue({
     workspaceDir: "/tmp/ws",
     managedSkillsDir: "/tmp/managed",
     skills,
   } as never);
 }
 
-function createPrompter(params: {
-  configure?: boolean;
-  showBrewInstall?: boolean;
-  multiselect?: string[];
-}): { prompter: WizardPrompter; notes: Array<{ title?: string; message: string }> } {
+function createPrompter(params: { multiselect?: string[] }) {
   const notes: Array<{ title?: string; message: string }> = [];
 
-  const confirmAnswers: boolean[] = [];
-  confirmAnswers.push(params.configure ?? true);
-
-  const prompter: WizardPrompter = {
-    intro: vi.fn(async () => {}),
-    outro: vi.fn(async () => {}),
+  const prompter: WizardPrompter = makePrompter({
     note: vi.fn(async (message: string, title?: string) => {
       notes.push({ title, message });
     }),
-    select: vi.fn(async () => "npm") as unknown as WizardPrompter["select"],
     multiselect: vi.fn(
       async () => params.multiselect ?? ["__skip__"],
     ) as unknown as WizardPrompter["multiselect"],
-    text: vi.fn(async () => ""),
-    confirm: vi.fn(async ({ message }) => {
-      if (message === "Show Homebrew install command?") {
-        return params.showBrewInstall ?? false;
-      }
-      return confirmAnswers.shift() ?? false;
-    }),
-    progress: vi.fn(() => ({ update: vi.fn(), stop: vi.fn() })),
-  };
-
-  return { prompter, notes };
-}
-
-const runtime: RuntimeEnv = {
-  log: vi.fn(),
-  error: vi.fn(),
-  exit: ((code: number) => {
-    throw new Error(`unexpected exit ${code}`);
-  }) as RuntimeEnv["exit"],
-};
-
-describe("setupSkills", () => {
-  it("does not recommend Homebrew when user skips installing brew-backed deps", async () => {
-    if (process.platform === "win32") {
-      return;
-    }
-
-    mockMissingBrewStatus([
-      createBundledSkill({
-        name: "apple-reminders",
-        description: "macOS-only",
-        bins: ["remindctl"],
-        os: ["darwin"],
-        installLabel: "Install remindctl (brew)",
-      }),
-      createBundledSkill({
-        name: "video-frames",
-        description: "ffmpeg",
-        bins: ["ffmpeg"],
-        installLabel: "Install ffmpeg (brew)",
-      }),
-    ]);
-
-    const { prompter, notes } = createPrompter({ multiselect: ["__skip__"] });
-    await setupSkills({} as OpenClawConfig, "/tmp/ws", runtime, prompter);
-
-    // OS-mismatched skill should be counted as unsupported, not installable/missing.
-    const status = notes.find((n) => n.title === "Skills status")?.message ?? "";
-    expect(status).toContain("Unsupported on this OS: 1");
-
-    const brewNote = notes.find((n) => n.title === "Homebrew recommended");
-    expect(brewNote).toBeUndefined();
   });
 
-  it("recommends Homebrew when user selects a brew-backed install and brew is missing", async () => {
-    if (process.platform === "win32") {
-      return;
-    }
+  return {
+    prompter,
+    notes,
+    choices: () => vi.mocked(prompter.multiselect).mock.calls[0]?.[0].options ?? [],
+    run: (config: OpenClawConfig = {}, options?: Parameters<typeof setupSkills>[4]) =>
+      setupSkills(config, "/tmp/ws", runtime, prompter, options),
+  };
+}
 
+const runtime = makeRuntime();
+
+const supportsHomebrewPrompt = process.platform === "darwin" || process.platform === "linux";
+
+describe("setupSkills", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.isContainerEnvironment.mockReset();
+    mocks.resolveBrewExecutable.mockReset();
+    mocks.resolveInstallerKindReadiness.mockReset();
+    mocks.resolveInstallerKindReadiness.mockResolvedValue({ ready: true });
+  });
+
+  it("bounds skill hints and install failures through the onboarding flow", async () => {
+    const hintPrefix = "x".repeat(88);
+    const failurePrefix = "y".repeat(138);
     mockMissingBrewStatus([
       createBundledSkill({
-        name: "video-frames",
-        description: "ffmpeg",
-        bins: ["ffmpeg"],
-        installLabel: "Install ffmpeg (brew)",
+        name: "node-helper",
+        description: `${hintPrefix}🚀tail`,
+        bins: ["node-helper"],
+        installLabel: "",
+        installKind: "node",
       }),
     ]);
+    mocks.installSkill.mockResolvedValueOnce({
+      ok: false,
+      message: `Install failed: ${failurePrefix}🚀tail`,
+      stdout: "",
+      stderr: "",
+      code: 1,
+    });
+    const stop = vi.fn();
+    const { prompter, run, choices } = createPrompter({ multiselect: ["node-helper"] });
+    vi.mocked(prompter.progress).mockReturnValue({ update: vi.fn(), stop });
+    await run();
+    expect(choices().find((option) => option.value === "node-helper")?.hint).toBe(`${hintPrefix}…`);
+    expect(stop).toHaveBeenCalledWith(expect.stringContaining(`${failurePrefix}…`));
+  });
 
-    const { prompter, notes } = createPrompter({ multiselect: ["video-frames"] });
-    await setupSkills({} as OpenClawConfig, "/tmp/ws", runtime, prompter);
+  it.each([undefined, "/home/linuxbrew/.linuxbrew/bin/brew"])(
+    "offers container brew installs only when brew resolves (%s)",
+    async (brew) => {
+      await withMockedPlatform("linux", async () => {
+        mockMissingBrewStatus([createBrewSkill()]);
+        mocks.isContainerEnvironment.mockReturnValue(true);
+        mocks.resolveBrewExecutable.mockReturnValue(brew);
+        const { prompter, notes, run } = createPrompter({ multiselect: ["video-frames"] });
+        await run();
+        if (brew) {
+          expect(prompter.multiselect).toHaveBeenCalled();
+          expect(mocks.installSkill).toHaveBeenCalledWith(
+            expect.objectContaining({ skillName: "video-frames", installId: "brew" }),
+          );
+          expect(notes.find((n) => n.title === "Container skill installs")).toBeUndefined();
+        } else {
+          expect(prompter.multiselect).not.toHaveBeenCalled();
+          expect(mocks.installSkill).not.toHaveBeenCalled();
+          expect(notes.find((n) => n.title === "Container skill installs")).toBeDefined();
+          expect(notes.some((n) => n.message.includes("No missing skill dependencies"))).toBe(
+            false,
+          );
+        }
+        expect(notes.find((n) => n.title === "Homebrew recommended")).toBeUndefined();
+      });
+    },
+  );
 
+  it.each(["__skip__", "nano-pdf"])(
+    "offers only bundled recipes and checks prerequisites after selection (%s)",
+    async (selected) => {
+      await withMockedPlatform("linux", async () => {
+        mockMissingBrewStatus([
+          createWorkspaceSkill({ name: "repo-helper", installKind: "node" }),
+          createNodeSkill(),
+          createBundledSkill({ name: "nano-pdf", installKind: "uv" }),
+        ]);
+        mocks.resolveInstallerKindReadiness.mockImplementation(async (kind: string) =>
+          kind === "uv" ? { ready: false, reason: "uv" } : { ready: true },
+        );
+        const { prompter, notes, run, choices } = createPrompter({ multiselect: [selected] });
+        await run();
+        expect(choices().map(({ value }) => value)).toEqual(
+          expect.arrayContaining(["__skip__", "node-helper", "nano-pdf"]),
+        );
+        expect(choices().map(({ value }) => value)).not.toContain("repo-helper");
+        expect(mocks.installSkill).not.toHaveBeenCalled();
+        expect(notes.find((note) => note.title === "Homebrew recommended")).toBeUndefined();
+        if (selected === "__skip__") {
+          expect(mocks.resolveInstallerKindReadiness).not.toHaveBeenCalled();
+          expect(notes.find((note) => note.title === "Manual skill prerequisites")).toBeUndefined();
+          return;
+        }
+        expect(mocks.resolveInstallerKindReadiness.mock.calls).toEqual([["uv"]]);
+        expect(mocks.resolveInstallerKindReadiness.mock.invocationCallOrder[0]).toBeGreaterThan(
+          vi.mocked(prompter.multiselect).mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+        );
+        expect(
+          notes.find((note) => note.title === "Manual skill prerequisites")?.message,
+        ).toContain("uv: nano-pdf");
+        const manualNoteCall = vi
+          .mocked(prompter.note)
+          .mock.calls.findIndex(([, title]) => title === "Manual skill prerequisites");
+        expect(vi.mocked(prompter.note).mock.invocationCallOrder[manualNoteCall]).toBeGreaterThan(
+          vi.mocked(prompter.multiselect).mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+        );
+      });
+    },
+  );
+
+  it.each([
+    ["Enter skips", [{ name: "return" }], []],
+    [
+      "picking a dependency installs it",
+      [{ name: "down" }, { name: "space" }, { name: "return" }],
+      ["node-helper"],
+    ],
+  ] as const)("onboarding's real prompt: %s", async (_case, keys, installed) => {
+    mockMissingBrewStatus([createNodeSkill()]);
+    const output = new PassThrough();
+    let sent = false;
+    output.on("data", (chunk: Buffer) => {
+      if (sent || !chunk.toString().includes("Skip for now")) {
+        return;
+      }
+      sent = true;
+      // Ctrl-C last: a prompt still open after Enter cancels instead of hanging.
+      setImmediate(() => {
+        for (const key of [...keys, { name: "c", ctrl: true, sequence: "\x03" }]) {
+          process.stdin.emit("keypress", key.name === "space" ? " " : undefined, key);
+        }
+      });
+    });
+    await runWizardWithPromptNavigation(
+      createClackPrompter(output as unknown as NodeJS.WriteStream),
+      async (prompter) => void (await setupSkills({}, "/tmp/ws", runtime, prompter)),
+    );
+    expect(mocks.installSkill.mock.calls.map(([call]) => call.skillName)).toEqual(installed);
+  });
+
+  it.each([
+    [undefined, undefined, "npm"],
+    ["yarn", undefined, "yarn"],
+  ] as const)(
+    "installs only selected dependencies using %s/%s => %s",
+    async (saved, requested, expected) => {
+      mockMissingBrewStatus([
+        createNodeSkill(),
+        createBundledSkill({ name: "other-helper", installKind: "node" }),
+      ]);
+      const beforePersistentEffect = vi.fn(async () => {});
+      const { run } = createPrompter({ multiselect: ["__skip__", "node-helper"] });
+      const next = await run(
+        { skills: { install: { nodeManager: saved } } },
+        { nodeManager: requested, beforePersistentEffect },
+      );
+      expect(beforePersistentEffect).toHaveBeenCalledOnce();
+      expect(beforePersistentEffect.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.installSkill.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+      );
+      expect(mocks.installSkill).toHaveBeenCalledTimes(1);
+      expect(next.skills?.install?.nodeManager).toBe(expected);
+      expect(mocks.installSkill.mock.calls[0]?.[0]).toMatchObject({
+        skillName: "node-helper",
+        installId: "node",
+        config: { skills: { install: { nodeManager: expected } } },
+      });
+    },
+  );
+
+  it("does not run brew-backed installs when brew is missing", async () => {
+    if (!supportsHomebrewPrompt) {
+      return;
+    }
+    mockMissingBrewStatus([createBrewSkill()]);
+    mocks.resolveInstallerKindReadiness.mockResolvedValue({ ready: false, reason: "brew" });
+    const { notes, run } = createPrompter({ multiselect: ["video-frames"] });
+    await run();
     const brewNote = notes.find((n) => n.title === "Homebrew recommended");
-    expect(brewNote).toBeDefined();
+    expect(brewNote?.title).toBe("Homebrew recommended");
+    expect(mocks.installSkill).not.toHaveBeenCalled();
+    const manualNote = notes.find((n) => n.title === "Manual skill prerequisites");
+    expect(manualNote?.message).toContain("Homebrew: video-frames");
+  });
+
+  it("groups Go prerequisite skips discovered after policy approval", async () => {
+    await withMockedPlatform("linux", async () => {
+      mockMissingBrewStatus([
+        createBundledSkill({
+          name: "blogwatcher",
+          installKind: "go",
+        }),
+      ]);
+      mocks.installSkill.mockResolvedValueOnce({
+        ok: false,
+        message:
+          "Install failed (exit 1): go: blogwatcher requires go >= 1.24 (running go 1.22; GOTOOLCHAIN=local)",
+        stdout: "",
+        stderr: "",
+        code: null,
+        skipReason: "go",
+      });
+      const { notes, run } = createPrompter({ multiselect: ["blogwatcher"] });
+      await run();
+
+      expect(mocks.installSkill).toHaveBeenCalledTimes(1);
+      const manualNote = notes.find((n) => n.title === "Manual skill prerequisites");
+      expect(manualNote?.message).toContain("Go toolchain (1.21+): blogwatcher");
+      expect(manualNote?.message).toContain(
+        "blogwatcher: go: blogwatcher requires go >= 1.24 (running go 1.22; GOTOOLCHAIN=local)",
+      );
+      expect(runtime.log).not.toHaveBeenCalledWith(expect.stringContaining("Docs:"));
+    });
+  });
+
+  it("displays a clear empty state note when all skill dependencies are ready", async () => {
+    mockMissingBrewStatus([]);
+
+    const { prompter, notes, run } = createPrompter({});
+    await run();
+
+    expect(prompter.multiselect).not.toHaveBeenCalled();
+    const emptyStateNote = notes.find((n) => n.title === "All skills ready");
+    expect(emptyStateNote?.message).toContain("No missing skill dependencies to install");
+    expect(emptyStateNote?.message).toContain("openclaw skills list --verbose");
+    expect(emptyStateNote?.message).toContain("openclaw skills check");
   });
 });

@@ -1,12 +1,12 @@
 ---
 name: openai-whisper
-description: Local speech-to-text with the Whisper CLI (no API key).
+description: "Local speech-to-text with the Whisper CLI (no API key)."
 homepage: https://openai.com/research/whisper
 metadata:
   {
     "openclaw":
       {
-        "emoji": "🎙️",
+        "emoji": "🎤",
         "requires": { "bins": ["whisper"] },
         "install":
           [
@@ -29,7 +29,7 @@ Use `whisper` to transcribe audio locally.
 Quick start
 
 - `whisper /path/audio.mp3 --model medium --output_format txt --output_dir .`
-- `whisper /path/audio.m4a --task translate --output_format srt`
+- `whisper /path/audio.m4a --model medium --task translate --output_format srt`
 
 Notes
 

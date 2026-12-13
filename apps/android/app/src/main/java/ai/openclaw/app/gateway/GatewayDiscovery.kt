@@ -3,21 +3,16 @@ package ai.openclaw.app.gateway
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.DnsResolver
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import android.os.CancellationSignal
 import android.util.Log
-import java.io.IOException
-import java.net.InetSocketAddress
-import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executor
-import java.util.concurrent.Executors
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,205 +26,367 @@ import org.xbill.DNS.ExtendedResolver
 import org.xbill.DNS.Message
 import org.xbill.DNS.Name
 import org.xbill.DNS.PTRRecord
-import org.xbill.DNS.Record
 import org.xbill.DNS.Rcode
+import org.xbill.DNS.Record
 import org.xbill.DNS.Resolver
 import org.xbill.DNS.SRVRecord
 import org.xbill.DNS.Section
 import org.xbill.DNS.SimpleResolver
-import org.xbill.DNS.TextParseException
 import org.xbill.DNS.TXTRecord
+import org.xbill.DNS.TextParseException
 import org.xbill.DNS.Type
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+private fun createDnsResolver(context: Context): DnsResolver =
+  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+    createContextDnsResolver(context)
+  } else {
+    createLegacyDnsResolver()
+  }
+
+@RequiresApi(Build.VERSION_CODES.CINNAMON_BUN)
+private fun createContextDnsResolver(context: Context): DnsResolver = DnsResolver(context, null)
+
 @Suppress("DEPRECATION")
+private fun createLegacyDnsResolver(): DnsResolver = DnsResolver.getInstance()
+
+/**
+ * Watches local DNS-SD and optional wide-area DNS-SD for reachable OpenClaw gateways.
+ */
 class GatewayDiscovery(
   context: Context,
   private val scope: CoroutineScope,
+  startActive: Boolean = true,
 ) {
   private val nsd = context.getSystemService(NsdManager::class.java)
   private val connectivity = context.getSystemService(ConnectivityManager::class.java)
-  private val dns = DnsResolver.getInstance()
+  private val dns = createDnsResolver(context)
   private val serviceType = "_openclaw-gw._tcp."
   private val wideAreaDomain = System.getenv("OPENCLAW_WIDE_AREA_DOMAIN")
   private val logTag = "OpenClaw/GatewayDiscovery"
 
-  private val localById = ConcurrentHashMap<String, GatewayEndpoint>()
-  private val unicastById = ConcurrentHashMap<String, GatewayEndpoint>()
+  private val discoveryLock = Any()
+  private val localById = mutableMapOf<String, GatewayEndpoint>()
+  private val unicastById = mutableMapOf<String, GatewayEndpoint>()
   private val _gateways = MutableStateFlow<List<GatewayEndpoint>>(emptyList())
+
+  /** Current discovered gateway list, merged from local DNS-SD and optional wide-area DNS-SD. */
   val gateways: StateFlow<List<GatewayEndpoint>> = _gateways.asStateFlow()
 
-  private val _statusText = MutableStateFlow("Searching…")
-  val statusText: StateFlow<String> = _statusText.asStateFlow()
-
-  private var unicastJob: Job? = null
   private val dnsExecutor: Executor = Executors.newCachedThreadPool()
+  private val serviceInfoExecutor = context.mainExecutor
+  private val availableNetworks = ConcurrentHashMap.newKeySet<Network>()
+  private val serviceInfoCallbacks = mutableMapOf<String, Any>()
 
-  @Volatile private var lastWideAreaRcode: Int? = null
-  @Volatile private var lastWideAreaCount: Int = 0
+  // Legacy NSD callbacks share one handler and one resolve slot, which only a terminal callback releases.
+  private val legacyResolutions = ArrayDeque<LegacyResolution>()
 
-  private val discoveryListener =
+  private val networkCallback =
+    object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        availableNetworks.add(network)
+      }
+
+      override fun onLost(network: Network) {
+        availableNetworks.remove(network)
+      }
+    }
+
+  private var discoveryListener: NsdManager.DiscoveryListener? = null
+
+  private fun newDiscoveryListener(): NsdManager.DiscoveryListener =
     object : NsdManager.DiscoveryListener {
-      override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
-      override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+      override fun onStartDiscoveryFailed(
+        serviceType: String,
+        errorCode: Int,
+      ) {
+        synchronized(discoveryLock) {
+          if (discoveryListener === this) discoveryListener = null
+        }
+      }
+
+      override fun onStopDiscoveryFailed(
+        serviceType: String,
+        errorCode: Int,
+      ) {}
+
       override fun onDiscoveryStarted(serviceType: String) {}
+
       override fun onDiscoveryStopped(serviceType: String) {}
 
       override fun onServiceFound(serviceInfo: NsdServiceInfo) {
         if (serviceInfo.serviceType != this@GatewayDiscovery.serviceType) return
-        resolve(serviceInfo)
+        updateDiscovery {
+          if (discoveryListener === this) resolve(serviceInfo)
+        }
       }
 
-      override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-        val serviceName = BonjourEscapes.decode(serviceInfo.serviceName)
-        val id = stableId(serviceName, "local.")
-        localById.remove(id)
-        publish()
-      }
+      override fun onServiceLost(serviceInfo: NsdServiceInfo) =
+        updateDiscovery {
+          if (discoveryListener !== this) return@updateDiscovery
+          val serviceName = BonjourEscapes.decode(serviceInfo.serviceName)
+          val id = stableId(serviceName, "local.")
+          localById.remove(id)
+          unregisterServiceInfoCallback(id)
+        }
     }
 
   init {
-    startLocalDiscovery()
+    startNetworkTracking()
+    setActive(startActive)
     if (!wideAreaDomain.isNullOrBlank()) {
       startUnicastDiscovery(wideAreaDomain)
     }
   }
 
-  private fun startLocalDiscovery() {
+  private fun startNetworkTracking() {
+    val cm = connectivity ?: return
+    cm.activeNetwork?.let(availableNetworks::add)
     try {
-      nsd.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+      // Track app-visible networks, including VPNs, so wide-area DNS can prefer split-DNS
+      // answers even when Android's active network is not the VPN.
+      cm.registerNetworkCallback(gatewayNetworkRequest(), networkCallback)
     } catch (_: Throwable) {
       // ignore (best-effort)
     }
   }
 
-  private fun stopLocalDiscovery() {
-    try {
-      nsd.stopServiceDiscovery(discoveryListener)
-    } catch (_: Throwable) {
-      // ignore (best-effort)
+  fun setActive(active: Boolean) {
+    synchronized(discoveryLock) {
+      if (active) {
+        if (discoveryListener != null) return
+        // Loss events during a pause are not replayed. Connected sessions retain their own route;
+        // the discovered list must be rebuilt from this scan rather than presenting stale endpoints.
+        updateDiscovery { localById.clear() }
+        val listener = newDiscoveryListener()
+        discoveryListener = listener
+        try {
+          nsd.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Exception) {
+          discoveryListener = null
+        }
+      } else {
+        val listener = discoveryListener ?: return
+        // Retire the listener before stopping: queued callbacks must not restart resolution.
+        discoveryListener = null
+        try {
+          nsd.stopServiceDiscovery(listener)
+        } catch (_: Exception) {
+          // The platform may already have stopped discovery.
+        }
+        serviceInfoCallbacks.keys.toList().forEach(::unregisterServiceInfoCallback)
+        // Keep the last endpoints available for reconnecting while discovery is paused.
+      }
     }
   }
 
   private fun startUnicastDiscovery(domain: String) {
-    unicastJob =
-      scope.launch(Dispatchers.IO) {
-        while (true) {
-          try {
-            refreshUnicast(domain)
-          } catch (_: Throwable) {
-            // ignore (best-effort)
-          }
-          delay(5000)
+    scope.launch(Dispatchers.IO) {
+      while (true) {
+        try {
+          refreshUnicast(domain)
+        } catch (_: Throwable) {
+          // ignore (best-effort)
         }
+        delay(5000)
       }
+    }
   }
 
   private fun resolve(serviceInfo: NsdServiceInfo) {
-    nsd.resolveService(
-      serviceInfo,
-      object : NsdManager.ResolveListener {
-        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-
-      override fun onServiceResolved(resolved: NsdServiceInfo) {
-        val host = resolved.host?.hostAddress ?: return
-        val port = resolved.port
-        if (port <= 0) return
-
-        val rawServiceName = resolved.serviceName
-        val serviceName = BonjourEscapes.decode(rawServiceName)
-        val displayName = BonjourEscapes.decode(txt(resolved, "displayName") ?: serviceName)
-        val lanHost = txt(resolved, "lanHost")
-        val tailnetDns = txt(resolved, "tailnetDns")
-        val gatewayPort = txtInt(resolved, "gatewayPort")
-        val canvasPort = txtInt(resolved, "canvasPort")
-        val tlsEnabled = txtBool(resolved, "gatewayTls")
-        val tlsFingerprint = txt(resolved, "gatewayTlsSha256")
-        val id = stableId(serviceName, "local.")
-        localById[id] =
-          GatewayEndpoint(
-            stableId = id,
-            name = displayName,
-            host = host,
-            port = port,
-            lanHost = lanHost,
-            tailnetDns = tailnetDns,
-            gatewayPort = gatewayPort,
-            canvasPort = canvasPort,
-            tlsEnabled = tlsEnabled,
-            tlsFingerprintSha256 = tlsFingerprint,
-          )
-        publish()
-      }
-    },
-  )
-  }
-
-  private fun publish() {
-    _gateways.value =
-      (localById.values + unicastById.values).sortedBy { it.name.lowercase() }
-    _statusText.value = buildStatusText()
-  }
-
-  private fun buildStatusText(): String {
-    val localCount = localById.size
-    val wideRcode = lastWideAreaRcode
-    val wideCount = lastWideAreaCount
-
-    val wide =
-      when (wideRcode) {
-        null -> "Wide: ?"
-        Rcode.NOERROR -> "Wide: $wideCount"
-        Rcode.NXDOMAIN -> "Wide: NXDOMAIN"
-        else -> "Wide: ${Rcode.string(wideRcode)}"
-      }
-
-    return when {
-      localCount == 0 && wideRcode == null -> "Searching for gateways…"
-      localCount == 0 -> "$wide"
-      else -> "Local: $localCount • $wide"
+    val id = stableId(BonjourEscapes.decode(serviceInfo.serviceName), "local.")
+    if (serviceInfoCallbacks.containsKey(id)) return
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      // Android 14+ streams service updates; older releases require one-shot resolve calls.
+      resolveWithServiceInfoCallback(id, serviceInfo)
+    } else {
+      val resolution = LegacyResolution(id, serviceInfo)
+      serviceInfoCallbacks[id] = resolution
+      legacyResolutions.addLast(resolution)
+      if (legacyResolutions.size == 1) startNextLegacyResolution()
     }
   }
 
-  private fun stableId(serviceName: String, domain: String): String {
-    return "${serviceType}|${domain}|${normalizeName(serviceName)}"
+  @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+  private fun resolveWithServiceInfoCallback(
+    id: String,
+    serviceInfo: NsdServiceInfo,
+  ) {
+    val callback =
+      object : NsdManager.ServiceInfoCallback {
+        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) = updateDiscovery { serviceInfoCallbacks.remove(id, this) }
+
+        override fun onServiceInfoCallbackUnregistered() = updateDiscovery { serviceInfoCallbacks.remove(id, this) }
+
+        override fun onServiceLost() =
+          updateDiscovery {
+            if (serviceInfoCallbacks[id] === this) localById.remove(id)
+          }
+
+        override fun onServiceUpdated(serviceInfo: NsdServiceInfo) =
+          updateDiscovery {
+            // Unregister does not cancel callbacks that Android already handed to the executor.
+            if (serviceInfoCallbacks[id] === this) upsertResolvedService(serviceInfo)
+          }
+      }
+
+    serviceInfoCallbacks[id] = callback
+    try {
+      // A serial executor preserves update/loss order within the same live registration.
+      nsd.registerServiceInfoCallback(serviceInfo, serviceInfoExecutor, callback)
+    } catch (_: Throwable) {
+      serviceInfoCallbacks.remove(id, callback)
+    }
   }
 
-  private fun normalizeName(raw: String): String {
-    return raw.trim().split(Regex("\\s+")).joinToString(" ")
+  private fun unregisterServiceInfoCallback(id: String) {
+    val callback = serviceInfoCallbacks.remove(id) ?: return
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      // A lost active service still occupies the OS slot; queued services can be discarded immediately.
+      if (callback !== legacyResolutions.firstOrNull()) legacyResolutions.remove(callback as LegacyResolution)
+      return
+    }
+    try {
+      nsd.unregisterServiceInfoCallback(callback as NsdManager.ServiceInfoCallback)
+    } catch (_: Throwable) {
+      // ignore (best-effort)
+    }
   }
 
-  private fun txt(info: NsdServiceInfo, key: String): String? {
-    val bytes = info.attributes[key] ?: return null
-    return try {
-      String(bytes, Charsets.UTF_8).trim().ifEmpty { null }
+  @Suppress("DEPRECATION")
+  private fun startNextLegacyResolution() {
+    while (legacyResolutions.isNotEmpty()) {
+      val next = legacyResolutions.first()
+      try {
+        nsd.resolveService(next.serviceInfo, next)
+        return
+      } catch (_: Exception) {
+        serviceInfoCallbacks.remove(next.id, next)
+        legacyResolutions.removeFirst()
+      }
+    }
+  }
+
+  private inner class LegacyResolution(
+    val id: String,
+    val serviceInfo: NsdServiceInfo,
+  ) : NsdManager.ResolveListener {
+    override fun onResolveFailed(
+      serviceInfo: NsdServiceInfo,
+      errorCode: Int,
+    ) {
+      finish(null)
+    }
+
+    override fun onServiceResolved(resolved: NsdServiceInfo) {
+      finish(resolved)
+    }
+
+    private fun finish(resolved: NsdServiceInfo?) =
+      updateDiscovery {
+        // Loss/rediscovery may replace this identity while the old OS request is still completing.
+        if (serviceInfoCallbacks.remove(id, this) && resolved != null) upsertResolvedService(resolved)
+        legacyResolutions.removeFirst()
+        startNextLegacyResolution()
+      }
+  }
+
+  private fun upsertResolvedService(resolved: NsdServiceInfo) {
+    val host = resolvedHostAddress(resolved) ?: return
+    val port = resolved.port
+    if (port <= 0) return
+
+    // Local NSD gives the socket host/port; TXT ports are retained as gateway metadata only.
+    val endpoint = discoveredEndpoint(BonjourEscapes.decode(resolved.serviceName), "local.", host, port) { txt(resolved, it) }
+    localById[endpoint.stableId] = endpoint
+  }
+
+  private fun discoveredEndpoint(
+    serviceName: String,
+    domain: String,
+    host: String,
+    port: Int,
+    readTxt: (String) -> String?,
+  ): GatewayEndpoint =
+    GatewayEndpoint(
+      stableId = stableId(serviceName, domain),
+      name = readTxt("displayName") ?: serviceName,
+      host = host,
+      port = port,
+      lanHost = readTxt("lanHost"),
+      tailnetDns = readTxt("tailnetDns"),
+      gatewayPort = readTxt("gatewayPort")?.toIntOrNull(),
+      tlsEnabled = parseTxtBool(readTxt("gatewayTls")),
+      tlsFingerprintSha256 = readTxt("gatewayTlsSha256"),
+    )
+
+  private fun resolvedHostAddress(resolved: NsdServiceInfo): String? {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      return resolved.hostAddresses.firstOrNull { it.hostAddress?.contains('%') == false }?.hostAddress
+    }
+    return legacyHostAddress(resolved)
+  }
+
+  private fun legacyHostAddress(resolved: NsdServiceInfo): String? =
+    try {
+      val host = NsdServiceInfo::class.java.getMethod("getHost").invoke(resolved) as? InetAddress
+      host?.hostAddress
     } catch (_: Throwable) {
       null
     }
+
+  private fun updateDiscovery(update: () -> Unit) {
+    // Registration authority, endpoint mutations and publication are one transition across all producers.
+    synchronized(discoveryLock) {
+      update()
+      _gateways.value =
+        // Merge local and wide-area results deterministically for stable UI selection.
+        (localById.values + unicastById.values).sortedBy { it.name.lowercase() }
+    }
   }
 
-  private fun txtInt(info: NsdServiceInfo, key: String): Int? {
-    return txt(info, key)?.toIntOrNull()
+  private fun stableId(
+    serviceName: String,
+    domain: String,
+  ): String = "$serviceType|$domain|${normalizeName(serviceName)}"
+
+  private fun normalizeName(raw: String): String = raw.trim().split(Regex("\\s+")).joinToString(" ")
+
+  private fun txt(
+    info: NsdServiceInfo,
+    key: String,
+  ): String? {
+    val bytes = info.attributes[key] ?: return null
+    return String(bytes, Charsets.UTF_8).trim().ifEmpty { null }
   }
 
-  private fun txtBool(info: NsdServiceInfo, key: String): Boolean {
-    val raw = txt(info, key)?.trim()?.lowercase() ?: return false
+  private fun parseTxtBool(value: String?): Boolean {
+    val raw = value?.trim()?.lowercase() ?: return false
     return raw == "1" || raw == "true" || raw == "yes"
   }
 
   private suspend fun refreshUnicast(domain: String) {
-    val ptrName = "${serviceType}${domain}"
+    val ptrName = "${serviceType}$domain"
     val ptrMsg = lookupUnicastMessage(ptrName, Type.PTR) ?: return
     val ptrRecords = records(ptrMsg, Section.ANSWER).mapNotNull { it as? PTRRecord }
 
     val next = LinkedHashMap<String, GatewayEndpoint>()
     for (ptr in ptrRecords) {
       val instanceFqdn = ptr.target.toString()
+      var srvMessage: Message? = null
       val srv =
         recordByName(ptrMsg, instanceFqdn, Type.SRV) as? SRVRecord
           ?: run {
             val msg = lookupUnicastMessage(instanceFqdn, Type.SRV) ?: return@run null
+            srvMessage = msg
             recordByName(msg, instanceFqdn, Type.SRV) as? SRVRecord
           }
           ?: continue
@@ -239,13 +396,13 @@ class GatewayDiscovery(
       val targetFqdn = srv.target.toString()
       val host =
         resolveHostFromMessage(ptrMsg, targetFqdn)
-          ?: resolveHostFromMessage(lookupUnicastMessage(instanceFqdn, Type.SRV), targetFqdn)
+          ?: resolveHostFromMessage(srvMessage ?: lookupUnicastMessage(instanceFqdn, Type.SRV), targetFqdn)
           ?: resolveHostUnicast(targetFqdn)
           ?: continue
 
+      // Wide-area DNS-SD may put TXT in additional records; fall back to a direct TXT query.
       val txtFromPtr =
-        recordsByName(ptrMsg, Section.ADDITIONAL)[keyName(instanceFqdn)]
-          .orEmpty()
+        recordsForName(ptrMsg, Section.ADDITIONAL, instanceFqdn)
           .mapNotNull { it as? TXTRecord }
       val txt =
         if (txtFromPtr.isNotEmpty()) {
@@ -255,34 +412,14 @@ class GatewayDiscovery(
           records(msg, Section.ANSWER).mapNotNull { it as? TXTRecord }
         }
       val instanceName = BonjourEscapes.decode(decodeInstanceName(instanceFqdn, domain))
-      val displayName = BonjourEscapes.decode(txtValue(txt, "displayName") ?: instanceName)
-      val lanHost = txtValue(txt, "lanHost")
-      val tailnetDns = txtValue(txt, "tailnetDns")
-      val gatewayPort = txtIntValue(txt, "gatewayPort")
-      val canvasPort = txtIntValue(txt, "canvasPort")
-      val tlsEnabled = txtBoolValue(txt, "gatewayTls")
-      val tlsFingerprint = txtValue(txt, "gatewayTlsSha256")
-      val id = stableId(instanceName, domain)
-      next[id] =
-        GatewayEndpoint(
-          stableId = id,
-          name = displayName,
-          host = host,
-          port = port,
-          lanHost = lanHost,
-          tailnetDns = tailnetDns,
-          gatewayPort = gatewayPort,
-          canvasPort = canvasPort,
-          tlsEnabled = tlsEnabled,
-          tlsFingerprintSha256 = tlsFingerprint,
-        )
+      val endpoint = discoveredEndpoint(instanceName, domain, host, port) { gatewayDnsTxtValue(txt, it) }
+      next[endpoint.stableId] = endpoint
     }
 
-    unicastById.clear()
-    unicastById.putAll(next)
-    lastWideAreaRcode = ptrMsg.header.rcode
-    lastWideAreaCount = next.size
-    publish()
+    updateDiscovery {
+      unicastById.clear()
+      unicastById.putAll(next)
+    }
 
     if (next.isEmpty()) {
       Log.d(
@@ -292,22 +429,24 @@ class GatewayDiscovery(
     }
   }
 
-  private fun decodeInstanceName(instanceFqdn: String, domain: String): String {
-    val suffix = "${serviceType}${domain}"
+  private fun decodeInstanceName(
+    instanceFqdn: String,
+    domain: String,
+  ): String {
+    val suffix = "${serviceType}$domain"
     val withoutSuffix =
       if (instanceFqdn.endsWith(suffix)) {
         instanceFqdn.removeSuffix(suffix)
       } else {
         instanceFqdn.substringBefore(serviceType)
       }
-    return normalizeName(stripTrailingDot(withoutSuffix))
+    return normalizeName(withoutSuffix.removeSuffix("."))
   }
 
-  private fun stripTrailingDot(raw: String): String {
-    return raw.removeSuffix(".")
-  }
-
-  private suspend fun lookupUnicastMessage(name: String, type: Int): Message? {
+  private suspend fun lookupUnicastMessage(
+    name: String,
+    type: Int,
+  ): Message? {
     val query =
       try {
         Message.newQuery(
@@ -324,6 +463,7 @@ class GatewayDiscovery(
     val system = queryViaSystemDns(query)
     if (records(system, Section.ANSWER).any { it.type == type }) return system
 
+    // Android's DnsResolver can miss split-DNS answers; retry with dnsjava against network DNS servers.
     val direct = createDirectResolver() ?: return system
     return try {
       val msg = direct.send(query)
@@ -349,37 +489,35 @@ class GatewayDiscovery(
     }
   }
 
-  private fun records(msg: Message?, section: Int): List<Record> {
-    return msg?.getSectionArray(section)?.toList() ?: emptyList()
-  }
+  private fun records(
+    msg: Message?,
+    section: Int,
+  ): List<Record> = msg?.getSection(section).orEmpty()
 
-  private fun keyName(raw: String): String {
-    return raw.trim().lowercase()
-  }
+  private fun keyName(raw: String): String = raw.trim().lowercase()
 
-  private fun recordsByName(msg: Message, section: Int): Map<String, List<Record>> {
-    val next = LinkedHashMap<String, MutableList<Record>>()
-    for (r in records(msg, section)) {
-      val name = r.name?.toString() ?: continue
-      next.getOrPut(keyName(name)) { mutableListOf() }.add(r)
-    }
-    return next
-  }
-
-  private fun recordByName(msg: Message, fqdn: String, type: Int): Record? {
+  private fun recordsForName(
+    msg: Message?,
+    section: Int,
+    fqdn: String,
+  ): List<Record> {
     val key = keyName(fqdn)
-    val byNameAnswer = recordsByName(msg, Section.ANSWER)
-    val fromAnswer = byNameAnswer[key].orEmpty().firstOrNull { it.type == type }
-    if (fromAnswer != null) return fromAnswer
-
-    val byNameAdditional = recordsByName(msg, Section.ADDITIONAL)
-    return byNameAdditional[key].orEmpty().firstOrNull { it.type == type }
+    return records(msg, section).filter { it.name?.toString()?.let(::keyName) == key }
   }
 
-  private fun resolveHostFromMessage(msg: Message?, hostname: String): String? {
-    val m = msg ?: return null
-    val key = keyName(hostname)
-    val additional = recordsByName(m, Section.ADDITIONAL)[key].orEmpty()
+  private fun recordByName(
+    msg: Message,
+    fqdn: String,
+    type: Int,
+  ): Record? =
+    recordsForName(msg, Section.ANSWER, fqdn).firstOrNull { it.type == type }
+      ?: recordsForName(msg, Section.ADDITIONAL, fqdn).firstOrNull { it.type == type }
+
+  private fun resolveHostFromMessage(
+    msg: Message?,
+    hostname: String,
+  ): String? {
+    val additional = recordsForName(msg, Section.ADDITIONAL, hostname)
     val a = additional.mapNotNull { it as? ARecord }.mapNotNull { it.address?.hostAddress }
     val aaaa = additional.mapNotNull { it as? AAAARecord }.mapNotNull { it.address?.hostAddress }
     return a.firstOrNull() ?: aaaa.firstOrNull()
@@ -387,26 +525,28 @@ class GatewayDiscovery(
 
   private fun preferredDnsNetwork(): android.net.Network? {
     val cm = connectivity ?: return null
-
     // Prefer VPN (Tailscale) when present; otherwise use the active network.
-    cm.allNetworks.firstOrNull { n ->
-      val caps = cm.getNetworkCapabilities(n) ?: return@firstOrNull false
-      caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-    }?.let { return it }
-
-    return cm.activeNetwork
+    return preferredVpnNetwork(cm) ?: cm.activeNetwork
   }
+
+  private fun preferredVpnNetwork(cm: ConnectivityManager): Network? =
+    trackedNetworks(cm).firstOrNull { network ->
+      cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    }
+
+  private fun trackedNetworks(cm: ConnectivityManager): List<Network> =
+    buildList {
+      cm.activeNetwork?.let(::add)
+      addAll(availableNetworks)
+    }.distinct()
 
   private fun createDirectResolver(): Resolver? {
     val cm = connectivity ?: return null
 
     val candidateNetworks =
       buildList {
-        cm.allNetworks
-          .firstOrNull { n ->
-            val caps = cm.getNetworkCapabilities(n) ?: return@firstOrNull false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-          }?.let(::add)
+        // Put VPN DNS first so Tailscale split-horizon names win over public DNS.
+        preferredVpnNetwork(cm)?.let(::add)
         cm.activeNetwork?.let(::add)
       }.distinct()
 
@@ -415,31 +555,21 @@ class GatewayDiscovery(
         .asSequence()
         .flatMap { n ->
           cm.getLinkProperties(n)?.dnsServers?.asSequence() ?: emptySequence()
-        }
-        .distinctBy { it.hostAddress ?: it.toString() }
+        }.distinctBy { it.hostAddress ?: it.toString() }
         .toList()
     if (servers.isEmpty()) return null
 
-    return try {
-      val resolvers =
-        servers.mapNotNull { addr ->
-          try {
-            SimpleResolver().apply {
-              setAddress(InetSocketAddress(addr, 53))
-              setTimeout(3)
-            }
-          } catch (_: Throwable) {
-            null
-          }
-        }
-      if (resolvers.isEmpty()) return null
-      ExtendedResolver(resolvers.toTypedArray()).apply { setTimeout(3) }
-    } catch (_: Throwable) {
-      null
-    }
+    val resolvers =
+      servers.map { address ->
+        SimpleResolver(InetSocketAddress(address, 53)).apply { setTimeout(Duration.ofSeconds(3)) }
+      }
+    return ExtendedResolver(resolvers).apply { setTimeout(Duration.ofSeconds(3)) }
   }
 
-  private suspend fun rawQuery(network: android.net.Network?, wireQuery: ByteArray): ByteArray =
+  private suspend fun rawQuery(
+    network: android.net.Network?,
+    wireQuery: ByteArray,
+  ): ByteArray =
     suspendCancellableCoroutine { cont ->
       val signal = CancellationSignal()
       cont.invokeOnCancellation { signal.cancel() }
@@ -451,7 +581,10 @@ class GatewayDiscovery(
         dnsExecutor,
         signal,
         object : DnsResolver.Callback<ByteArray> {
-          override fun onAnswer(answer: ByteArray, rcode: Int) {
+          override fun onAnswer(
+            answer: ByteArray,
+            rcode: Int,
+          ) {
             cont.resume(answer)
           }
 
@@ -461,50 +594,6 @@ class GatewayDiscovery(
         },
       )
     }
-
-  private fun txtValue(records: List<TXTRecord>, key: String): String? {
-    val prefix = "$key="
-    for (r in records) {
-      val strings: List<String> =
-        try {
-          r.strings.mapNotNull { it as? String }
-        } catch (_: Throwable) {
-          emptyList()
-        }
-      for (s in strings) {
-        val trimmed = decodeDnsTxtString(s).trim()
-        if (trimmed.startsWith(prefix)) {
-          return trimmed.removePrefix(prefix).trim().ifEmpty { null }
-        }
-      }
-    }
-    return null
-  }
-
-  private fun txtIntValue(records: List<TXTRecord>, key: String): Int? {
-    return txtValue(records, key)?.toIntOrNull()
-  }
-
-  private fun txtBoolValue(records: List<TXTRecord>, key: String): Boolean {
-    val raw = txtValue(records, key)?.trim()?.lowercase() ?: return false
-    return raw == "1" || raw == "true" || raw == "yes"
-  }
-
-  private fun decodeDnsTxtString(raw: String): String {
-    // dnsjava treats TXT as opaque bytes and decodes as ISO-8859-1 to preserve bytes.
-    // Our TXT payload is UTF-8 (written by the gateway), so re-decode when possible.
-    val bytes = raw.toByteArray(Charsets.ISO_8859_1)
-    val decoder =
-      Charsets.UTF_8
-        .newDecoder()
-        .onMalformedInput(CodingErrorAction.REPORT)
-        .onUnmappableCharacter(CodingErrorAction.REPORT)
-    return try {
-      decoder.decode(ByteBuffer.wrap(bytes)).toString()
-    } catch (_: Throwable) {
-      raw
-    }
-  }
 
   private suspend fun resolveHostUnicast(hostname: String): String? {
     val a =
@@ -518,4 +607,20 @@ class GatewayDiscovery(
 
     return a.firstOrNull() ?: aaaa.firstOrNull()
   }
+}
+
+internal fun gatewayDnsTxtValue(
+  records: List<TXTRecord>,
+  key: String,
+): String? {
+  val prefix = "$key="
+  for (record in records) {
+    // The default getter escapes DNS presentation text instead of decoding the advertised UTF-8 value.
+    val strings: List<String> = record.getStrings(false)
+    for (value in strings) {
+      val trimmed = value.trim()
+      if (trimmed.startsWith(prefix)) return trimmed.removePrefix(prefix).trim().ifEmpty { null }
+    }
+  }
+  return null
 }

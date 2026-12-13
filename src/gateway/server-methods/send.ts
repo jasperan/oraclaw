@@ -1,472 +1,745 @@
-import { resolveSessionAgentId } from "../../agents/agent-scope.js";
-import { normalizeChannelId } from "../../channels/plugins/index.js";
+import {
+  normalizeOptionalLowercaseString,
+  normalizeOptionalString,
+  readStringValue,
+} from "@openclaw/normalization-core/string-coerce";
+import { normalizeArrayBackedTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
+import {
+  ErrorCodes,
+  errorShape,
+  validateMessageActionParams,
+  validateSendParams,
+} from "../../../packages/gateway-protocol/src/index.js";
+import {
+  durableMessageBatchMayHaveReachedRecipient,
+  sendDurableMessageBatchCore,
+} from "../../channels/message/runtime.js";
+import {
+  dispatchChannelMessageAction,
+  isFencedProviderReadAction,
+} from "../../channels/plugins/message-action-dispatch.js";
+import { resolveChannelThreadAddressing } from "../../channels/thread-addressing.js";
+import { createChannelPartialDeliveryError } from "../../channels/turn/partial-delivery-error.js";
 import { createOutboundSendDeps } from "../../cli/deps.js";
-import { loadConfig } from "../../config/config.js";
+import { selectLiveRuntimeConfig } from "../../config/runtime-snapshot.js";
 import { resolveOutboundChannelPlugin } from "../../infra/outbound/channel-resolution.js";
-import { resolveMessageChannelSelection } from "../../infra/outbound/channel-selection.js";
-import { deliverOutboundPayloads } from "../../infra/outbound/deliver.js";
+import { resolveImplicitMessageActionTarget } from "../../infra/outbound/message-action-normalization.js";
+import {
+  hydrateAttachmentParamsForAction,
+  resolveAttachmentMediaPolicy,
+} from "../../infra/outbound/message-action-params.js";
+import { actionHasTarget } from "../../infra/outbound/message-action-spec.js";
 import {
   ensureOutboundSessionEntry,
   resolveOutboundSessionRoute,
 } from "../../infra/outbound/outbound-session.js";
-import { normalizeReplyPayloadsForDelivery } from "../../infra/outbound/payloads.js";
 import { buildOutboundSessionContext } from "../../infra/outbound/session-context.js";
+import { maybeResolvePluginMessagingTarget } from "../../infra/outbound/target-normalization.js";
 import { resolveOutboundTarget } from "../../infra/outbound/targets.js";
-import { normalizePollInput } from "../../polls.js";
+import { getAgentScopedMediaLocalRoots } from "../../media/local-roots.js";
+import { resolveAgentScopedOutboundMediaAccess } from "../../media/read-capability.js";
+import { extractToolPayload } from "../../plugin-sdk/tool-payload.js";
 import {
-  ErrorCodes,
-  errorShape,
-  formatValidationErrors,
-  validatePollParams,
-  validateSendParams,
-} from "../protocol/index.js";
-import { formatForLog } from "../ws-log.js";
-import type { GatewayRequestContext, GatewayRequestHandlers } from "./types.js";
-
-type InflightResult = {
-  ok: boolean;
-  payload?: Record<string, unknown>;
-  error?: ReturnType<typeof errorShape>;
-  meta?: Record<string, unknown>;
-};
-
-const inflightByContext = new WeakMap<
-  GatewayRequestContext,
-  Map<string, Promise<InflightResult>>
->();
-
-const getInflightMap = (context: GatewayRequestContext) => {
-  let inflight = inflightByContext.get(context);
-  if (!inflight) {
-    inflight = new Map();
-    inflightByContext.set(context, inflight);
-  }
-  return inflight;
-};
-
-async function resolveRequestedChannel(params: {
-  requestChannel: unknown;
-  unsupportedMessage: (input: string) => string;
-  rejectWebchatAsInternalOnly?: boolean;
-}): Promise<
-  | {
-      cfg: ReturnType<typeof loadConfig>;
-      channel: string;
-    }
-  | {
-      error: ReturnType<typeof errorShape>;
-    }
-> {
-  const channelInput =
-    typeof params.requestChannel === "string" ? params.requestChannel : undefined;
-  const normalizedChannel = channelInput ? normalizeChannelId(channelInput) : null;
-  if (channelInput && !normalizedChannel) {
-    const normalizedInput = channelInput.trim().toLowerCase();
-    if (params.rejectWebchatAsInternalOnly && normalizedInput === "webchat") {
-      return {
-        error: errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          "unsupported channel: webchat (internal-only). Use `chat.send` for WebChat UI messages or choose a deliverable channel.",
-        ),
-      };
-    }
-    return {
-      error: errorShape(ErrorCodes.INVALID_REQUEST, params.unsupportedMessage(channelInput)),
-    };
-  }
-  const cfg = loadConfig();
-  let channel = normalizedChannel;
-  if (!channel) {
-    try {
-      channel = (await resolveMessageChannelSelection({ cfg })).channel;
-    } catch (err) {
-      return { error: errorShape(ErrorCodes.INVALID_REQUEST, String(err)) };
-    }
-  }
-  return { cfg, channel };
-}
+  isAgentHarnessSessionKey,
+  resolveMissingAgentHarnessSessionError,
+} from "../../sessions/agent-harness-session-key.js";
+import {
+  normalizeSessionKeyPreservingOpaquePeerIds,
+  parseThreadSessionSuffix,
+} from "../../sessions/session-key-utils.js";
+import { withChannelReadAuthority } from "../../shared/channel-read-authority.js";
+import { resolveGatewayConversationReadOrigin } from "../conversation-read-origin.js";
+import { readInProcessSessionDeliveryGeneration } from "../in-process-session-delivery.js";
+import { selectMessageActionRequesterIdentity } from "../message-action-turn-capability.js";
+import { authorizeGatewaySessionCreation } from "../operator-role-policy.js";
+import { ADMIN_SCOPE } from "../operator-scopes.js";
+import { resolveSandboxedSessionCreation } from "../operator-session-run.js";
+import { resolveRequestedSessionAgentId } from "../session-request-agent.js";
+import { loadGatewaySessionEntryReadOnlyInWorker } from "../session-utils-store-worker.js";
+import { captureGatewayClientUploadCommitGuard } from "../upload-policy.js";
+import {
+  createMessageActionRuntimeAuthority,
+  resolveAgentRuntimeMessageActionAuthorization,
+  resolveAgentRuntimeMessageActionConfig,
+  resolveTrustedMessageActionToolContext,
+} from "./message-action-context.js";
+import {
+  buildGatewayDeliveryPayload,
+  captureProgressPostMutation,
+  createGatewayInflightAuthorityFailure,
+  createGatewayInflightResult,
+  createGatewayInflightSuccess,
+  createGatewayInflightFailure,
+  scheduleDeliveredSourceReplyTranscriptMirror,
+} from "./message-operation-result.js";
+import { withMessageOperationRoute } from "./message-operation-route.js";
+import { respondError } from "./response.js";
+import {
+  resolveGatewayOutboundTarget,
+  resolveRequestedChannel,
+} from "./send-channel-resolution.js";
+import { pollHandler } from "./send-poll.js";
+import { authorizeMessageActionSendAgent } from "./send-role-authorization.js";
+import type { GatewayRequestHandlers } from "./types.js";
+import { assertValidParams } from "./validation.js";
 
 export const sendHandlers: GatewayRequestHandlers = {
-  send: async ({ params, respond, context }) => {
-    const p = params;
-    if (!validateSendParams(p)) {
-      respond(
-        false,
-        undefined,
-        errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          `invalid send params: ${formatValidationErrors(validateSendParams.errors)}`,
-        ),
-      );
+  "message.action": async ({
+    params: request,
+    respond,
+    context,
+    client,
+    signal,
+    sessionMutationCommitGuard,
+  }) => {
+    if (!assertValidParams(request, validateMessageActionParams, "message.action", respond)) {
       return;
     }
-    const request = p as {
-      to: string;
-      message?: string;
-      mediaUrl?: string;
-      mediaUrls?: string[];
-      gifPlayback?: boolean;
-      channel?: string;
-      accountId?: string;
-      agentId?: string;
-      threadId?: string;
-      sessionKey?: string;
-      idempotencyKey: string;
-    };
-    const idem = request.idempotencyKey;
-    const dedupeKey = `send:${idem}`;
-    const cached = context.dedupe.get(dedupeKey);
-    if (cached) {
-      respond(cached.ok, cached.payload, cached.error, {
-        cached: true,
-      });
-      return;
-    }
-    const inflightMap = getInflightMap(context);
-    const inflight = inflightMap.get(dedupeKey);
-    if (inflight) {
-      const result = await inflight;
-      const meta = result.meta ? { ...result.meta, cached: true } : { cached: true };
-      respond(result.ok, result.payload, result.error, meta);
-      return;
-    }
-    const to = request.to.trim();
-    const message = typeof request.message === "string" ? request.message.trim() : "";
-    const mediaUrl =
-      typeof request.mediaUrl === "string" && request.mediaUrl.trim().length > 0
-        ? request.mediaUrl.trim()
-        : undefined;
-    const mediaUrls = Array.isArray(request.mediaUrls)
-      ? request.mediaUrls
-          .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
-          .filter((entry) => entry.length > 0)
-      : undefined;
-    if (!message && !mediaUrl && (mediaUrls?.length ?? 0) === 0) {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, "invalid send params: text or media is required"),
-      );
-      return;
-    }
-    const resolvedChannel = await resolveRequestedChannel({
-      requestChannel: request.channel,
-      unsupportedMessage: (input) => `unsupported channel: ${input}`,
-      rejectWebchatAsInternalOnly: true,
+    // Hydration replaces the client buffer with a stored path; retain ingress classification.
+    const assertClientUploadAllowed = captureGatewayClientUploadCommitGuard({
+      method: "message.action",
+      requestParams: request,
+      client,
+      context,
     });
-    if ("error" in resolvedChannel) {
-      respond(false, undefined, resolvedChannel.error);
+    const trustedContext = resolveTrustedMessageActionToolContext({ client, request });
+    if (!trustedContext.ok) {
+      respond(false, undefined, trustedContext.error);
       return;
     }
-    const { cfg, channel } = resolvedChannel;
-    const accountId =
-      typeof request.accountId === "string" && request.accountId.trim().length
-        ? request.accountId.trim()
+    const source = trustedContext.messageActionAuthorization?.channelReadSource;
+    const scopedRead =
+      source &&
+      isFencedProviderReadAction(request.action) &&
+      (!request.channel ||
+        normalizeOptionalLowercaseString(request.channel) ===
+          source.toolContext.currentChannelProvider)
+        ? source
         : undefined;
-    const threadId =
-      typeof request.threadId === "string" && request.threadId.trim().length
-        ? request.threadId.trim()
-        : undefined;
-    const outboundChannel = channel;
-    const plugin = resolveOutboundChannelPlugin({ channel, cfg });
-    if (!plugin) {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, `unsupported channel: ${channel}`),
+    const conversationReadOrigin = resolveGatewayConversationReadOrigin({
+      client,
+      requestedOrigin: request.conversationReadOrigin,
+    });
+    const messageAuthority = createMessageActionRuntimeAuthority({
+      client,
+      sessionMutationCommitGuard,
+      request,
+      authorization: trustedContext.messageActionAuthorization,
+      assertClientUploadAllowed,
+    });
+    const runId = client?.internal?.agentRuntimeIdentity?.operationalRunInstance.runId;
+    const settleMutation = captureProgressPostMutation(runId, request.action);
+    const assertDirectAdapterHandoff = messageAuthority.assertDirectAdapterHandoff;
+    const onPlatformSendDispatch = messageAuthority.onPlatformSendDispatch;
+    const downstreamToolContext = trustedContext.toolContext
+      ? { ...trustedContext.toolContext, skipCrossContextDecoration: true as const }
+      : undefined;
+    const downstreamMessageActionAuthorization = trustedContext.messageActionAuthorization
+      ? { ...trustedContext.messageActionAuthorization, toolContext: downstreamToolContext }
+      : undefined;
+    await withMessageOperationRoute({
+      context,
+      prefix: "message.action",
+      operation: request.action,
+      idempotencyKey: request.idempotencyKey,
+      respond,
+      conversationReadOrigin,
+      requestChannel: request.channel ?? scopedRead?.toolContext.currentChannelProvider,
+      bindingAccountIds: [messageAuthority.routeAccountId, request.params.accountId],
+      routeAccountIds: (binding) => [
+        messageAuthority.routeAccountId ?? scopedRead?.requesterAccountId,
+        request.params.accountId,
+        binding?.reservedRoute?.accountId,
+      ],
+      conflictMessage: "message.action accountId does not match params.accountId",
+      authority: messageAuthority,
+      assertNewInputAllowed: assertClientUploadAllowed,
+      replayResults: !scopedRead && messageAuthority.assertReadCurrent === undefined,
+      resolveChannel: async (requestChannel) => {
+        const resolved = await resolveRequestedChannel({
+          requestChannel,
+          unsupportedMessage: (input) => `unsupported channel: ${input}`,
+          context,
+          config: trustedContext.messageActionConfig,
+          rejectWebchatAsInternalOnly: true,
+        });
+        if ("error" in resolved) {
+          respond(false, undefined, resolved.error);
+          return undefined;
+        }
+        const { cfg: selectedCfg, channel } = resolved;
+        const cfg = trustedContext.messageActionConfig ?? selectLiveRuntimeConfig(selectedCfg);
+        const plugin = resolveOutboundChannelPlugin({ channel, cfg });
+        const canonicalAction =
+          ((request.action === "send" &&
+            Boolean(
+              plugin?.message?.send?.text ||
+              plugin?.outbound?.sendText ||
+              plugin?.outbound?.sendPayload,
+            )) ||
+            (request.action === "poll" && Boolean(plugin?.outbound?.sendPoll))) &&
+          (!plugin?.actions?.handleAction ||
+            plugin.actions.supportsAction?.({ action: request.action }) === false);
+        if (!plugin || (!plugin.actions?.handleAction && !canonicalAction)) {
+          respondError(
+            respond,
+            ErrorCodes.INVALID_REQUEST,
+            `Channel ${channel} does not support action ${request.action}.`,
+          );
+          return undefined;
+        }
+        return { cfg, channel, plugin, canonicalAction };
+      },
+      work: async ({ cfg, channel, plugin, canonicalAction, accountId, dedupeKey, authorize }) => {
+        try {
+          return await withChannelReadAuthority(
+            request.action === "download-file" || messageAuthority.assertReadCurrent
+              ? assertDirectAdapterHandoff
+              : undefined,
+            async () => {
+              const sessionKey = normalizeOptionalString(request.sessionKey);
+              const requestedAgentId =
+                normalizeOptionalString(request.agentId) ?? trustedContext.runtimeAgentId;
+              const sessionOwner = sessionKey
+                ? resolveRequestedSessionAgentId(cfg, sessionKey, requestedAgentId)
+                : undefined;
+              if (sessionOwner && !sessionOwner.ok) {
+                return { ok: false, error: sessionOwner.error, meta: { channel } };
+              }
+              const agentId = sessionOwner?.agentId ?? requestedAgentId;
+              const sourceReplySessionKey = trustedContext.sourceReplySessionKey;
+              const sourceReplyOwner = sourceReplySessionKey
+                ? resolveRequestedSessionAgentId(cfg, sourceReplySessionKey, agentId)
+                : undefined;
+              if (sourceReplyOwner && !sourceReplyOwner.ok) {
+                return { ok: false, error: sourceReplyOwner.error, meta: { channel } };
+              }
+              if (request.action === "send") {
+                const agentAccessError = authorizeMessageActionSendAgent({
+                  cfg,
+                  client,
+                  agentId: agentId ?? sourceReplyOwner?.agentId,
+                });
+                if (agentAccessError) {
+                  return { ok: false, error: agentAccessError, meta: { channel } };
+                }
+              }
+              if (accountId) {
+                request.params.accountId = accountId;
+              }
+              if (
+                canonicalAction &&
+                request.action === "send" &&
+                !normalizeOptionalString(request.params.target) &&
+                !actionHasTarget("send", request.params, {
+                  channel,
+                  aliasSpec: plugin.actions?.messageActionTargetAliases?.send ?? null,
+                }) &&
+                !resolveImplicitMessageActionTarget(trustedContext.toolContext)
+              ) {
+                // Native sends could use account defaults without a target. Resolve that
+                // owner fact before core routing requires it.
+                const target = await resolveOutboundTarget({ channel, plugin, cfg, accountId });
+                if (!target.ok) {
+                  throw target.error;
+                }
+                request.params.to = target.to;
+              }
+              const resolvedMediaAccess = resolveAgentScopedOutboundMediaAccess({
+                cfg,
+                agentId,
+                sessionKey,
+                messageProvider: sessionKey ? undefined : channel,
+                accountId: sessionKey
+                  ? (trustedContext.requesterAccountId ?? accountId)
+                  : accountId,
+                requesterSenderId: trustedContext.requesterSenderId,
+                requesterSenderName: trustedContext.requesterSenderName,
+                requesterSenderUsername: trustedContext.requesterSenderUsername,
+                requesterSenderE164: trustedContext.requesterSenderE164,
+              });
+              // Gateway actions receive policy-scoped roots/workspace only; the
+              // originating agent turn never delegates its host reader over RPC.
+              const mediaAccess = {
+                localRoots: resolvedMediaAccess.localRoots,
+                ...(resolvedMediaAccess.workspaceDir
+                  ? { workspaceDir: resolvedMediaAccess.workspaceDir }
+                  : {}),
+                ...(resolvedMediaAccess.blockedHostnames
+                  ? { blockedHostnames: resolvedMediaAccess.blockedHostnames }
+                  : {}),
+              };
+              if (request.action === "send") {
+                await hydrateAttachmentParamsForAction({
+                  cfg,
+                  channel,
+                  accountId,
+                  args: request.params,
+                  action: "send",
+                  assertClientUploadAllowed,
+                  mediaPolicy: resolveAttachmentMediaPolicy({
+                    mediaAccess: resolvedMediaAccess,
+                  }),
+                });
+              }
+              const sourceReplyMirror = {
+                action: request.action,
+                channel,
+                actionParams: request.params,
+                cfg,
+                accountId,
+                currentAccountId: trustedContext.requesterAccountId,
+                sessionKey: sourceReplySessionKey ?? sessionKey,
+                sessionId: trustedContext.sessionId,
+                agentId,
+                toolContext: trustedContext.toolContext,
+                replyToIsExplicit: request.reply?.source === "explicit",
+                idempotencyKey: request.idempotencyKey,
+                toolCallId: trustedContext.sourceReplyToolCallId,
+                sourceReplyFinal: trustedContext.sourceReplyFinal,
+                runId,
+              };
+              // Attachment preparation may outlive the caller's turn capability.
+              if (!authorize()) {
+                return createGatewayInflightAuthorityFailure({ context, dedupeKey, channel });
+              }
+              const gatewayClientScopes = client?.connect?.scopes ?? [];
+              const inboundEventKind: "room_event" | "user_request" =
+                request.inboundTurnKind === "room_event" ? "room_event" : "user_request";
+              const actionContext = {
+                channel,
+                action: request.action as never,
+                cfg,
+                params: request.params,
+                abortSignal: signal,
+                reply: request.reply,
+                accountId,
+                // Only the model's message tool mints an agent-runtime turn context, and
+                // it resends proven-not-sent failures itself, so its gateway-owned plugin
+                // delivery must not also stay replayable. Operator, CLI, and
+                // external RPC clients carry none and keep recovery's replay.
+                deliveryRetryOwner: trustedContext.runtimeAgentId ? ("caller" as const) : undefined,
+                ...selectMessageActionRequesterIdentity(trustedContext),
+                senderIsOwner: gatewayClientScopes.includes(ADMIN_SCOPE)
+                  ? request.senderIsOwner === true
+                  : false,
+                conversationReadOrigin,
+                sessionKey,
+                sessionId: normalizeOptionalString(request.sessionId),
+                inboundEventKind,
+                agentId,
+                mediaAccess,
+                mediaLocalRoots: mediaAccess.localRoots,
+                toolContext: downstreamToolContext,
+                dryRun: false,
+                messageActionAuthorization: downstreamMessageActionAuthorization,
+                gatewayClientScopes,
+                assertDirectAdapterHandoff,
+                onPlatformSendDispatch,
+                // Model-authored sends own proven-not-sent retries; every scheduled
+                // generic delivery must also stay inside its admitted job lifetime.
+                skipQueue:
+                  client?.internal?.agentRuntimeIdentity !== undefined &&
+                  (request.action === "send" ||
+                    Boolean(trustedContext.messageActionAuthorization?.scheduled)),
+              };
+              let payload: unknown;
+              const useMessageRunner = request.action === "send" || canonicalAction;
+              if (useMessageRunner || scopedRead || messageAuthority.assertScheduledWriteCurrent) {
+                const { runMessageAction } =
+                  await import("../../infra/outbound/message-action-runner.js");
+                const result = await runMessageAction({
+                  ...actionContext,
+                  sourceReplySessionKey,
+                  gatewayOwnedDelivery: true,
+                  actionOrigin:
+                    request.action === "send" && trustedContext.runtimeAgentId
+                      ? ("message-tool" as const)
+                      : undefined,
+                  params: {
+                    ...request.params,
+                    channel,
+                    ...(accountId ? { accountId } : {}),
+                    idempotencyKey: request.idempotencyKey,
+                  },
+                });
+                payload = result.payload;
+                if (result.kind === "action") {
+                  settleMutation?.(channel, accountId, result.toolResult);
+                }
+              } else {
+                await messageAuthority.beforeDeliveryAttempt();
+                assertDirectAdapterHandoff?.();
+                const handled = await dispatchChannelMessageAction(actionContext);
+                if (!handled) {
+                  return createGatewayInflightResult({
+                    context,
+                    dedupeKey,
+                    channel,
+                    result: {
+                      ok: false,
+                      error: errorShape(
+                        ErrorCodes.INVALID_REQUEST,
+                        `Message action ${request.action} not supported for channel ${channel}.`,
+                      ),
+                    },
+                  });
+                }
+                payload = extractToolPayload(handled);
+                settleMutation?.(channel, accountId, handled);
+              }
+              await scheduleDeliveredSourceReplyTranscriptMirror({
+                context,
+                mirror: { ...sourceReplyMirror, deliveredPayload: payload },
+              });
+              // A downloaded artifact is not cacheable until the enclosing read
+              // has accepted its provider/caller lifetime and resource identity.
+              return request.action === "download-file"
+                ? { ok: true, payload, meta: { channel } }
+                : createGatewayInflightSuccess({ context, dedupeKey, payload, channel });
+            },
+            undefined,
+            (result) => {
+              if (request.action === "download-file" && result.ok) {
+                createGatewayInflightSuccess({
+                  context,
+                  dedupeKey,
+                  payload: result.payload,
+                  channel,
+                });
+              }
+            },
+          );
+        } catch (err) {
+          return createGatewayInflightFailure({ context, dedupeKey, channel, err }, authorize);
+        }
+      },
+    });
+  },
+  send: async ({ params: request, respond, context, client, sessionMutationCommitGuard }) => {
+    if (!assertValidParams(request, validateSendParams, "send", respond)) {
+      return;
+    }
+    const assertClientUploadAllowed = captureGatewayClientUploadCommitGuard({
+      method: "send",
+      requestParams: request,
+      client,
+      context,
+    });
+    const sessionGeneration = readInProcessSessionDeliveryGeneration(request);
+    const to = normalizeOptionalString(request.to) ?? "";
+    const message = request.message?.trim() ? request.message : "";
+    const mediaUrl = normalizeOptionalString(request.mediaUrl);
+    const mediaUrls = normalizeArrayBackedTrimmedStringList(request.mediaUrls);
+    const buffer = readStringValue(request.buffer);
+    if (!message && !mediaUrl && (mediaUrls?.length ?? 0) === 0 && !buffer) {
+      respondError(
+        respond,
+        ErrorCodes.INVALID_REQUEST,
+        "invalid send params: text or media is required",
       );
       return;
     }
-
-    const work = (async (): Promise<InflightResult> => {
-      try {
-        const resolved = resolveOutboundTarget({
-          channel: outboundChannel,
-          to,
-          cfg,
-          accountId,
-          mode: "explicit",
+    const requestedAccountId = normalizeOptionalString(request.accountId);
+    const replyToId = normalizeOptionalString(request.replyToId);
+    const threadId = normalizeOptionalString(request.threadId);
+    const messageActionAuthorization = resolveAgentRuntimeMessageActionAuthorization(client);
+    const messageActionConfig = resolveAgentRuntimeMessageActionConfig(client);
+    const messageAuthority = createMessageActionRuntimeAuthority({
+      client,
+      sessionMutationCommitGuard,
+      request: { action: "send", accountId: request.accountId, params: {} },
+      authorization: messageActionAuthorization,
+      assertClientUploadAllowed,
+    });
+    const hasAgentRuntimeAuthority = client?.internal?.agentRuntimeIdentity !== undefined;
+    const assertDirectAdapterHandoff = messageAuthority.assertDirectAdapterHandoff;
+    const onPlatformSendDispatch = messageAuthority.onPlatformSendDispatch;
+    await withMessageOperationRoute({
+      context,
+      prefix: "send",
+      idempotencyKey: request.idempotencyKey,
+      respond,
+      requestChannel: request.channel,
+      bindingAccountIds: [request.accountId],
+      routeAccountIds: (binding) => [requestedAccountId, binding?.reservedRoute?.accountId],
+      conflictMessage: "send account selections do not match",
+      authority: messageAuthority,
+      assertNewInputAllowed: assertClientUploadAllowed,
+      resolveChannel: async (requestChannel) => {
+        const resolved = await resolveRequestedChannel({
+          requestChannel,
+          unsupportedMessage: (input) => `unsupported channel: ${input}`,
+          context,
+          config: messageActionConfig,
+          rejectWebchatAsInternalOnly: true,
         });
-        if (!resolved.ok) {
-          return {
-            ok: false,
-            error: errorShape(ErrorCodes.INVALID_REQUEST, String(resolved.error)),
-            meta: { channel },
-          };
+        if ("error" in resolved) {
+          respond(false, undefined, resolved.error, undefined);
+          return undefined;
         }
-        const outboundDeps = context.deps ? createOutboundSendDeps(context.deps) : undefined;
-        const mirrorPayloads = normalizeReplyPayloadsForDelivery([
-          { text: message, mediaUrl, mediaUrls },
-        ]);
-        const mirrorText = mirrorPayloads
-          .map((payload) => payload.text)
-          .filter(Boolean)
-          .join("\n");
-        const mirrorMediaUrls = mirrorPayloads.flatMap(
-          (payload) => payload.mediaUrls ?? (payload.mediaUrl ? [payload.mediaUrl] : []),
-        );
-        const providedSessionKey =
-          typeof request.sessionKey === "string" && request.sessionKey.trim()
-            ? request.sessionKey.trim().toLowerCase()
-            : undefined;
-        const explicitAgentId =
-          typeof request.agentId === "string" && request.agentId.trim()
-            ? request.agentId.trim()
-            : undefined;
-        const sessionAgentId = providedSessionKey
-          ? resolveSessionAgentId({ sessionKey: providedSessionKey, config: cfg })
-          : undefined;
-        const defaultAgentId = resolveSessionAgentId({ config: cfg });
-        const effectiveAgentId = explicitAgentId ?? sessionAgentId ?? defaultAgentId;
-        // If callers omit sessionKey, derive a target session key from the outbound route.
-        const derivedRoute = !providedSessionKey
-          ? await resolveOutboundSessionRoute({
-              cfg,
-              channel,
-              agentId: effectiveAgentId,
-              accountId,
-              target: resolved.to,
-              threadId,
-            })
-          : null;
-        if (derivedRoute) {
-          await ensureOutboundSessionEntry({
+        const { cfg, channel } = resolved;
+        const plugin = resolveOutboundChannelPlugin({ channel, cfg });
+        if (!plugin) {
+          respondError(respond, ErrorCodes.INVALID_REQUEST, `unsupported channel: ${channel}`);
+          return undefined;
+        }
+        return { cfg, channel, plugin };
+      },
+      work: async ({ cfg, channel, accountId, idem, dedupeKey, authorize }) => {
+        try {
+          const resolvedTarget = await resolveGatewayOutboundTarget({
+            channel,
+            to,
             cfg,
-            agentId: effectiveAgentId,
+            accountId,
+          });
+          if (!resolvedTarget.ok) {
+            return {
+              ok: false,
+              error: resolvedTarget.error,
+              meta: { channel },
+            };
+          }
+          const idLikeTarget = await withChannelReadAuthority(
+            messageActionAuthorization?.scheduled ? assertDirectAdapterHandoff : undefined,
+            () =>
+              maybeResolvePluginMessagingTarget({
+                cfg,
+                channel,
+                input: resolvedTarget.to,
+                accountId,
+                requireIdLike: true,
+              }),
+          );
+          const deliveryTarget = idLikeTarget?.to ?? resolvedTarget.to;
+          // Preserve opaque, case-sensitive peer IDs (e.g. Matrix room ids) on an
+          // explicit session key instead of raw-lowercasing it.
+          // Non-enrolled channels still canonicalize to lowercase via the registry.
+          const providedSessionKey =
+            normalizeSessionKeyPreservingOpaquePeerIds(request.sessionKey) || undefined;
+          const explicitAgentId = normalizeOptionalString(request.agentId);
+          const sessionOwner = providedSessionKey
+            ? resolveRequestedSessionAgentId(cfg, providedSessionKey, explicitAgentId)
+            : undefined;
+          if (sessionOwner && !sessionOwner.ok) {
+            return { ok: false, error: sessionOwner.error, meta: { channel } };
+          }
+          let effectiveAgentId = explicitAgentId ?? sessionOwner?.agentId;
+          if (!effectiveAgentId) {
+            const implicitAgent = resolveRequestedSessionAgentId(cfg, "main");
+            if (!implicitAgent.ok) {
+              return { ok: false, error: implicitAgent.error, meta: { channel } };
+            }
+            effectiveAgentId = implicitAgent.agentId;
+          }
+          const sendArgs: Record<string, unknown> = {
+            mediaUrl,
+            mediaUrls,
+            buffer,
+            filename: normalizeOptionalString(request.filename),
+            contentType: normalizeOptionalString(request.contentType),
+          };
+          await hydrateAttachmentParamsForAction({
+            cfg,
             channel,
             accountId,
-            route: derivedRoute,
+            args: sendArgs,
+            action: "send",
+            assertClientUploadAllowed,
+            mediaPolicy: resolveAttachmentMediaPolicy({
+              mediaLocalRoots: getAgentScopedMediaLocalRoots(cfg, effectiveAgentId),
+            }),
           });
-        }
-        const outboundSession = buildOutboundSessionContext({
-          cfg,
-          agentId: effectiveAgentId,
-          sessionKey: providedSessionKey ?? derivedRoute?.sessionKey,
-        });
-        const results = await deliverOutboundPayloads({
-          cfg,
-          channel: outboundChannel,
-          to: resolved.to,
-          accountId,
-          payloads: [{ text: message, mediaUrl, mediaUrls }],
-          session: outboundSession,
-          gifPlayback: request.gifPlayback,
-          threadId: threadId ?? null,
-          deps: outboundDeps,
-          mirror: providedSessionKey
-            ? {
-                sessionKey: providedSessionKey,
-                agentId: effectiveAgentId,
-                text: mirrorText || message,
-                mediaUrls: mirrorMediaUrls.length > 0 ? mirrorMediaUrls : undefined,
-              }
-            : derivedRoute
-              ? {
-                  sessionKey: derivedRoute.sessionKey,
-                  agentId: effectiveAgentId,
-                  text: mirrorText || message,
-                  mediaUrls: mirrorMediaUrls.length > 0 ? mirrorMediaUrls : undefined,
-                }
-              : undefined,
-        });
+          const hydratedMediaUrl = normalizeOptionalString(sendArgs.mediaUrl);
+          const hydratedMediaUrls = normalizeArrayBackedTrimmedStringList(sendArgs.mediaUrls);
+          const outboundDeps = context.deps ? createOutboundSendDeps(context.deps) : undefined;
+          const outboundPayloads = [
+            {
+              text: message,
+              mediaUrl: hydratedMediaUrl,
+              mediaUrls: hydratedMediaUrls,
+              ...(request.asVoice === true ? { audioAsVoice: true } : {}),
+            },
+          ];
+          const derivedRoute = await resolveOutboundSessionRoute({
+            cfg,
+            channel,
+            agentId: effectiveAgentId,
+            accountId,
+            target: deliveryTarget,
+            currentSessionKey: providedSessionKey,
+            resolvedTarget: idLikeTarget,
+            replyToId,
+            threadId,
+            assertDirectAdapterHandoff,
+          });
+          const providedSessionBaseKey =
+            parseThreadSessionSuffix(providedSessionKey).baseSessionKey ?? providedSessionKey;
+          const shouldUseDerivedThreadSessionKey =
+            resolveChannelThreadAddressing(channel) === "message" &&
+            Boolean(providedSessionKey) &&
+            Boolean(normalizeOptionalString(derivedRoute?.threadId)) &&
+            normalizeOptionalLowercaseString(derivedRoute?.baseSessionKey) ===
+              normalizeOptionalLowercaseString(providedSessionBaseKey) &&
+            normalizeOptionalLowercaseString(derivedRoute?.sessionKey) !== providedSessionKey;
+          // Explicit session hints retain routing policy; only an admitted runtime is a producer.
+          const outboundSessionKey = shouldUseDerivedThreadSessionKey
+            ? derivedRoute?.sessionKey
+            : (providedSessionKey ?? derivedRoute?.sessionKey);
+          if (outboundSessionKey) {
+            const agentAccessError = authorizeGatewaySessionCreation({
+              cfg,
+              client,
+              agentId: effectiveAgentId,
+            });
+            if (agentAccessError) {
+              return { ok: false, error: agentAccessError, meta: { channel } };
+            }
+          }
+          if (outboundSessionKey && isAgentHarnessSessionKey(outboundSessionKey)) {
+            const { canonicalKey, entry } = await loadGatewaySessionEntryReadOnlyInWorker({
+              cfg,
+              key: outboundSessionKey,
+              assertActive: assertDirectAdapterHandoff,
+              excludeInternalEffects: true,
+            });
+            const missingHarnessSessionError = resolveMissingAgentHarnessSessionError(
+              canonicalKey,
+              entry,
+            );
+            if (missingHarnessSessionError) {
+              return {
+                ok: false,
+                error: errorShape(ErrorCodes.INVALID_REQUEST, missingHarnessSessionError),
+                meta: { channel },
+              };
+            }
+          }
+          // Durable route/session persistence commits only after platform
+          // evidence: a failed send must not rebind the folded main session's
+          // delivery route. First contacts bind before the canonical delivered row.
+          let outboundRoutePersisted = false;
+          const commitOutboundSessionRoute = async () => {
+            if (outboundRoutePersisted || !derivedRoute) {
+              return;
+            }
+            outboundRoutePersisted = true;
+            await ensureOutboundSessionEntry({
+              cfg,
+              channel,
+              accountId,
+              route: derivedRoute,
+              workerGuard: { assertCurrent: assertDirectAdapterHandoff },
+              creation: resolveSandboxedSessionCreation(client, cfg),
+              sourceSessionKey: client?.internal?.agentRuntimeIdentity?.sessionKey,
+            });
+          };
+          const outboundSession = buildOutboundSessionContext({
+            cfg,
+            agentId: effectiveAgentId,
+            sessionKey: client?.internal?.agentRuntimeIdentity?.sessionKey,
+            policySessionKey: outboundSessionKey,
+            conversationType: derivedRoute?.chatType,
+          });
+          // Target, attachment, route, and session preparation may all yield.
+          if (!authorize()) {
+            return createGatewayInflightAuthorityFailure({ context, dedupeKey, channel });
+          }
+          await messageAuthority.beforeDeliveryAttempt();
+          assertDirectAdapterHandoff?.();
+          const send = await sendDurableMessageBatchCore(
+            {
+              cfg,
+              channel,
+              to: deliveryTarget,
+              accountId,
+              payloads: outboundPayloads,
+              replyToId: replyToId ?? null,
+              session: outboundSession,
+              gifPlayback: request.gifPlayback,
+              forceDocument: request.forceDocument,
+              threadId: derivedRoute?.threadId ?? threadId ?? null,
+              deps: outboundDeps,
+              gatewayClientScopes: client?.connect?.scopes ?? [],
+              silent: request.silent,
+              formatting: request.parseMode ? { parseMode: request.parseMode } : undefined,
+              ...(sessionGeneration
+                ? {
+                    deliveryIntentId: idem,
+                    reusePendingDeliveryIntent: true,
+                    durability: "required" as const,
+                  }
+                : {}),
+              onDeliveryResult: commitOutboundSessionRoute,
+              onPlatformSendDispatch,
+              assertDirectAdapterHandoff,
+              skipQueue: hasAgentRuntimeAuthority,
+              transcriptRoute: derivedRoute ?? undefined,
+            },
+            undefined,
+            undefined,
+            sessionGeneration,
+          );
+          // Safety net for adapters whose results carry no platform identity:
+          // any partially or fully sent batch still binds the route.
+          if (send.status === "sent" || send.status === "partial_failed") {
+            await commitOutboundSessionRoute();
+          }
+          if (send.status === "failed") {
+            throw send.error;
+          }
+          if (send.status === "partial_failed") {
+            throw createChannelPartialDeliveryError(send.error, {
+              messageIds: send.results.map((result) => result.messageId),
+              receipt: send.receipt,
+              visibleReplySent: true,
+            });
+          }
+          if (
+            send.status === "suppressed" &&
+            send.reason === "cancelled_by_message_sending_hook" &&
+            !durableMessageBatchMayHaveReachedRecipient(send)
+          ) {
+            if (!authorize()) {
+              return createGatewayInflightAuthorityFailure({ context, dedupeKey, channel });
+            }
+            // Older clients treat every successful send response as delivery.
+            return createGatewayInflightResult({
+              context,
+              dedupeKey,
+              channel,
+              result: {
+                ok: false,
+                error: errorShape(
+                  ErrorCodes.INVALID_REQUEST,
+                  "Message was suppressed by a message_sending hook.",
+                  {
+                    retryable: false,
+                    details: { deliveryStatus: "suppressed", suppressionReason: send.reason },
+                  },
+                ),
+              },
+            });
+          }
+          const results = send.status === "sent" ? send.results : [];
 
-        const result = results.at(-1);
-        if (!result) {
-          throw new Error("No delivery result");
+          const result = results.at(-1);
+          if (!result) {
+            throw new Error("No delivery result");
+          }
+          const payload = buildGatewayDeliveryPayload({ runId: idem, channel, result });
+          return createGatewayInflightSuccess({
+            context,
+            dedupeKey,
+            payload,
+            channel,
+          });
+        } catch (err) {
+          return createGatewayInflightFailure({ context, dedupeKey, channel, err }, authorize);
         }
-        const payload: Record<string, unknown> = {
-          runId: idem,
-          messageId: result.messageId,
-          channel,
-        };
-        if ("chatId" in result) {
-          payload.chatId = result.chatId;
-        }
-        if ("channelId" in result) {
-          payload.channelId = result.channelId;
-        }
-        if ("toJid" in result) {
-          payload.toJid = result.toJid;
-        }
-        if ("conversationId" in result) {
-          payload.conversationId = result.conversationId;
-        }
-        context.dedupe.set(dedupeKey, {
-          ts: Date.now(),
-          ok: true,
-          payload,
-        });
-        return {
-          ok: true,
-          payload,
-          meta: { channel },
-        };
-      } catch (err) {
-        const error = errorShape(ErrorCodes.UNAVAILABLE, String(err));
-        context.dedupe.set(dedupeKey, {
-          ts: Date.now(),
-          ok: false,
-          error,
-        });
-        return { ok: false, error, meta: { channel, error: formatForLog(err) } };
-      }
-    })();
-
-    inflightMap.set(dedupeKey, work);
-    try {
-      const result = await work;
-      respond(result.ok, result.payload, result.error, result.meta);
-    } finally {
-      inflightMap.delete(dedupeKey);
-    }
-  },
-  poll: async ({ params, respond, context }) => {
-    const p = params;
-    if (!validatePollParams(p)) {
-      respond(
-        false,
-        undefined,
-        errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          `invalid poll params: ${formatValidationErrors(validatePollParams.errors)}`,
-        ),
-      );
-      return;
-    }
-    const request = p as {
-      to: string;
-      question: string;
-      options: string[];
-      maxSelections?: number;
-      durationSeconds?: number;
-      durationHours?: number;
-      silent?: boolean;
-      isAnonymous?: boolean;
-      threadId?: string;
-      channel?: string;
-      accountId?: string;
-      idempotencyKey: string;
-    };
-    const idem = request.idempotencyKey;
-    const cached = context.dedupe.get(`poll:${idem}`);
-    if (cached) {
-      respond(cached.ok, cached.payload, cached.error, {
-        cached: true,
-      });
-      return;
-    }
-    const to = request.to.trim();
-    const resolvedChannel = await resolveRequestedChannel({
-      requestChannel: request.channel,
-      unsupportedMessage: (input) => `unsupported poll channel: ${input}`,
+      },
     });
-    if ("error" in resolvedChannel) {
-      respond(false, undefined, resolvedChannel.error);
-      return;
-    }
-    const { cfg, channel } = resolvedChannel;
-    if (typeof request.durationSeconds === "number" && channel !== "telegram") {
-      respond(
-        false,
-        undefined,
-        errorShape(
-          ErrorCodes.INVALID_REQUEST,
-          "durationSeconds is only supported for Telegram polls",
-        ),
-      );
-      return;
-    }
-    if (typeof request.isAnonymous === "boolean" && channel !== "telegram") {
-      respond(
-        false,
-        undefined,
-        errorShape(ErrorCodes.INVALID_REQUEST, "isAnonymous is only supported for Telegram polls"),
-      );
-      return;
-    }
-    const poll = {
-      question: request.question,
-      options: request.options,
-      maxSelections: request.maxSelections,
-      durationSeconds: request.durationSeconds,
-      durationHours: request.durationHours,
-    };
-    const threadId =
-      typeof request.threadId === "string" && request.threadId.trim().length
-        ? request.threadId.trim()
-        : undefined;
-    const accountId =
-      typeof request.accountId === "string" && request.accountId.trim().length
-        ? request.accountId.trim()
-        : undefined;
-    try {
-      const plugin = resolveOutboundChannelPlugin({ channel, cfg });
-      const outbound = plugin?.outbound;
-      if (!outbound?.sendPoll) {
-        respond(
-          false,
-          undefined,
-          errorShape(ErrorCodes.INVALID_REQUEST, `unsupported poll channel: ${channel}`),
-        );
-        return;
-      }
-      const resolved = resolveOutboundTarget({
-        channel: channel,
-        to,
-        cfg,
-        accountId,
-        mode: "explicit",
-      });
-      if (!resolved.ok) {
-        respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, String(resolved.error)));
-        return;
-      }
-      const normalized = outbound.pollMaxOptions
-        ? normalizePollInput(poll, { maxOptions: outbound.pollMaxOptions })
-        : normalizePollInput(poll);
-      const result = await outbound.sendPoll({
-        cfg,
-        to: resolved.to,
-        poll: normalized,
-        accountId,
-        threadId,
-        silent: request.silent,
-        isAnonymous: request.isAnonymous,
-      });
-      const payload: Record<string, unknown> = {
-        runId: idem,
-        messageId: result.messageId,
-        channel,
-      };
-      if (result.toJid) {
-        payload.toJid = result.toJid;
-      }
-      if (result.channelId) {
-        payload.channelId = result.channelId;
-      }
-      if (result.conversationId) {
-        payload.conversationId = result.conversationId;
-      }
-      if (result.pollId) {
-        payload.pollId = result.pollId;
-      }
-      context.dedupe.set(`poll:${idem}`, {
-        ts: Date.now(),
-        ok: true,
-        payload,
-      });
-      respond(true, payload, undefined, { channel });
-    } catch (err) {
-      const error = errorShape(ErrorCodes.UNAVAILABLE, String(err));
-      context.dedupe.set(`poll:${idem}`, {
-        ts: Date.now(),
-        ok: false,
-        error,
-      });
-      respond(false, undefined, error, {
-        channel,
-        error: formatForLog(err),
-      });
-    }
   },
+  poll: pollHandler,
 };

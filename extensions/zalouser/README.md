@@ -6,7 +6,7 @@ OpenClaw extension for Zalo Personal Account messaging via native `zca-js` integ
 
 ## Features
 
-- Channel plugin integration with onboarding + QR login
+- Channel plugin integration with setup wizard + QR login
 - In-process listener/sender via `zca-js` (no external CLI)
 - Multi-account support
 - Agent tool integration (`zalouser`)
@@ -30,8 +30,9 @@ openclaw plugins install @openclaw/zalouser
 ### Option B: local source checkout
 
 ```bash
-openclaw plugins install ./extensions/zalouser
-cd ./extensions/zalouser && pnpm install
+PLUGIN_SRC=./path/to/local/zalouser-plugin
+openclaw plugins install "$PLUGIN_SRC"
+cd "$PLUGIN_SRC" && pnpm install
 ```
 
 Restart the Gateway after install.
@@ -111,8 +112,15 @@ Available actions: `send`, `image`, `link`, `friends`, `groups`, `me`, `status`
 ## Troubleshooting
 
 - Login not persisted: `openclaw channels logout --channel zalouser && openclaw channels login --channel zalouser`
-- Probe status: `openclaw channels status --probe`
+- Check status: `openclaw channels status --probe`
 - Name resolution issues (allowlist/groups): use numeric IDs or exact Zalo names
+
+## Runtime lifetime
+
+Managed registrations isolate restored API sessions, pending logins, and cached group
+information. Retirement releases that instance's in-memory state after admitted
+channel calls settle; it does not delete saved credentials. Standalone helper use
+retains process-local session reuse until explicit logout or process exit.
 
 ## Credits
 

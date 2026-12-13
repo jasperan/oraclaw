@@ -1,9 +1,8 @@
 import Foundation
-import OpenClawIPC
 import OSLog
 
 /// Lightweight SemVer helper (major.minor.patch only) for gateway compatibility checks.
-struct Semver: Comparable, CustomStringConvertible, Sendable {
+struct Semver: Comparable, CustomStringConvertible {
     let major: Int
     let minor: Int
     let patch: Int
@@ -13,9 +12,7 @@ struct Semver: Comparable, CustomStringConvertible, Sendable {
     }
 
     static func < (lhs: Semver, rhs: Semver) -> Bool {
-        if lhs.major != rhs.major { return lhs.major < rhs.major }
-        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
-        return lhs.patch < rhs.patch
+        (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
     }
 
     static func parse(_ raw: String?) -> Semver? {
@@ -28,8 +25,7 @@ struct Semver: Comparable, CustomStringConvertible, Sendable {
               let minor = Int(parts[1])
         else { return nil }
         // Strip prerelease suffix (e.g., "11-4" → "11", "5-beta.1" → "5")
-        let patchRaw = String(parts[2])
-        guard let patchToken = patchRaw.split(whereSeparator: { $0 == "-" || $0 == "+" }).first,
+        guard let patchToken = parts[2].split(whereSeparator: { $0 == "-" || $0 == "+" }).first,
               let patchNumeric = Int(patchToken)
         else {
             return nil
@@ -40,6 +36,33 @@ struct Semver: Comparable, CustomStringConvertible, Sendable {
     func compatible(with required: Semver) -> Bool {
         // Same major and not older than required.
         self.major == required.major && self >= required
+    }
+
+    static func satisfiesExpectedGatewayVersion(installed: String, expected: String?) -> Bool {
+        let installed = installed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expected = expected?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let installedVersion = Self.parse(installed) else { return false }
+        guard let expectedVersion = Self.parse(expected) else { return true }
+        if Self.isPrerelease(installed) || Self.isPrerelease(expected) {
+            return installed == expected
+        }
+        return installedVersion.compatible(with: expectedVersion)
+    }
+
+    static func isPrerelease(_ version: String?) -> Bool {
+        guard let version = version?.lowercased() else { return false }
+        let versionCore = version.split(
+            separator: "+",
+            maxSplits: 1,
+            omittingEmptySubsequences: false)[0]
+        if ["alpha", "beta"].contains(where: { lane in
+            versionCore.contains("-\(lane).") || versionCore.contains(".\(lane).")
+        }) {
+            return true
+        }
+        guard let separator = versionCore.firstIndex(of: "-") else { return false }
+        let suffix = versionCore[versionCore.index(after: separator)...]
+        return !suffix.split(separator: ".").allSatisfy { Int($0) != nil }
     }
 }
 
@@ -64,59 +87,180 @@ struct GatewayEnvironmentStatus: Equatable {
     }
 }
 
-struct GatewayCommandResolution {
-    let status: GatewayEnvironmentStatus
-    let command: [String]?
-}
-
 enum GatewayEnvironment {
     private static let logger = Logger(subsystem: "ai.openclaw", category: "gateway.env")
-    private static let supportedBindModes: Set<String> = ["loopback", "tailnet", "lan", "auto"]
+    private static let profilePortReservation: ProfileGatewayPortReservation = .acquire(
+        profile: .current,
+        port: GatewayEnvironment.selectedGatewayPort())
 
     static func gatewayPort() -> Int {
-        if let raw = ProcessInfo.processInfo.environment["OPENCLAW_GATEWAY_PORT"] {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let parsed = Int(trimmed), parsed > 0 { return parsed }
-        }
-        if let configPort = OpenClawConfigFile.gatewayPort(), configPort > 0 {
-            return configPort
-        }
-        let stored = UserDefaults.standard.integer(forKey: "gatewayPort")
-        return stored > 0 ? stored : 18789
+        guard AppProfile.current.isActive else { return self.selectedGatewayPort() }
+        return self.profilePortReservation.port
     }
 
-    static func expectedGatewayVersion() -> Semver? {
-        Semver.parse(self.expectedGatewayVersionString())
+    static func gatewayPort(root: [String: Any]) -> Int {
+        guard AppProfile.current.isActive else { return self.selectedGatewayPort(root: root) }
+        return self.profilePortReservation.port
+    }
+
+    static func profileGatewayPortConflict() -> String? {
+        guard AppProfile.current.isActive else { return nil }
+        return self.profilePortReservation.conflict
+    }
+
+    static var gatewayPortRequiresRestart: Bool {
+        AppProfile.current.isActive && self.profilePortReservation.port != self.selectedGatewayPort()
+    }
+
+    private static func selectedGatewayPort(root: [String: Any] = OpenClawConfigFile.loadDict()) -> Int {
+        self.resolvedGatewayPort(
+            environment: ProcessInfo.processInfo.environment,
+            configPort: OpenClawConfigFile.gatewayPort(root: root),
+            storedPort: AppDefaults.standard.integer(forKey: "gatewayPort"),
+            profile: .current)
+    }
+
+    static func resolvedGatewayPort(
+        environment: [String: String],
+        configPort: Int?,
+        storedPort: Int,
+        profile: AppProfile) -> Int
+    {
+        if let raw = environment["OPENCLAW_GATEWAY_PORT"] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let parsed = Int(trimmed), (1...65535).contains(parsed) { return parsed }
+        }
+        if let configPort, (1...65535).contains(configPort) {
+            return configPort
+        }
+        return (1...65535).contains(storedPort) ? storedPort : profile.defaultGatewayPort
+    }
+
+    static func appVersionString() -> String? {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?.nonEmpty
     }
 
     static func expectedGatewayVersionString() -> String? {
-        let bundleVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-        let trimmed = bundleVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed?.isEmpty == false) ? trimmed : nil
+        CLIInstallPolicy.requiredGatewayVersionString(
+            appVersion: self.appVersionString(),
+            isDebug: CLIInstallBuild.isDebug)
     }
 
-    /// Exposed for tests so we can inject fake version checks without rewriting bundle metadata.
-    static func expectedGatewayVersion(from versionString: String?) -> Semver? {
-        Semver.parse(versionString)
+    static func check() async -> GatewayEnvironmentStatus {
+        if BundledRuntime.isBundledApp {
+            do {
+                _ = try BundledRuntime.resolve(bundle: .main)
+                return try await self.checkBundledRuntime()
+            } catch {
+                return GatewayEnvironmentStatus(
+                    kind: .error(error.localizedDescription),
+                    nodeVersion: nil,
+                    gatewayVersion: nil,
+                    requiredGateway: self.appVersionString(),
+                    message: error.localizedDescription)
+            }
+        }
+        let searchPaths = await CommandResolver.preferredPathsAsync()
+        return await self.resolveEnvironment(searchPaths: searchPaths)
     }
 
-    static func check() -> GatewayEnvironmentStatus {
+    private static func checkBundledRuntime() async throws -> GatewayEnvironmentStatus {
+        let expected = self.appVersionString()
+        let runtime = try BundledRuntime.seeded()
+        guard let arguments = GatewayLaunchAgentManager.launchdProgramArguments() else {
+            throw GatewayHostingError(message: "The installed Gateway service command could not be inspected.")
+        }
+        let serviceCLI = GatewayLaunchAgentManager.installedServiceCLI()
+        guard arguments.isEmpty || serviceCLI != nil else {
+            throw GatewayHostingError(message: "The installed Gateway service command could not be inspected.")
+        }
+        // Service pins are concrete build paths and can lag behind runtime/current.
+        // Probe their owner before considering the terminal shim's selected seed.
+        let cli = serviceCLI ?? runtime.map {
+            GatewayLaunchAgentManager.InstalledServiceCLI(
+                prefix: $0.cliCommand, sqliteLibrary: $0.sqliteLibrary.path)
+        }
+        let status: CLIInstaller.Status = if let cli {
+            await CLIInstaller.managedStatus(
+                expectedVersion: expected, installedCLI: cli, usesBundledRuntime: false)
+        } else {
+            .missing(location: "")
+        }
+        let seedMatchesBundle = runtime.map { (try? BundledRuntime.resolve(root: $0.root, bundle: .main)) != nil }
+            ?? false
+        let pending = PostAppUpdateReceiptStore.pending(currentVersion: expected)
+        // The primary hello belongs to a remote Gateway in remote mode, not this local companion.
+        let connection = await GatewayConnection.shared.connectionSummary()
+        let connectedVersion = CommandResolver.connectionModeIsRemote() ? nil : connection.gatewayVersion
+        return self.bundledEnvironmentStatus(
+            installed: status,
+            expected: expected,
+            connectedVersion: connectedVersion,
+            seedMatchesBundle: seedMatchesBundle,
+            recoveryPending: pending.map { $0.coreUpdatePending || $0.hasPendingRuntimeMigration } ?? false)
+    }
+
+    static func bundledEnvironmentStatus(
+        installed: CLIInstaller.Status,
+        expected: String?,
+        connectedVersion: String?,
+        seedMatchesBundle: Bool,
+        recoveryPending: Bool) -> GatewayEnvironmentStatus
+    {
+        let installedVersion: String? = switch installed {
+        case let .ready(_, version): version
+        case let .incompatible(_, found, _): found
+        case .missing, .unusable: nil
+        }
+        let version = connectedVersion ?? installedVersion
+        let newerGateway = if let version, let expected {
+            CLIInstallPrompter.isManagedUpgrade(found: expected, required: version)
+        } else {
+            false
+        }
+        let kind: GatewayEnvironmentKind
+        let message: String
+        if let version, let expected,
+           !Semver.satisfiesExpectedGatewayVersion(installed: version, expected: expected)
+        {
+            kind = .incompatible(found: version, required: expected)
+            message = """
+            Gateway version \(version) is incompatible with app \(expected);
+            open Connection settings to update or set up the Gateway.
+            """
+        } else if case .missing = installed {
+            kind = .missingGateway
+            message = "The bundled Gateway has not been prepared."
+        } else if !installed.isReady || recoveryPending || (!newerGateway && !seedMatchesBundle) {
+            message = "The managed runtime does not match the updated Mac app."
+            kind = .error(message)
+        } else {
+            kind = .ok
+            message = "Bundled Bun runtime; Gateway \(version ?? "unknown")"
+        }
+        return GatewayEnvironmentStatus(
+            kind: kind,
+            nodeVersion: nil,
+            gatewayVersion: version,
+            requiredGateway: expected,
+            message: message)
+    }
+
+    private static func resolveEnvironment(searchPaths: [String]) async -> GatewayEnvironmentStatus {
         let start = Date()
         defer {
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
             if elapsedMs > 500 {
                 self.logger.warning("gateway env check slow (\(elapsedMs, privacy: .public)ms)")
-            } else {
-                self.logger.debug("gateway env check ok (\(elapsedMs, privacy: .public)ms)")
             }
         }
-        let expected = self.expectedGatewayVersion()
         let expectedString = self.expectedGatewayVersionString()
+        let expected = Semver.parse(expectedString)
 
         let projectRoot = CommandResolver.projectRoot()
         let projectEntrypoint = CommandResolver.gatewayEntrypoint(in: projectRoot)
 
-        switch RuntimeLocator.resolve(searchPaths: CommandResolver.preferredPaths()) {
+        switch await RuntimeLocator.resolve(searchPaths: searchPaths) {
         case let .failure(err):
             return GatewayEnvironmentStatus(
                 kind: .missingNode,
@@ -125,7 +269,7 @@ enum GatewayEnvironment {
                 requiredGateway: expectedString,
                 message: RuntimeLocator.describeFailure(err))
         case let .success(runtime):
-            let gatewayBin = CommandResolver.openclawExecutable()
+            let gatewayBin = CommandResolver.openclawExecutable(searchPaths: searchPaths)
 
             if gatewayBin == nil, projectEntrypoint == nil {
                 return GatewayEnvironmentStatus(
@@ -136,31 +280,41 @@ enum GatewayEnvironment {
                     message: "openclaw CLI not found in PATH; install the CLI.")
             }
 
-            let installed = gatewayBin.flatMap { self.readGatewayVersion(binary: $0) }
-                ?? self.readLocalGatewayVersion(projectRoot: projectRoot)
+            let installedRaw = await self.installedGatewayVersion(
+                gatewayBin: gatewayBin,
+                projectRoot: projectRoot,
+                searchPaths: searchPaths)
+            if let gatewayBin, installedRaw == nil {
+                let message = "OpenClaw Gateway at \(gatewayBin) could not be verified; reinstall or repair it."
+                return GatewayEnvironmentStatus(
+                    kind: .error(message),
+                    nodeVersion: runtime.version.description,
+                    gatewayVersion: nil,
+                    requiredGateway: expectedString,
+                    message: message)
+            }
+            let installed = Semver.parse(installedRaw)
 
-            if let expected, let installed, !installed.compatible(with: expected) {
+            if let expected, let installedRaw, installed != nil,
+               !Semver.satisfiesExpectedGatewayVersion(installed: installedRaw, expected: expectedString)
+            {
                 let expectedText = expectedString ?? expected.description
                 return GatewayEnvironmentStatus(
-                    kind: .incompatible(found: installed.description, required: expectedText),
+                    kind: .incompatible(found: installedRaw, required: expectedText),
                     nodeVersion: runtime.version.description,
-                    gatewayVersion: installed.description,
+                    gatewayVersion: installedRaw,
                     requiredGateway: expectedText,
                     message: """
-                    Gateway version \(installed.description) is incompatible with app \(expectedText);
-                    install or update the global package.
+                    Gateway version \(installedRaw) is incompatible with app \(expectedText);
+                    open Connection settings to update or set up the Gateway.
                     """)
             }
 
             let gatewayLabel = gatewayBin != nil ? "global" : "local"
-            let gatewayVersionText = installed?.description ?? "unknown"
-            // Avoid repeating "(local)" twice; if using the local entrypoint, show the path once.
-            let localPathHint = gatewayBin == nil && projectEntrypoint != nil
-                ? " (local: \(projectEntrypoint ?? "unknown"))"
-                : ""
+            let gatewayVersionText = installedRaw ?? "unknown"
             let gatewayLabelText = gatewayBin != nil
                 ? "(\(gatewayLabel))"
-                : localPathHint.isEmpty ? "(\(gatewayLabel))" : localPathHint
+                : " (local: \(projectEntrypoint ?? "unknown"))"
             return GatewayEnvironmentStatus(
                 kind: .ok,
                 nodeVersion: runtime.version.description,
@@ -170,175 +324,51 @@ enum GatewayEnvironment {
         }
     }
 
-    static func resolveGatewayCommand() -> GatewayCommandResolution {
-        let start = Date()
-        defer {
-            let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-            if elapsedMs > 500 {
-                self.logger.warning("gateway command resolve slow (\(elapsedMs, privacy: .public)ms)")
-            } else {
-                self.logger.debug("gateway command resolve ok (\(elapsedMs, privacy: .public)ms)")
-            }
-        }
-        let projectRoot = CommandResolver.projectRoot()
-        let projectEntrypoint = CommandResolver.gatewayEntrypoint(in: projectRoot)
-        let status = self.check()
-        let gatewayBin = CommandResolver.openclawExecutable()
-        let runtime = RuntimeLocator.resolve(searchPaths: CommandResolver.preferredPaths())
-
-        guard case .ok = status.kind else {
-            return GatewayCommandResolution(status: status, command: nil)
-        }
-
-        let port = self.gatewayPort()
-        if let gatewayBin {
-            let bind = self.preferredGatewayBind() ?? "loopback"
-            let cmd = [gatewayBin, "gateway-daemon", "--port", "\(port)", "--bind", bind]
-            return GatewayCommandResolution(status: status, command: cmd)
-        }
-
-        if let entry = projectEntrypoint,
-           case let .success(resolvedRuntime) = runtime
-        {
-            let bind = self.preferredGatewayBind() ?? "loopback"
-            let cmd = [resolvedRuntime.path, entry, "gateway-daemon", "--port", "\(port)", "--bind", bind]
-            return GatewayCommandResolution(status: status, command: cmd)
-        }
-
-        return GatewayCommandResolution(status: status, command: nil)
-    }
-
-    private static func preferredGatewayBind() -> String? {
-        if CommandResolver.connectionModeIsRemote() {
-            return nil
-        }
-        if let env = ProcessInfo.processInfo.environment["OPENCLAW_GATEWAY_BIND"] {
-            let trimmed = env.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if self.supportedBindModes.contains(trimmed) {
-                return trimmed
-            }
-        }
-
-        let root = OpenClawConfigFile.loadDict()
-        if let gateway = root["gateway"] as? [String: Any],
-           let bind = gateway["bind"] as? String
-        {
-            let trimmed = bind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if self.supportedBindModes.contains(trimmed) {
-                return trimmed
-            }
-        }
-
-        return nil
-    }
-
-    static func installGlobal(version: Semver?, statusHandler: @escaping @Sendable (String) -> Void) async {
-        await self.installGlobal(versionString: version?.description, statusHandler: statusHandler)
-    }
-
-    static func installGlobal(versionString: String?, statusHandler: @escaping @Sendable (String) -> Void) async {
-        let preferred = CommandResolver.preferredPaths().joined(separator: ":")
-        let trimmed = versionString?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let target: String = if let trimmed, !trimmed.isEmpty {
-            trimmed
-        } else {
-            "latest"
-        }
-        let npm = CommandResolver.findExecutable(named: "npm")
-        let pnpm = CommandResolver.findExecutable(named: "pnpm")
-        let bun = CommandResolver.findExecutable(named: "bun")
-        let (label, cmd): (String, [String]) =
-            if let npm {
-                ("npm", [npm, "install", "-g", "openclaw@\(target)"])
-            } else if let pnpm {
-                ("pnpm", [pnpm, "add", "-g", "openclaw@\(target)"])
-            } else if let bun {
-                ("bun", [bun, "add", "-g", "openclaw@\(target)"])
-            } else {
-                ("npm", ["npm", "install", "-g", "openclaw@\(target)"])
-            }
-
-        statusHandler("Installing openclaw@\(target) via \(label)…")
-
-        func summarize(_ text: String) -> String? {
-            let lines = text
-                .split(whereSeparator: \.isNewline)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            guard let last = lines.last else { return nil }
-            let normalized = last.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            return normalized.count > 200 ? String(normalized.prefix(199)) + "…" : normalized
-        }
-
-        let response = await ShellExecutor.runDetailed(command: cmd, cwd: nil, env: ["PATH": preferred], timeout: 300)
-        if response.success {
-            statusHandler("Installed openclaw@\(target)")
-        } else {
-            if response.timedOut {
-                statusHandler("Install failed: timed out. Check your internet connection and try again.")
-                return
-            }
-
-            let exit = response.exitCode.map { "exit \($0)" } ?? (response.errorMessage ?? "failed")
-            let detail = summarize(response.stderr) ?? summarize(response.stdout)
-            if let detail {
-                statusHandler("Install failed (\(exit)): \(detail)")
-            } else {
-                statusHandler("Install failed (\(exit))")
-            }
-        }
-    }
-
     // MARK: - Internals
 
-    private static func readGatewayVersion(binary: String) -> Semver? {
-        let start = Date()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = ["--version"]
-        process.environment = ["PATH": CommandResolver.preferredPaths().joined(separator: ":")]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            let data = try process.runAndReadToEnd(from: pipe)
-            let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-            if elapsedMs > 500 {
-                self.logger.warning(
-                    """
-                    gateway --version slow (\(elapsedMs, privacy: .public)ms) \
-                    bin=\(binary, privacy: .public)
-                    """)
-            } else {
-                self.logger.debug(
-                    """
-                    gateway --version ok (\(elapsedMs, privacy: .public)ms) \
-                    bin=\(binary, privacy: .public)
-                    """)
-            }
-            let raw = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return Semver.parse(raw)
-        } catch {
-            let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-            self.logger.error(
-                """
-                gateway --version failed (\(elapsedMs, privacy: .public)ms) \
-                bin=\(binary, privacy: .public) \
-                err=\(error.localizedDescription, privacy: .public)
-                """)
-            return nil
+    static func normalizeGatewayVersionOutput(_ raw: String?) -> String? {
+        guard var normalized = raw?.nonEmpty else { return nil }
+        if normalized.lowercased().hasPrefix("openclaw ") {
+            normalized = String(normalized.dropFirst("openclaw ".count))
         }
+        // Strip trailing commit metadata, e.g. "2026.4.2 (d74a122)" → "2026.4.2"
+        if let parenRange = normalized.range(of: #"\s*\([0-9a-fA-F]+\)\s*$"#, options: .regularExpression) {
+            normalized = String(normalized[normalized.startIndex..<parenRange.lowerBound])
+        }
+        return normalized
     }
 
-    private static func readLocalGatewayVersion(projectRoot: URL) -> Semver? {
+    static func installedGatewayVersion(
+        gatewayBin: String?,
+        projectRoot: URL,
+        searchPaths: [String]) async -> String?
+    {
+        if let gatewayBin {
+            return await self.readGatewayVersion(binary: gatewayBin, searchPaths: searchPaths)
+        }
+        return self.readLocalGatewayVersion(projectRoot: projectRoot)
+    }
+
+    private static func readGatewayVersion(binary: String, searchPaths: [String]) async -> String? {
+        let raw = await ExecutableVersionProbe.read(
+            binary: binary,
+            pathEnv: searchPaths.joined(separator: ":"),
+            logger: self.logger,
+            label: "gateway")
+        guard let normalized = self.normalizeGatewayVersionOutput(raw),
+              Semver.parse(normalized) != nil
+        else { return nil }
+        return normalized
+    }
+
+    private static func readLocalGatewayVersion(projectRoot: URL) -> String? {
         let pkg = projectRoot.appendingPathComponent("package.json")
         guard let data = try? Data(contentsOf: pkg) else { return nil }
         guard
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let version = json["version"] as? String
         else { return nil }
-        return Semver.parse(version)
+        guard Semver.parse(version) != nil else { return nil }
+        return version.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

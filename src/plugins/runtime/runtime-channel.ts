@@ -1,5 +1,5 @@
+import { convertMarkdownTables } from "../../../packages/markdown-core/src/tables.js";
 import { resolveEffectiveMessagesConfig, resolveHumanDelayConfig } from "../../agents/identity.js";
-import { handleSlackAction } from "../../agents/tools/slack-actions.js";
 import {
   chunkByNewline,
   chunkMarkdownText,
@@ -15,109 +15,309 @@ import {
   shouldComputeCommandAuthorized,
 } from "../../auto-reply/command-detection.js";
 import { shouldHandleTextCommands } from "../../auto-reply/commands-registry.js";
-import { withReplyDispatcher } from "../../auto-reply/dispatch.js";
 import {
-  formatAgentEnvelope,
-  formatInboundEnvelope,
-  resolveEnvelopeFormatOptions,
-} from "../../auto-reply/envelope.js";
+  settleReplyDispatcher,
+  withReplyDispatcher,
+} from "../../auto-reply/dispatch-dispatcher.js";
+import { formatAgentEnvelope, resolveEnvelopeFormatOptions } from "../../auto-reply/envelope.js";
+import type {
+  GetReplyOptions,
+  TurnAdoptionLifecycle,
+} from "../../auto-reply/get-reply-options.types.js";
 import {
   createInboundDebouncer,
   resolveInboundDebounceMs,
 } from "../../auto-reply/inbound-debounce.js";
-import { dispatchReplyFromConfig } from "../../auto-reply/reply/dispatch-from-config.js";
+import type { InternalGetReplyOptions } from "../../auto-reply/reply/get-reply.types.js";
 import { finalizeInboundContext } from "../../auto-reply/reply/inbound-context.js";
 import {
   buildMentionRegexes,
   matchesMentionPatterns,
   matchesMentionWithExplicit,
 } from "../../auto-reply/reply/mentions.js";
-import { dispatchReplyWithBufferedBlockDispatcher } from "../../auto-reply/reply/provider-dispatcher.js";
+import { replyCallbackCustody } from "../../auto-reply/reply/reply-callback-custody.js";
 import { createReplyDispatcherWithTyping } from "../../auto-reply/reply/reply-dispatcher.js";
-import { removeAckReactionAfterReply, shouldAckReaction } from "../../channels/ack-reactions.js";
+import {
+  createAckReactionHandle,
+  removeAckReactionAfterReply,
+  removeAckReactionHandleAfterReply,
+  shouldAckReaction,
+} from "../../channels/ack-reactions.js";
 import { resolveCommandAuthorizedFromAuthorizers } from "../../channels/command-gating.js";
-import { discordMessageActions } from "../../channels/plugins/actions/discord.js";
-import { signalMessageActions } from "../../channels/plugins/actions/signal.js";
-import { telegramMessageActions } from "../../channels/plugins/actions/telegram.js";
+import { buildChannelInboundEventContext } from "../../channels/inbound-event/context.js";
+import {
+  implicitMentionKindWhen,
+  resolveInboundMentionDecision,
+} from "../../channels/mention-gating.js";
+import {
+  createChannelIngressPolicyResolver,
+  resolveChannelIngressPolicy,
+  resolveStableChannelIngressPolicy,
+} from "../../channels/message-access/runtime.js";
+import {
+  setChannelConversationBindingIdleTimeoutBySessionKey,
+  setChannelConversationBindingIdleTimeoutBySessionKeyAsync,
+  setChannelConversationBindingMaxAgeBySessionKey,
+  setChannelConversationBindingMaxAgeBySessionKeyAsync,
+} from "../../channels/plugins/conversation-bindings.js";
+import { loadChannelOutboundAdapter } from "../../channels/plugins/outbound/load.js";
 import { recordInboundSession } from "../../channels/session.js";
+import type {
+  ChannelTurnDeliveryAdapter,
+  ChannelTurnResult,
+  RunChannelTurnParams,
+} from "../../channels/turn/types.js";
 import {
   resolveChannelGroupPolicy,
   resolveChannelGroupRequireMention,
 } from "../../config/group-policy.js";
 import { resolveMarkdownTableMode } from "../../config/markdown-tables.js";
+import { resolveSessionStorePathCore } from "../../config/sessions.js";
 import {
-  readSessionUpdatedAt,
-  recordSessionMetaFromInbound,
-  resolveStorePath,
-  updateLastRoute,
-} from "../../config/sessions.js";
-import { auditDiscordChannelPermissions } from "../../discord/audit.js";
-import {
-  listDiscordDirectoryGroupsLive,
-  listDiscordDirectoryPeersLive,
-} from "../../discord/directory-live.js";
-import { monitorDiscordProvider } from "../../discord/monitor.js";
-import { probeDiscord } from "../../discord/probe.js";
-import { resolveDiscordChannelAllowlist } from "../../discord/resolve-channels.js";
-import { resolveDiscordUserAllowlist } from "../../discord/resolve-users.js";
-import { sendMessageDiscord, sendPollDiscord } from "../../discord/send.js";
-import { monitorIMessageProvider } from "../../imessage/monitor.js";
-import { probeIMessage } from "../../imessage/probe.js";
-import { sendMessageIMessage } from "../../imessage/send.js";
+  resolveSessionEntryResetFreshness,
+  resolveSessionEntryResetFreshnessAsync,
+} from "../../config/sessions/entry-freshness.js";
+import { recordInboundSessionMeta } from "../../config/sessions/session-accessor.js";
+import { readSessionUpdatedAtInWorker } from "../../config/sessions/session-entry-read-runtime.js";
 import { getChannelActivity, recordChannelActivity } from "../../infra/channel-activity.js";
-import {
-  listLineAccountIds,
-  normalizeAccountId as normalizeLineAccountId,
-  resolveDefaultLineAccountId,
-  resolveLineAccount,
-} from "../../line/accounts.js";
-import { monitorLineProvider } from "../../line/monitor.js";
-import { probeLineBot } from "../../line/probe.js";
-import {
-  createQuickReplyItems,
-  pushFlexMessage,
-  pushLocationMessage,
-  pushMessageLine,
-  pushMessagesLine,
-  pushTemplateMessage,
-  pushTextMessageWithQuickReplies,
-  sendMessageLine,
-} from "../../line/send.js";
-import { buildTemplateMessageFromPayload } from "../../line/template-messages.js";
-import { convertMarkdownTables } from "../../markdown/tables.js";
-import { fetchRemoteMedia } from "../../media/fetch.js";
-import { saveMediaBuffer } from "../../media/store.js";
+import { readRemoteMediaBuffer, saveRemoteMedia, saveResponseMedia } from "../../media/fetch.js";
+import { deleteMediaBuffer, saveMediaBuffer } from "../../media/store.js";
 import { buildPairingReply } from "../../pairing/pairing-messages.js";
 import {
   readChannelAllowFromStore,
+  removeChannelAllowFromStoreEntry,
   upsertChannelPairingRequest,
 } from "../../pairing/pairing-store.js";
+import {
+  publicChannelTurn,
+  publicChannelTurnParams,
+  type PublicChannelTurnParams,
+} from "../../plugin-sdk/reply-options.js";
+import { copyMutableSessionEntry } from "../../plugin-sdk/session-store-runtime-internal.js";
+import {
+  readSessionUpdatedAt,
+  updateLastRoute,
+  updateLastRouteWithAuthority,
+} from "../../plugin-sdk/session-store-runtime.js";
 import { buildAgentSessionKey, resolveAgentRoute } from "../../routing/resolve-route.js";
-import { monitorSignalProvider } from "../../signal/index.js";
-import { probeSignal } from "../../signal/probe.js";
-import { sendMessageSignal } from "../../signal/send.js";
+import { createLazyRuntimeMethod, createLazyRuntimeModule } from "../../shared/lazy-runtime.js";
+import { dispatchReplyWithBufferedBlockDispatcher } from "../legacy-sdk-reply-dispatch.js";
+import { pluginInstanceInvocation } from "../plugin-instance-invocation.js";
 import {
-  listSlackDirectoryGroupsLive,
-  listSlackDirectoryPeersLive,
-} from "../../slack/directory-live.js";
-import { monitorSlackProvider } from "../../slack/index.js";
-import { probeSlack } from "../../slack/probe.js";
-import { resolveSlackChannelAllowlist } from "../../slack/resolve-channels.js";
-import { resolveSlackUserAllowlist } from "../../slack/resolve-users.js";
-import { sendMessageSlack } from "../../slack/send.js";
-import {
-  auditTelegramGroupMembership,
-  collectTelegramUnmentionedGroupIds,
-} from "../../telegram/audit.js";
-import { monitorTelegramProvider } from "../../telegram/monitor.js";
-import { probeTelegram } from "../../telegram/probe.js";
-import { sendMessageTelegram, sendPollTelegram } from "../../telegram/send.js";
-import { resolveTelegramToken } from "../../telegram/token.js";
-import { createRuntimeWhatsApp } from "./runtime-whatsapp.js";
+  getPluginInstanceOwner,
+  getPluginOriginalValue,
+  getPluginValueInstance,
+} from "../plugin-instance-scope.js";
+import type { PluginInstanceConsumer } from "../plugin-instance.types.js";
+import { createChannelRuntimeContextRegistry } from "./channel-runtime-contexts.js";
+import { getPluginRuntimeGenerationRegistry } from "./generation-state.js";
 import type { PluginRuntime } from "./types.js";
 
-export function createRuntimeChannel(): PluginRuntime["channel"] {
-  return {
+// Text and registration helpers must not initialize the agent dispatch graph.
+const dispatchLowLevelChannelReplyFromConfig = createLazyRuntimeMethod(
+  createLazyRuntimeModule(() => import("../../auto-reply/reply/dispatch-from-config.js")),
+  (runtime) => runtime.dispatchLowLevelChannelReplyFromConfig,
+);
+const loadChannelTurnLifecycle = createLazyRuntimeModule(
+  () => import("../../channels/turn/lifecycle.js"),
+);
+const dispatchAssembledChannelTurnCore = createLazyRuntimeMethod(
+  loadChannelTurnLifecycle,
+  (runtime) => runtime.dispatchAssembledChannelTurn,
+);
+function bindChannelCallbacks<T extends object>(callbacks: T, consumer: PluginInstanceConsumer): T {
+  const instance = getPluginValueInstance(consumer.wrap(() => undefined))!;
+  const original = getPluginOriginalValue(callbacks, instance);
+  // SAFETY: Only the creating instance can restore this callback object's original shape.
+  const owned = consumer.wrap((original ?? callbacks) as T);
+  return new Proxy(owned, {
+    get: (target, key) =>
+      consumer.run(() => {
+        const value: unknown = Reflect.get(target, key, target);
+        if (key === "onQueuedFollowupReplyBatch" && typeof value === "function") {
+          const originalCallback = getPluginOriginalValue(value, instance);
+          return typeof originalCallback === "function"
+            ? consumer.wrap(
+                new Proxy(originalCallback, {
+                  apply: (_target, _receiver, args) => Reflect.apply(value, undefined, args),
+                  construct: (_target, args, newTarget) =>
+                    Reflect.construct(value, args, newTarget),
+                }),
+              )
+            : value;
+        }
+        return value && typeof value === "object"
+          ? (getPluginOriginalValue(value, instance) ?? value)
+          : value;
+      }),
+  });
+}
+type ChannelDeliveryCustody = { retain: () => () => void };
+
+function bindChannelDelivery<
+  T extends {
+    delivery: object;
+    replyOptions?: GetReplyOptions;
+    turnAdoptionLifecycle?: TurnAdoptionLifecycle;
+  },
+>(params: T, consumer?: PluginInstanceConsumer, custody?: ChannelDeliveryCustody): T {
+  let replyOptions: InternalGetReplyOptions | undefined = params.replyOptions;
+  let adoption: TurnAdoptionLifecycle | undefined;
+  const source = params.turnAdoptionLifecycle ?? replyOptions?.turnAdoptionLifecycle;
+  if (consumer && custody) {
+    adoption = source && bindChannelCallbacks(source, consumer);
+    replyOptions = {
+      // Restore same-owner data before copying a prewrapped options object.
+      ...(replyOptions ? bindChannelCallbacks(replyOptions, consumer) : {}),
+      [replyCallbackCustody]: custody,
+      ...(adoption ? { turnAdoptionLifecycle: adoption } : {}),
+    };
+  }
+  return consumer
+    ? {
+        ...params,
+        delivery: consumer.wrap(params.delivery),
+        ...(adoption ? { turnAdoptionLifecycle: adoption } : {}),
+        ...(replyOptions ? { replyOptions: bindChannelCallbacks(replyOptions, consumer) } : {}),
+      }
+    : params;
+}
+async function withChannelDeliveryCustody<T, R>(
+  params: T,
+  dispatch: (
+    params: T,
+    consumer?: PluginInstanceConsumer,
+    custody?: ChannelDeliveryCustody,
+  ) => Promise<R>,
+): Promise<R> {
+  const invocation = pluginInstanceInvocation.getStore();
+  const owner = invocation && getPluginInstanceOwner(invocation.instance);
+  const generation = getPluginRuntimeGenerationRegistry();
+  const consumer = owner?.instance?.retainConsumer(
+    undefined,
+    generation?.plugins.includes(owner.record) ? generation : owner.registry,
+  );
+  let references = 1;
+  const release = () => {
+    if (--references === 0) {
+      consumer?.release();
+    }
+  };
+  const custody: ChannelDeliveryCustody | undefined = consumer && {
+    retain: () =>
+      consumer.run(() => {
+        references++;
+        return release;
+      }),
+  };
+  try {
+    return await dispatch(params, consumer, custody);
+  } finally {
+    release();
+  }
+}
+const dispatchAssembledChannelTurn: PluginRuntime["channel"]["inbound"]["dispatchReply"] = (
+  params,
+) =>
+  withChannelDeliveryCustody(params, (turn, consumer, custody) =>
+    dispatchAssembledChannelTurnCore(
+      publicChannelTurn(bindChannelDelivery(turn, consumer, custody)),
+    ),
+  );
+const loadPreparedChannelTurn = createLazyRuntimeModule(
+  () => import("../../channels/turn/execution.js"),
+);
+const runPreparedChannelTurn: PluginRuntime["channel"]["inbound"]["runPreparedReply"] = async (
+  params,
+) => (await loadPreparedChannelTurn()).runPreparedChannelTurn(params);
+const runChannelTurnCore = createLazyRuntimeMethod(
+  createLazyRuntimeModule(() => import("../../channels/turn/run-channel-turn.js")),
+  (runtime) => runtime.runChannelTurn,
+  // SAFETY: Forwarding async overloads unchanged preserves the raw-event and dispatch-result generics.
+) as typeof import("../../channels/turn/run-channel-turn.js").runChannelTurn;
+const runChannelTurn = ((params: Parameters<typeof runChannelTurnCore>[0]) =>
+  withChannelDeliveryCustody(params, (turn, consumer, custody) => {
+    if (!consumer || !custody) {
+      return runChannelTurnCore(publicChannelTurnParams(turn));
+    }
+    const adapter = bindChannelCallbacks(turn.adapter, consumer);
+    const resolveTurn: typeof adapter.resolveTurn = async (...args) => {
+      const resolved = await adapter.resolveTurn(...args);
+      const instance = getPluginValueInstance(consumer.wrap(() => undefined))!;
+      // SAFETY: Exact-owner restoration preserves the adapter's resolved turn contract.
+      const original = (getPluginOriginalValue(resolved, instance) ?? resolved) as typeof resolved;
+      if (!("delivery" in original)) {
+        return original;
+      }
+      if (turn.turnAdoptionLifecycle) {
+        // Core assembly selects this top-level lifecycle, not the resolved turn's.
+        // Prepared dispatch closures keep their original exact lifecycle identity.
+        preparedTurn.turnAdoptionLifecycle = bindChannelCallbacks(
+          turn.turnAdoptionLifecycle,
+          consumer,
+        );
+      }
+      return bindChannelDelivery(original, consumer, custody);
+    };
+    const preparedTurn = publicChannelTurnParams({
+      ...turn,
+      adapter: new Proxy(adapter, {
+        get: (target, key) =>
+          key === "resolveTurn" ? resolveTurn : Reflect.get(target, key, target),
+      }),
+    });
+    return runChannelTurnCore(preparedTurn);
+    // SAFETY: Forwarding async overloads unchanged preserves raw-event and dispatch-result generics.
+  })) as typeof import("../../channels/turn/run-channel-turn.js").runChannelTurn;
+
+export function createRuntimeChannel(options?: {
+  dispatchReplyFromConfig?: typeof dispatchLowLevelChannelReplyFromConfig;
+}): PluginRuntime["channel"] {
+  const runInbound = <TRaw, TResult>(
+    params: PublicChannelTurnParams<TRaw, TResult, ChannelTurnDeliveryAdapter>,
+  ): Promise<ChannelTurnResult<TResult>> => {
+    // SAFETY: Core's implementation handles both delivery adapters while preserving the result type.
+    const run = runChannelTurn as (
+      value: RunChannelTurnParams<TRaw, TResult, ChannelTurnDeliveryAdapter>,
+    ) => Promise<ChannelTurnResult<TResult>>;
+    return run(params);
+  };
+  const dispatchInbound: PluginRuntime["channel"]["inbound"]["dispatch"] = (params) =>
+    withChannelDeliveryCustody(params, async (turn, consumer, custody) =>
+      (await loadChannelTurnLifecycle()).dispatchRoutedChannelTurn({
+        ...publicChannelTurn(bindChannelDelivery(turn, consumer, custody)),
+        ...(options?.dispatchReplyFromConfig
+          ? { dispatchReplyFromConfig: options.dispatchReplyFromConfig }
+          : {}),
+      }),
+    );
+  const inboundRuntime = {
+    ingress: {
+      createResolver: createChannelIngressPolicyResolver,
+      resolve: resolveChannelIngressPolicy,
+      resolveStable: resolveStableChannelIngressPolicy,
+    },
+    buildContext: buildChannelInboundEventContext,
+    run: runInbound,
+    runPreparedReply: runPreparedChannelTurn,
+    dispatch: dispatchInbound,
+    dispatchReply: dispatchAssembledChannelTurn,
+  } satisfies PluginRuntime["channel"]["inbound"];
+  const sessionRuntime = {
+    resolveStorePath: resolveSessionStorePathCore,
+    readSessionUpdatedAt,
+    readSessionUpdatedAtAsync: readSessionUpdatedAtInWorker,
+    // Plugin runtime property names are a shipped contract; the implementations
+    // route through the session accessor boundary.
+    recordSessionMetaFromInbound: (params: Parameters<typeof recordInboundSessionMeta>[0]) =>
+      recordInboundSessionMeta(params).then(copyMutableSessionEntry),
+    recordInboundSession,
+    updateLastRoute,
+    updateLastRouteWithAuthority,
+    resolveEntryResetFreshness: resolveSessionEntryResetFreshness,
+    resolveEntryResetFreshnessAsync: resolveSessionEntryResetFreshnessAsync,
+  };
+  const channelRuntime = {
     text: {
       chunkByNewline,
       chunkMarkdownText,
@@ -135,12 +335,14 @@ export function createRuntimeChannel(): PluginRuntime["channel"] {
       createReplyDispatcherWithTyping,
       resolveEffectiveMessagesConfig,
       resolveHumanDelayConfig,
-      dispatchReplyFromConfig,
+      dispatchReplyFromConfig: (params) =>
+        (options?.dispatchReplyFromConfig ?? dispatchLowLevelChannelReplyFromConfig)(
+          publicChannelTurn(params),
+        ),
       withReplyDispatcher,
+      settleReplyDispatcher,
       finalizeInboundContext,
       formatAgentEnvelope,
-      /** @deprecated Prefer `BodyForAgent` + structured user-context blocks (do not build plaintext envelopes for prompts). */
-      formatInboundEnvelope,
       resolveEnvelopeFormatOptions,
     },
     routing: {
@@ -151,39 +353,41 @@ export function createRuntimeChannel(): PluginRuntime["channel"] {
       buildPairingReply,
       readAllowFromStore: ({ channel, accountId, env }) =>
         readChannelAllowFromStore(channel, env, accountId),
-      upsertPairingRequest: ({ channel, id, accountId, meta, env, pairingAdapter }) =>
-        upsertChannelPairingRequest({
+      removeAllowFromStoreEntry: ({ channel, entry, accountId, env, pairingAdapter }) =>
+        removeChannelAllowFromStoreEntry({
           channel,
-          id,
+          entry,
           accountId,
-          meta,
           env,
           pairingAdapter,
         }),
+      upsertPairingRequest: upsertChannelPairingRequest,
     },
     media: {
-      fetchRemoteMedia,
+      readRemoteMediaBuffer,
+      fetchRemoteMedia: readRemoteMediaBuffer,
+      saveRemoteMedia,
+      saveResponseMedia,
       saveMediaBuffer,
+      deleteMediaBuffer,
     },
     activity: {
       record: recordChannelActivity,
       get: getChannelActivity,
     },
-    session: {
-      resolveStorePath,
-      readSessionUpdatedAt,
-      recordSessionMetaFromInbound,
-      recordInboundSession,
-      updateLastRoute,
-    },
+    session: sessionRuntime,
     mentions: {
       buildMentionRegexes,
       matchesMentionPatterns,
       matchesMentionWithExplicit,
+      implicitMentionKindWhen,
+      resolveInboundMentionDecision,
     },
     reactions: {
+      createAckReactionHandle,
       shouldAckReaction,
       removeAckReactionAfterReply,
+      removeAckReactionHandleAfterReply,
     },
     groups: {
       resolveGroupPolicy: resolveChannelGroupPolicy,
@@ -199,66 +403,19 @@ export function createRuntimeChannel(): PluginRuntime["channel"] {
       shouldComputeCommandAuthorized,
       shouldHandleTextCommands,
     },
-    discord: {
-      messageActions: discordMessageActions,
-      auditChannelPermissions: auditDiscordChannelPermissions,
-      listDirectoryGroupsLive: listDiscordDirectoryGroupsLive,
-      listDirectoryPeersLive: listDiscordDirectoryPeersLive,
-      probeDiscord,
-      resolveChannelAllowlist: resolveDiscordChannelAllowlist,
-      resolveUserAllowlist: resolveDiscordUserAllowlist,
-      sendMessageDiscord,
-      sendPollDiscord,
-      monitorDiscordProvider,
+    outbound: {
+      loadAdapter: loadChannelOutboundAdapter,
     },
-    slack: {
-      listDirectoryGroupsLive: listSlackDirectoryGroupsLive,
-      listDirectoryPeersLive: listSlackDirectoryPeersLive,
-      probeSlack,
-      resolveChannelAllowlist: resolveSlackChannelAllowlist,
-      resolveUserAllowlist: resolveSlackUserAllowlist,
-      sendMessageSlack,
-      monitorSlackProvider,
-      handleSlackAction,
+    inbound: inboundRuntime,
+    turn: inboundRuntime,
+    threadBindings: {
+      setIdleTimeoutBySessionKeyAsync: setChannelConversationBindingIdleTimeoutBySessionKeyAsync,
+      setMaxAgeBySessionKeyAsync: setChannelConversationBindingMaxAgeBySessionKeyAsync,
+      setIdleTimeoutBySessionKey: setChannelConversationBindingIdleTimeoutBySessionKey,
+      setMaxAgeBySessionKey: setChannelConversationBindingMaxAgeBySessionKey,
     },
-    telegram: {
-      auditGroupMembership: auditTelegramGroupMembership,
-      collectUnmentionedGroupIds: collectTelegramUnmentionedGroupIds,
-      probeTelegram,
-      resolveTelegramToken,
-      sendMessageTelegram,
-      sendPollTelegram,
-      monitorTelegramProvider,
-      messageActions: telegramMessageActions,
-    },
-    signal: {
-      probeSignal,
-      sendMessageSignal,
-      monitorSignalProvider,
-      messageActions: signalMessageActions,
-    },
-    imessage: {
-      monitorIMessageProvider,
-      probeIMessage,
-      sendMessageIMessage,
-    },
-    whatsapp: createRuntimeWhatsApp(),
-    line: {
-      listLineAccountIds,
-      resolveDefaultLineAccountId,
-      resolveLineAccount,
-      normalizeAccountId: normalizeLineAccountId,
-      probeLineBot,
-      sendMessageLine,
-      pushMessageLine,
-      pushMessagesLine,
-      pushFlexMessage,
-      pushTemplateMessage,
-      pushLocationMessage,
-      pushTextMessageWithQuickReplies,
-      createQuickReplyItems,
-      buildTemplateMessageFromPayload,
-      monitorLineProvider,
-    },
-  };
+    runtimeContexts: createChannelRuntimeContextRegistry(),
+  } satisfies PluginRuntime["channel"];
+
+  return channelRuntime;
 }

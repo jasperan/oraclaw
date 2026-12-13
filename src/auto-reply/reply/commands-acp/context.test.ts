@@ -1,129 +1,86 @@
-import { describe, expect, it } from "vitest";
-import type { OpenClawConfig } from "../../../config/config.js";
-import { buildCommandTestParams } from "../commands-spawn.test-harness.js";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ChannelConfiguredBindingProvider } from "../../../channels/plugins/types.adapters.js";
 import {
-  isAcpCommandDiscordChannel,
-  resolveAcpCommandBindingContext,
-  resolveAcpCommandConversationId,
-} from "./context.js";
+  resetPluginRuntimeStateForTest,
+  setActivePluginRegistry,
+} from "../../../plugins/runtime.js";
+import {
+  createChannelTestPluginBase,
+  createTestRegistry,
+} from "../../../test-utils/channel-plugins.js";
+import { buildCommandTestParams } from "../commands-spawn.test-harness.js";
+import { resolveAcpCommandBindingContext } from "./context.js";
 
-const baseCfg = {
-  session: { mainKey: "main", scope: "per-sender" },
-} satisfies OpenClawConfig;
+const resolveCommandConversation =
+  vi.fn<NonNullable<ChannelConfiguredBindingProvider["resolveCommandConversation"]>>();
+const commandParams = (ctx: Parameters<typeof buildCommandTestParams>[2]) =>
+  buildCommandTestParams("/acp status", {}, ctx);
+const resolveContext = (ctx: Parameters<typeof commandParams>[0]) =>
+  resolveAcpCommandBindingContext(commandParams(ctx));
 
-describe("commands-acp context", () => {
-  it("resolves channel/account/thread context from originating fields", () => {
-    const params = buildCommandTestParams("/acp sessions", baseCfg, {
-      Provider: "discord",
-      Surface: "discord",
-      OriginatingChannel: "discord",
-      OriginatingTo: "channel:parent-1",
-      AccountId: "work",
-      MessageThreadId: "thread-42",
-    });
+const plugin = {
+  ...createChannelTestPluginBase({
+    id: "test-acp",
+    config: { listAccountIds: () => ["default", "work"], defaultAccountId: () => "work" },
+  }),
+  bindings: { resolveCommandConversation, selfParentConversationByDefault: true },
+};
 
-    expect(resolveAcpCommandBindingContext(params)).toEqual({
-      channel: "discord",
-      accountId: "work",
-      threadId: "thread-42",
-      conversationId: "thread-42",
-      parentConversationId: "parent-1",
-    });
-    expect(isAcpCommandDiscordChannel(params)).toBe(true);
+beforeEach(() => {
+  resolveCommandConversation.mockReset().mockReturnValue(null);
+  setActivePluginRegistry(createTestRegistry([{ pluginId: "test-acp", source: "test", plugin }]));
+});
+afterEach(() => resetPluginRuntimeStateForTest());
+
+it("passes authoritative command and message facts to the plugin resolver", () => {
+  const conversation = { conversationId: "peer", parentConversationId: "parent" };
+  resolveCommandConversation.mockReturnValue(conversation);
+  const params = commandParams({
+    OriginatingChannel: "test-acp",
+    OriginatingTo: "origin-target",
+    To: "fallback-target",
+    From: "source-sender",
+    ChatType: "group",
+    AccountId: "explicit-account",
+    MessageThreadId: 42,
+    ThreadParentId: "native-parent",
+    SenderId: "context-sender",
+    SessionKey: "context-session",
+    ParentSessionKey: "parent-session",
   });
+  params.command.senderId = "command-sender";
+  params.command.to = "command-target";
+  params.sessionKey = "command-session";
 
-  it("resolves discord thread parent from ParentSessionKey when targets point at the thread", () => {
-    const params = buildCommandTestParams("/acp sessions", baseCfg, {
-      Provider: "discord",
-      Surface: "discord",
-      OriginatingChannel: "discord",
-      OriginatingTo: "channel:thread-42",
-      AccountId: "work",
-      MessageThreadId: "thread-42",
-      ParentSessionKey: "agent:codex:discord:channel:parent-9",
-    });
-
-    expect(resolveAcpCommandBindingContext(params)).toEqual({
-      channel: "discord",
-      accountId: "work",
-      threadId: "thread-42",
-      conversationId: "thread-42",
-      parentConversationId: "parent-9",
-    });
+  expect(resolveAcpCommandBindingContext(params)).toEqual({
+    channel: "test-acp",
+    accountId: "explicit-account",
+    threadId: "42",
+    ...conversation,
   });
-
-  it("resolves discord thread parent from native context when ParentSessionKey is absent", () => {
-    const params = buildCommandTestParams("/acp sessions", baseCfg, {
-      Provider: "discord",
-      Surface: "discord",
-      OriginatingChannel: "discord",
-      OriginatingTo: "channel:thread-42",
-      AccountId: "work",
-      MessageThreadId: "thread-42",
-      ThreadParentId: "parent-11",
-    });
-
-    expect(resolveAcpCommandBindingContext(params)).toEqual({
-      channel: "discord",
-      accountId: "work",
-      threadId: "thread-42",
-      conversationId: "thread-42",
-      parentConversationId: "parent-11",
-    });
+  expect(resolveCommandConversation).toHaveBeenCalledExactlyOnceWith({
+    accountId: "explicit-account",
+    threadId: "42",
+    threadParentId: "native-parent",
+    senderId: "command-sender",
+    sessionKey: "command-session",
+    parentSessionKey: "parent-session",
+    from: "source-sender",
+    chatType: "group",
+    originatingTo: "origin-target",
+    commandTo: "command-target",
+    fallbackTo: "fallback-target",
   });
+});
 
-  it("falls back to default account and target-derived conversation id", () => {
-    const params = buildCommandTestParams("/acp status", baseCfg, {
-      Provider: "slack",
-      Surface: "slack",
-      OriginatingChannel: "slack",
-      To: "<#123456789>",
-    });
-
-    expect(resolveAcpCommandBindingContext(params)).toEqual({
-      channel: "slack",
-      accountId: "default",
-      threadId: undefined,
-      conversationId: "123456789",
-    });
-    expect(resolveAcpCommandConversationId(params)).toBe("123456789");
-    expect(isAcpCommandDiscordChannel(params)).toBe(false);
-  });
-
-  it("builds canonical telegram topic conversation ids from originating chat + thread", () => {
-    const params = buildCommandTestParams("/acp status", baseCfg, {
-      Provider: "telegram",
-      Surface: "telegram",
-      OriginatingChannel: "telegram",
-      OriginatingTo: "telegram:-1001234567890",
-      MessageThreadId: "42",
-    });
-
-    expect(resolveAcpCommandBindingContext(params)).toEqual({
-      channel: "telegram",
-      accountId: "default",
-      threadId: "42",
-      conversationId: "-1001234567890:topic:42",
-      parentConversationId: "-1001234567890",
-    });
-    expect(resolveAcpCommandConversationId(params)).toBe("-1001234567890:topic:42");
-  });
-
-  it("resolves Telegram DM conversation ids from telegram targets", () => {
-    const params = buildCommandTestParams("/acp status", baseCfg, {
-      Provider: "telegram",
-      Surface: "telegram",
-      OriginatingChannel: "telegram",
-      OriginatingTo: "telegram:123456789",
-    });
-
-    expect(resolveAcpCommandBindingContext(params)).toEqual({
-      channel: "telegram",
-      accountId: "default",
-      threadId: undefined,
-      conversationId: "123456789",
-      parentConversationId: "123456789",
-    });
-    expect(resolveAcpCommandConversationId(params)).toBe("123456789");
+it.each([
+  [undefined, { conversationId: "peer" }, { accountId: "work", conversationId: "peer" }],
+  [undefined, null, { accountId: "work", threadId: undefined }],
+  ["personal", null, { accountId: "personal", threadId: undefined }],
+] as const)("resolves account %s / %j", (accountId, conversation, expected) => {
+  resolveCommandConversation.mockReturnValue(conversation);
+  expect(resolveContext({ OriginatingChannel: "test-acp", AccountId: accountId })).toEqual({
+    channel: "test-acp",
+    ...expected,
   });
 });

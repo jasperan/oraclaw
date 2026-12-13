@@ -1,15 +1,26 @@
+/**
+ * Gateway client callsite guard tests.
+ */
 import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { toRepoRelativePath } from "../test-utils/repo-files.js";
 
 const GATEWAY_CLIENT_CONSTRUCTOR_PATTERN = /new\s+GatewayClient\s*\(/;
 
 const ALLOWED_GATEWAY_CLIENT_CALLSITES = new Set([
+  "extensions/google-meet/src/voice-call-gateway.ts",
+  "extensions/qa-lab/src/gateway-rpc-client.ts",
+  // Service-owned outbound readers retain one connection for polling and scoped reconnection.
+  "extensions/session-share/src/gateway-catalog.ts",
   "src/acp/server.ts",
-  "src/discord/monitor/exec-approvals.ts",
+  // Account wizards retain one socket so each RPC shares the same admission lifetime.
+  "src/commands/models/accounts.ts",
   "src/gateway/call.ts",
+  "src/gateway/gateway-cli-backend.live-helpers.ts",
+  "src/gateway/operator-approvals-client.ts",
   "src/gateway/probe.ts",
-  "src/node-host/runner.ts",
+  "src/node-host/gateway-candidate-connection.ts",
   "src/tui/gateway-chat.ts",
 ]);
 
@@ -30,6 +41,7 @@ async function collectSourceFiles(dir: string): Promise<string[]> {
     }
     if (
       entry.name.endsWith(".test.ts") ||
+      entry.name.endsWith(".test-support.ts") ||
       entry.name.endsWith(".e2e.ts") ||
       entry.name.endsWith(".e2e.test.ts") ||
       entry.name.endsWith(".live.test.ts")
@@ -44,10 +56,13 @@ async function collectSourceFiles(dir: string): Promise<string[]> {
 describe("GatewayClient production callsites", () => {
   it("remain constrained to allowlisted files", async () => {
     const root = process.cwd();
-    const sourceFiles = await collectSourceFiles(path.join(root, "src"));
+    const sourceFiles = [
+      ...(await collectSourceFiles(path.join(root, "src"))),
+      ...(await collectSourceFiles(path.join(root, "extensions"))),
+    ];
     const callsites: string[] = [];
     for (const fullPath of sourceFiles) {
-      const relativePath = path.relative(root, fullPath).replaceAll(path.sep, "/");
+      const relativePath = toRepoRelativePath(root, fullPath);
       const content = await fs.readFile(fullPath, "utf8");
       if (GATEWAY_CLIENT_CONSTRUCTOR_PATTERN.test(content)) {
         callsites.push(relativePath);

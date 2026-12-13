@@ -1,0 +1,810 @@
+import { isResponsesOutputLimitToolCallError } from "@openclaw/ai/diagnostics";
+import { isContextOverflow } from "@openclaw/ai/internal/runtime";
+import { emitAgentEvent } from "../../../infra/agent-events.js";
+import { getAgentRunContext } from "../../../infra/agent-run-registry.js";
+import { emitDiagnosticsTimelineEvent } from "../../../infra/diagnostics-timeline.js";
+import { formatErrorMessage, toErrorObject } from "../../../infra/errors.js";
+import { isTransientNetworkError } from "../../../infra/retryable-network-errors.js";
+import { DEGENERATE_OUTPUT_ERROR_CODE, REPETITIVE_OUTPUT_ERROR_CODE } from "../../../llm/types.js";
+import { isRetryableAssistantError, isTerminalAssistantError } from "../../../llm/utils/retry.js";
+import { projectAgentRunAttemptTerminal } from "../../agent-run-terminal-outcome.js";
+import { buildAssistantFailoverSignal } from "../../embedded-agent-helpers/assistant-message-failures.js";
+import {
+  findCliTerminalStopError,
+  recordModelFallbackStop,
+  resolveFailoverClassificationFromError,
+} from "../../failover-error.js";
+import { failoverReasonFromClassification } from "../../failover/classification-rules.js";
+import { classifyFailoverSignal } from "../../failover/classify.js";
+import { getFailoverErrorCode } from "../../failover/error.js";
+import { resolveRetryAfterMs } from "../../failover/retry-evidence.js";
+import type { FailoverReason } from "../../failover/signal.js";
+import { LiveSessionModelSwitchError } from "../../live-model-switch-error.js";
+import { shouldSwitchToLiveModel, clearLiveModelSwitchPending } from "../../live-model-switch.js";
+import { observeReplyDelivery } from "../../reply-completion.js";
+import type { normalizeUsage } from "../../usage.js";
+import { log } from "../logger.js";
+import { isEmbeddedRunReplaySafe } from "../transcript-conflict.js";
+import type { EmbeddedAgentRunResult, TraceAttempt } from "../types.js";
+import type { createUsageAccumulator } from "../usage-accumulator.js";
+import type { NormalizedEmbeddedRunAttempt } from "./attempt-normalization.js";
+import { hasAsyncActivity, isCurrentAttemptReplaySafe } from "./attempt-terminal-evidence.js";
+import { buildEmbeddedRunBlockedResult } from "./blocked-run-result.js";
+import { resolveCodexAppServerRecoveryRetry } from "./codex-app-server-recovery.js";
+import { resolveCompactionLiveModelSelection } from "./compaction-live-model-selection.js";
+import type {
+  createEmbeddedRunCompactionRuntime,
+  EmbeddedRunCompactionRecoveryInput,
+} from "./compaction-runtime.js";
+import type { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
+import type { PreparedEmbeddedRunInput } from "./execution-context.js";
+import type { createEmbeddedRunFailoverRetryController } from "./failover-retry-controller.js";
+import { buildErrorAgentMeta } from "./helpers.js";
+import {
+  needsReplyAfterFailedModelStep,
+  resolveSettledToolBatchEvidence,
+} from "./incomplete-turn-recovery.js";
+import {
+  compactForEngineRequest,
+  recoverEmbeddedRunOverflow,
+} from "./overflow-context-recovery.js";
+import { handleEmbeddedPromptFailure } from "./prompt-failure.js";
+import type { prepareAndDispatchEmbeddedRunAttempt } from "./run-attempt-dispatch.js";
+import type { prepareEmbeddedRunRuntime } from "./runtime.js";
+import type { createEmbeddedRunSessionPromptState } from "./session-prompt-state.js";
+import {
+  canRecoverSupersededPreparedRuntimeAttempt,
+  MAX_PREPARED_RUNTIME_SUPERSEDED_RETRIES,
+} from "./superseded-runtime-recovery.js";
+import { isEmbeddedRunTerminalInterrupted, isEmbeddedRunTimeoutFinal } from "./terminal-outcome.js";
+
+export type SettledToolContinuation = "same_model" | "model_fallback";
+
+type PreparedRuntime = Awaited<ReturnType<typeof prepareEmbeddedRunRuntime>>;
+type Dispatch = Awaited<ReturnType<typeof prepareAndDispatchEmbeddedRunAttempt>>;
+type SessionPromptState = Awaited<ReturnType<typeof createEmbeddedRunSessionPromptState>>;
+type FailoverRetryController = ReturnType<typeof createEmbeddedRunFailoverRetryController>;
+type CompactionRuntime = ReturnType<typeof createEmbeddedRunCompactionRuntime>;
+
+export async function recoverEmbeddedRunAttempt(input: {
+  runInput: PreparedEmbeddedRunInput;
+  preparedRuntime: PreparedRuntime;
+  normalizedAttempt: NormalizedEmbeddedRunAttempt;
+  runtimePlan: Dispatch["runtimePlan"];
+  sessionPromptState: SessionPromptState;
+  failoverRetryController: FailoverRetryController;
+  compactionRuntime: CompactionRuntime;
+  contextEngine: EmbeddedRunCompactionRecoveryInput["contextEngine"];
+  contextRecoveryState: ReturnType<typeof createEmbeddedRunContextRecoveryState>;
+  resolveContextEnginePluginId: EmbeddedRunCompactionRecoveryInput["resolveContextEnginePluginId"];
+  buildRuntimeSettings: EmbeddedRunCompactionRecoveryInput["buildRuntimeSettings"];
+  usageAccumulator: ReturnType<typeof createUsageAccumulator>;
+  lastRunPromptUsage: ReturnType<typeof normalizeUsage> | undefined;
+  runtimeAuthRetry: boolean;
+  codexAppServerRecoveryRetryAvailable: boolean;
+  codexAppServerRecoveryRetries: number;
+  preparedRuntimeSupersededRetries?: number;
+  lastRetryFailoverReason: FailoverReason | null;
+  traceAttempts: TraceAttempt[];
+  sessionAgentId: string;
+}): Promise<
+  | { action: "complete"; result: EmbeddedAgentRunResult }
+  | { action: "refresh_runtime" }
+  | {
+      action: "retry";
+      authRetryPending: boolean;
+      codexAppServerRecoveryRetries: number;
+      lastRetryFailoverReason: FailoverReason | null;
+      thinkLevel: ReturnType<PreparedRuntime["snapshot"]>["thinkLevel"];
+    }
+  | {
+      action: "proceed";
+      settledToolContinuation?: SettledToolContinuation;
+    }
+> {
+  const {
+    runInput,
+    preparedRuntime,
+    normalizedAttempt,
+    runtimePlan,
+    sessionPromptState,
+    failoverRetryController,
+    compactionRuntime,
+  } = input;
+  const params = runInput.runParams;
+  const runtime = preparedRuntime.snapshot();
+  const {
+    attempt,
+    sessionIdUsed,
+    attemptAssistant,
+    currentAttemptAssistant,
+    currentAttemptCompletedAssistant,
+    terminalState,
+    setTerminalLifecycleMeta,
+    attemptCompactionCount,
+    resolveReplayInvalidForAttempt,
+    assistantErrorText,
+    canRestartForLiveSwitch,
+  } = normalizedAttempt;
+  const terminal = projectAgentRunAttemptTerminal(attempt.terminal);
+  const {
+    aborted,
+    externalAbort,
+    promptError,
+    promptErrorSource,
+    timedOutDuringCompaction,
+    timedOutDuringToolExecution,
+    timedOutByRunBudget,
+    idleTimedOut,
+  } = terminal;
+  const terminalInterrupted = isEmbeddedRunTerminalInterrupted(terminalState.outcome);
+  const currentAttemptReplaySafe = isCurrentAttemptReplaySafe(attempt);
+  // The request boundary compacted at a settled tool batch and stopped this attempt;
+  // the turn always continues from the compacted transcript.
+  const boundaryCompacted =
+    promptErrorSource === "precheck" && attempt.requestBoundaryCompacted === true;
+  const settledEvidence = resolveSettledToolBatchEvidence(attempt, { midTurn: boundaryCompacted });
+  // Project decisions at their existing return points; diagnostics never decide
+  // replay safety or imply that recorded tool results prove settled side effects.
+  const recordRecoveryDecision = (
+    decision: "accepted" | "rejected",
+    reason:
+      | "hook_block"
+      | "live_model_switch"
+      | "transient_retry"
+      | "degenerate_output"
+      | typeof REPETITIVE_OUTPUT_ERROR_CODE
+      | "item_conflict"
+      | "replay_unsafe"
+      | "settled_tools_fallback"
+      | "overflow_recovery"
+      | "overflow_unrecoverable"
+      | "harness_retry"
+      | "harness_retry_unavailable"
+      | "prompt_failure"
+      | "prompt_recovery"
+      | "prepared_runtime_refresh"
+      | "boundary_maintenance"
+      | "no_recovery",
+  ) => {
+    emitDiagnosticsTimelineEvent(
+      {
+        type: "mark",
+        name: "model.recovery.decision",
+        runId: params.runId,
+        attributes: {
+          decision,
+          reason,
+          replaySafe: currentAttemptReplaySafe,
+          allToolCallsRecorded: settledEvidence.allToolCallsRecorded,
+          allToolsProvenSettled: settledEvidence.allToolsProvenSettled,
+          parkedCodeModeRun: settledEvidence.parkedCodeModeRun,
+          intentionalTermination: settledEvidence.intentionalTermination,
+        },
+      },
+      { config: params.config },
+    );
+  };
+  const asyncActivity = hasAsyncActivity(attempt.toolMetas);
+  const toolsAllowContinuation =
+    !settledEvidence.intentionalTermination &&
+    !asyncActivity &&
+    !attempt.didSendDeterministicApprovalPrompt;
+  // Embedded settings disable session retries; this owner must resume output limits.
+  const recoveryAssistant = currentAttemptCompletedAssistant ?? attemptAssistant;
+  // A bodyless length stop can interrupt unfinished work after a tool returned.
+  // Resume its transcript before considering the terminal, tool-free finalizer.
+  const emptyLengthStop =
+    recoveryAssistant?.stopReason === "length" &&
+    recoveryAssistant.content.length === 0 &&
+    !isContextOverflow(recoveryAssistant, runtime.contextTokenBudget) &&
+    !attempt.lastToolError;
+  const emptyLengthNeedsContinuation =
+    emptyLengthStop && (await needsReplyAfterFailedModelStep(attempt, params.resolveReplyDelivery));
+  if (emptyLengthStop) {
+    runInput.laneController.throwIfAborted();
+  }
+  const outputLimitFailure = Boolean(
+    recoveryAssistant &&
+    (isResponsesOutputLimitToolCallError(recoveryAssistant) || emptyLengthNeedsContinuation),
+  );
+  const canContinueOutputLimit =
+    // These modes omit history; their continuation would replay the same request.
+    params.modelRun !== true &&
+    params.promptMode !== "none" &&
+    !runtime.pluginHarnessOwnsTransport &&
+    !terminalInterrupted &&
+    !promptError &&
+    (currentAttemptReplaySafe || settledEvidence.allToolsProvenSettled) &&
+    attempt.itemLifecycle.activeCount === 0 &&
+    toolsAllowContinuation;
+  // A model idle timeout after settled tools can resume their recorded results.
+  // Side effects still forbid replaying the original prompt or switching models.
+  const canContinueSettledIdleTimeout =
+    idleTimedOut && settledEvidence.allToolsProvenSettled && toolsAllowContinuation;
+  // A provider can reject the next prompt after writes have settled. Compact
+  // their recorded results under this owner without replaying the original task.
+  const canContinueToolResults =
+    !runtime.pluginHarnessOwnsTransport &&
+    !terminalInterrupted &&
+    (!promptError || promptErrorSource === "prompt") &&
+    toolsAllowContinuation &&
+    !attempt.yieldDetected &&
+    !attempt.clientToolCalls;
+  const canRecoverSettledToolResults =
+    canContinueToolResults && settledEvidence.allToolsProvenSettled;
+  const { signalOwnedInterruption } = terminalState;
+  const assistantOverflowCandidate =
+    recoveryAssistant?.stopReason === "error" || recoveryAssistant?.stopReason === "length"
+      ? recoveryAssistant
+      : undefined;
+  const retry = (updates?: {
+    authRetryPending?: boolean;
+    codexAppServerRecoveryRetries?: number;
+    lastRetryFailoverReason?: FailoverReason | null;
+    thinkLevel?: typeof runtime.thinkLevel;
+  }) => ({
+    action: "retry" as const,
+    authRetryPending: updates?.authRetryPending ?? false,
+    codexAppServerRecoveryRetries:
+      updates?.codexAppServerRecoveryRetries ?? input.codexAppServerRecoveryRetries,
+    lastRetryFailoverReason:
+      updates?.lastRetryFailoverReason === undefined
+        ? input.lastRetryFailoverReason
+        : updates.lastRetryFailoverReason,
+    // Native V3 owns both explicit intent and omission across all retry paths.
+    thinkLevel:
+      runtime.thinking.kind === "native"
+        ? runtime.thinkLevel
+        : (updates?.thinkLevel ?? runtime.thinkLevel),
+  });
+  const buildAttemptErrorMeta = () =>
+    buildErrorAgentMeta({
+      sessionId: sessionIdUsed,
+      sessionFile: sessionPromptState.sessionFile,
+      provider: preparedRuntime.provider,
+      model: preparedRuntime.model.id,
+      credentialSource: attempt.modelAttempt?.credentialSource,
+      ...runtime.outerContextTokenMeta,
+      usageAccumulator: input.usageAccumulator,
+      lastRunPromptUsage: input.lastRunPromptUsage,
+      currentAttemptAssistant,
+    });
+
+  const completeBlocked = (
+    errorKind: Parameters<typeof buildEmbeddedRunBlockedResult>[0]["errorKind"],
+    errorMessage: string,
+    text = errorMessage,
+    finalPromptText?: string,
+  ) => {
+    const replayInvalid = resolveReplayInvalidForAttempt();
+    setTerminalLifecycleMeta({ replayInvalid, livenessState: "blocked" });
+    return {
+      action: "complete" as const,
+      result: buildEmbeddedRunBlockedResult({
+        text,
+        errorKind,
+        errorMessage,
+        durationMs: Date.now() - runInput.startedAtMs,
+        agentMeta: buildAttemptErrorMeta(),
+        attempt,
+        replayInvalid,
+        finalPromptText,
+      }),
+    };
+  };
+
+  if (promptErrorSource === "hook:before_agent_run" && !terminalInterrupted) {
+    recordRecoveryDecision("rejected", "hook_block");
+    return completeBlocked("hook_block", formatErrorMessage(promptError));
+  }
+  // A tool-free retry has no new settlement evidence. It neither erases a
+  // proven batch nor makes an earlier unproven effect safe to hand off.
+  if (attempt.lastToolError) {
+    sessionPromptState.activePrompt.includeToolFailureInstruction = true;
+  }
+  const settledRunTools = input.contextRecoveryState.observeToolSettlement(
+    currentAttemptReplaySafe && attempt.itemLifecycle.startedCount === 0
+      ? undefined
+      : settledEvidence.allToolsProvenSettled && toolsAllowContinuation,
+  );
+  const currentAuthProfileId = runtime.lastProfileId ?? preparedRuntime.preferredProfileId;
+  const currentAuthProfileIdSource =
+    currentAuthProfileId && currentAuthProfileId === preparedRuntime.lockedProfileId
+      ? "user"
+      : runtime.lastProfileId
+        ? "auto"
+        : params.authProfileIdSource;
+  const requestedSelection = await shouldSwitchToLiveModel({
+    cfg: params.config,
+    sessionPersistence: params.sessionPersistence,
+    sessionKey: runInput.resolvedSessionKey,
+    agentId: params.agentId,
+    defaultProvider: preparedRuntime.provider,
+    defaultModel: preparedRuntime.modelId,
+    currentProvider: preparedRuntime.provider,
+    currentModel: preparedRuntime.modelId,
+    currentAgentRuntimeOverride: params.agentHarnessRuntimeOverride,
+    currentAgentRuntime: runtime.agentHarness?.id,
+    currentAuthProfileId,
+    currentAuthProfileIdSource,
+  });
+  if (
+    currentAttemptReplaySafe &&
+    !signalOwnedInterruption &&
+    requestedSelection &&
+    canRestartForLiveSwitch
+  ) {
+    await clearLiveModelSwitchPending({
+      cfg: params.config,
+      sessionKey: runInput.resolvedSessionKey,
+      agentId: params.agentId,
+      defaultProvider: preparedRuntime.provider,
+      defaultModel: preparedRuntime.modelId,
+      expectedSelection: requestedSelection,
+    });
+    log.info(
+      `live session model switch requested during active attempt for ${params.sessionId}: ` +
+        `${preparedRuntime.provider}/${preparedRuntime.modelId} -> ${requestedSelection.provider}/${requestedSelection.model}`,
+    );
+    recordRecoveryDecision("accepted", "live_model_switch");
+    throw new LiveSessionModelSwitchError(requestedSelection);
+  }
+  if (
+    attemptAssistant?.itemConflictRecovery === "deferred" &&
+    !input.contextRecoveryState.itemConflictRecoveryAttempted &&
+    !terminalInterrupted &&
+    !promptError &&
+    isEmbeddedRunReplaySafe(normalizedAttempt.replayState, attempt) &&
+    (await observeReplyDelivery(params.resolveReplyDelivery, 0, (error) =>
+      log.warn(
+        `reply delivery observation failed; retaining custody: ${formatErrorMessage(error)}`,
+      ),
+    )) === "missing"
+  ) {
+    // The transport saved the repair; execution and delivery owners must both allow replay.
+    input.contextRecoveryState.itemConflictRecoveryAttempted = true;
+    recordRecoveryDecision("accepted", "item_conflict");
+    return retry();
+  }
+  const assistantSignal =
+    attemptAssistant?.stopReason === "error"
+      ? buildAssistantFailoverSignal(attemptAssistant)
+      : undefined;
+  const assistantFailure = assistantSignal
+    ? classifyFailoverSignal(assistantSignal, {
+        providerPlugin: runtime.providerRuntimeHandle?.plugin,
+      })
+    : null;
+  const assistantOverflowClassification =
+    assistantOverflowCandidate === attemptAssistant
+      ? assistantFailure
+      : assistantOverflowCandidate?.stopReason === "error"
+        ? classifyFailoverSignal(buildAssistantFailoverSignal(assistantOverflowCandidate), {
+            providerPlugin: runtime.providerRuntimeHandle?.plugin,
+          })
+        : null;
+  const retryFailure = promptError
+    ? resolveFailoverClassificationFromError(promptError, preparedRuntime.provider)
+    : assistantFailure;
+  const providerTransportFailed = attemptAssistant?.diagnostics?.some(
+    (diagnostic) => diagnostic.type === "provider_transport_failure",
+  );
+  const failureReason = promptError
+    ? failoverReasonFromClassification(retryFailure)
+    : assistantFailure?.kind === "reason"
+      ? assistantFailure.reason
+      : idleTimedOut ||
+          (attemptAssistant &&
+            isRetryableAssistantError(attemptAssistant) &&
+            providerTransportFailed)
+        ? "timeout"
+        : null;
+  const compactionSelection = resolveCompactionLiveModelSelection({
+    current: {
+      provider: preparedRuntime.provider,
+      model: preparedRuntime.modelId,
+      authProfileId: runtime.lastProfileId,
+      authProfileIdSource:
+        runtime.lastProfileId && runtime.lastProfileId === preparedRuntime.lockedProfileId
+          ? "user"
+          : "auto",
+    },
+    requested: currentAttemptReplaySafe ? requestedSelection : undefined,
+  });
+  const commonRecoveryInput = {
+    runInput,
+    runParams: params,
+    state: input.contextRecoveryState,
+    contextEngine: input.contextEngine,
+    contextTokenBudget: runtime.contextTokenBudget,
+    genericCompactionRecoveryAllowed: preparedRuntime.genericCompactionRecoveryAllowed,
+    attempt,
+    runtimeAuthPlan: runtimePlan.auth,
+    resolvedSessionKey: runInput.resolvedSessionKey,
+    sessionAgentId: input.sessionAgentId,
+    contextEngineAgentId: runInput.contextEngineAgentId,
+    agentDir: runInput.agentDir,
+    workspaceDir: runInput.workspaceDir,
+    modelSelection: compactionSelection,
+    harnessRuntime: runtime.agentHarness.id,
+    thinkLevel: runtime.thinkLevel,
+    resolveContextEnginePluginId: input.resolveContextEnginePluginId,
+    buildRuntimeSettings: input.buildRuntimeSettings,
+    ...compactionRuntime,
+    getActiveSession: () => ({
+      id: sessionPromptState.sessionId,
+      file: sessionPromptState.sessionFile,
+      target: sessionPromptState.sessionTarget,
+    }),
+    prepareCompactedTranscriptRetry: sessionPromptState.prepareCompactedTranscriptRetry,
+    usageAccumulator: input.usageAccumulator,
+  };
+  const emitRetryStatus = async ({
+    attempt: retryAttempt,
+    maxRetries,
+    delayMs,
+    reason,
+  }: {
+    attempt: number;
+    maxRetries: number;
+    delayMs: number;
+    reason:
+      | FailoverReason
+      | "output_limit"
+      | typeof DEGENERATE_OUTPUT_ERROR_CODE
+      | typeof REPETITIVE_OUTPUT_ERROR_CODE;
+  }) => {
+    const event = {
+      stream: "run_status",
+      data: {
+        phase: "retrying",
+        message:
+          reason === "rate_limit"
+            ? `Waiting for rate limit… ${Math.ceil(delayMs / 1_000)}s (attempt ${retryAttempt + 1}/${maxRetries + 1}).`
+            : reason === "output_limit" ||
+                reason === DEGENERATE_OUTPUT_ERROR_CODE ||
+                reason === REPETITIVE_OUTPUT_ERROR_CODE
+              ? `Retrying… ${retryAttempt + 1}/${maxRetries + 1}`
+              : `Provider temporarily unavailable. Retrying in ${Math.ceil(delayMs / 1_000)}s (${retryAttempt}/${maxRetries}).`,
+        retryAttempt,
+        maxRetries,
+        delayMs,
+        retryAt: Date.now() + delayMs,
+        attempt: retryAttempt + 1,
+        maxAttempts: maxRetries + 1,
+        reason,
+      },
+    };
+    emitAgentEvent({ runId: params.runId, sessionKey: params.sessionKey, ...event });
+    await params.onAgentEvent?.(event);
+  };
+  if (boundaryCompacted && !aborted && !signalOwnedInterruption) {
+    if (attempt.engineCompactionRequested) {
+      await compactForEngineRequest(commonRecoveryInput);
+      if (params.onContextEngineTurnCandidate) {
+        sessionPromptState.activePrompt.resumeAfterEngineCompaction = true;
+      }
+    }
+    sessionPromptState.markOwnedTranscriptRetry();
+    sessionPromptState.continueFromCurrentTranscript();
+    recordRecoveryDecision("accepted", "boundary_maintenance");
+    return retry();
+  }
+  const stoppedOutputCode =
+    recoveryAssistant?.errorCode === DEGENERATE_OUTPUT_ERROR_CODE &&
+    !input.contextRecoveryState.degenerateOutputRetryAttempted
+      ? DEGENERATE_OUTPUT_ERROR_CODE
+      : recoveryAssistant?.errorCode === REPETITIVE_OUTPUT_ERROR_CODE &&
+          preparedRuntime.continueAfterRepetition &&
+          !input.contextRecoveryState.repetitiveOutputContinueAttempted
+        ? REPETITIVE_OUTPUT_ERROR_CODE
+        : undefined;
+  if (
+    stoppedOutputCode &&
+    params.retryTransientErrors !== false &&
+    attempt.providerRetryMaxRetries !== 0 &&
+    params.modelRun !== true &&
+    params.promptMode !== "none" &&
+    !promptError &&
+    !externalAbort &&
+    !signalOwnedInterruption &&
+    canRecoverSettledToolResults &&
+    (await needsReplyAfterFailedModelStep(attempt, params.resolveReplyDelivery))
+  ) {
+    runInput.laneController.throwIfAborted();
+    if (stoppedOutputCode === DEGENERATE_OUTPUT_ERROR_CODE) {
+      input.contextRecoveryState.degenerateOutputRetryAttempted = true;
+    } else {
+      input.contextRecoveryState.repetitiveOutputContinueAttempted = true;
+    }
+    sessionPromptState.markOwnedTranscriptRetry();
+    sessionPromptState.continueFromCurrentTranscript({
+      unsettledTail: true,
+      ...(stoppedOutputCode === REPETITIVE_OUTPUT_ERROR_CODE ? { afterRepetition: true } : {}),
+    });
+    await emitRetryStatus({
+      attempt: 1,
+      maxRetries: 1,
+      delayMs: 0,
+      reason: stoppedOutputCode,
+    });
+    recordRecoveryDecision("accepted", stoppedOutputCode);
+    return retry();
+  }
+  const recoveryReason = outputLimitFailure ? "output_limit" : failureReason;
+  const retryCode = promptError ? getFailoverErrorCode(promptError) : assistantSignal?.code;
+  const retryMessage = promptError ? formatErrorMessage(promptError) : assistantSignal?.message;
+  // A provider rejection that streamed nothing changed no transcript state after
+  // settled tools, so the same user turn can be resent instead of continued.
+  // Native harness threads take every prompt as a new turn and keep continuing.
+  const rejectedWithoutOutput =
+    !runtime.pluginHarnessOwnsTransport &&
+    !promptError &&
+    !outputLimitFailure &&
+    attemptAssistant?.stopReason === "error" &&
+    attemptAssistant.content.length === 0 &&
+    (currentAttemptReplaySafe || settledEvidence.allToolsProvenSettled) &&
+    attempt.itemLifecycle.activeCount === 0 &&
+    toolsAllowContinuation;
+  // The finished attempt has released its tools. Continue its transcript, including
+  // partial output and uncertain effects; never resubmit the original user request.
+  if (
+    !boundaryCompacted &&
+    !externalAbort &&
+    !terminalState.signalOwnedInterruption &&
+    !timedOutByRunBudget &&
+    !timedOutDuringCompaction &&
+    !timedOutDuringToolExecution &&
+    (!terminalInterrupted ||
+      (!runtime.pluginHarnessOwnsTransport &&
+        (currentAttemptReplaySafe || canContinueSettledIdleTimeout))) &&
+    !attempt.yieldDetected &&
+    !attempt.clientToolCalls &&
+    !attempt.codexAppServerFailure &&
+    !findCliTerminalStopError(promptError) &&
+    (!promptError || promptErrorSource === "prompt") &&
+    !isTerminalAssistantError(attemptAssistant) &&
+    (!outputLimitFailure || canContinueOutputLimit) &&
+    recoveryReason &&
+    (await failoverRetryController.maybeRetryTransient({
+      reason: recoveryReason,
+      sameModelRetry: retryFailure?.kind === "reason" ? retryFailure.sameModelRetry : undefined,
+      retryDelaysMs: retryFailure?.kind === "reason" ? retryFailure.retryDelaysMs : undefined,
+      code: retryCode,
+      message: retryMessage,
+      retryAfterMs: promptError
+        ? resolveRetryAfterMs(formatErrorMessage(promptError), Date.now(), promptError)
+        : assistantSignal?.retryAfterMs,
+      maxRetryDelayMs: attempt.providerRetryMaxDelayMs,
+      // This attempt cannot be replayed unless its tools are replay-safe.
+      failoverEligible: currentAttemptReplaySafe,
+      onRetry: emitRetryStatus,
+    }))
+  ) {
+    runInput.laneController.throwIfAborted();
+    if (
+      providerTransportFailed ||
+      isTransientNetworkError(promptError ?? { code: retryCode, message: retryMessage })
+    ) {
+      await preparedRuntime.refreshTransportForConnectionError();
+      runInput.laneController.throwIfAborted();
+    }
+    if (outputLimitFailure) {
+      sessionPromptState.markOwnedTranscriptRetry();
+      await sessionPromptState.settleOwnedTranscriptProjection(
+        sessionPromptState.sessionTarget,
+        params.abortSignal,
+      );
+      runInput.laneController.throwIfAborted();
+      const terminalDetails = recoveryAssistant?.diagnostics?.find(
+        (diagnostic) => diagnostic.type === "openai_responses_terminal",
+      )?.details;
+      const toolCallId = terminalDetails?.incompleteToolCallId;
+      await sessionPromptState.withSessionWriterContext(() =>
+        sessionPromptState.recordOutputLimitNotice(
+          typeof toolCallId === "string" ? toolCallId : undefined,
+        ),
+      );
+      runInput.laneController.throwIfAborted();
+    }
+    sessionPromptState.markOwnedTranscriptRetry();
+    sessionPromptState.continueFromCurrentTranscript({
+      // Native snapshots contain only this attempt; embedded retries reload their full transcript.
+      // Accumulating embedded snapshots retains another history on every provider rejection.
+      messages: runtime.pluginHarnessOwnsTransport ? attempt.messagesSnapshot : undefined,
+      unsettledTail: !rejectedWithoutOutput,
+    });
+    recordRecoveryDecision("accepted", "transient_retry");
+    return retry({
+      lastRetryFailoverReason: outputLimitFailure ? input.lastRetryFailoverReason : failureReason,
+    });
+  }
+  const preparedRuntimeSupersededRetries = input.preparedRuntimeSupersededRetries ?? 0;
+  // A concurrent plugin/runtime reload can supersede the run's prepared model runtime
+  // mid-turn. Release this generation and re-acquire the published one rather than
+  // aborting a settled turn as replay-unsafe.
+  if (
+    canRecoverSupersededPreparedRuntimeAttempt({
+      terminal: attempt.terminal,
+      terminalInterrupted,
+      signalOwnedInterruption: terminalState.signalOwnedInterruption,
+      attemptAssistant,
+      currentAttemptReplaySafe,
+      allToolsProvenSettled: settledEvidence.allToolsProvenSettled,
+      toolsAllowContinuation,
+      activeItemCount: attempt.itemLifecycle.activeCount,
+      pluginHarnessOwnsTransport: runtime.pluginHarnessOwnsTransport,
+      yieldDetected: Boolean(attempt.yieldDetected),
+      hasClientToolCalls: Boolean(attempt.clientToolCalls),
+      hasCodexAppServerFailure: Boolean(attempt.codexAppServerFailure),
+      modelRun: params.modelRun,
+      promptMode: params.promptMode,
+      supersededRetries: preparedRuntimeSupersededRetries,
+    })
+  ) {
+    runInput.laneController.throwIfAborted();
+    log.warn(
+      `prepared model runtime publication superseded during attempt; refreshing runtime generation ` +
+        `(${preparedRuntimeSupersededRetries + 1}/${MAX_PREPARED_RUNTIME_SUPERSEDED_RETRIES}) ` +
+        `runId=${params.runId} sessionId=${params.sessionId}`,
+    );
+    recordRecoveryDecision("accepted", "prepared_runtime_refresh");
+    return { action: "refresh_runtime" };
+  }
+  if (!currentAttemptReplaySafe && !canRecoverSettledToolResults) {
+    recordRecoveryDecision("rejected", "replay_unsafe");
+    return { action: "proceed" };
+  }
+
+  const overflowRecovery = await recoverEmbeddedRunOverflow({
+    ...commonRecoveryInput,
+    requestModel: preparedRuntime.model,
+    aborted,
+    signalOwnedInterruption,
+    promptError,
+    assistantErrorText:
+      currentAttemptCompletedAssistant !== undefined
+        ? assistantOverflowCandidate?.errorMessage
+        : assistantErrorText,
+    assistantOverflowCandidate: assistantOverflowCandidate
+      ? { message: assistantOverflowCandidate, classification: assistantOverflowClassification }
+      : undefined,
+    attemptCompactionCount,
+    prepareCurrentTranscriptRetry: sessionPromptState.continueFromCurrentTranscript,
+    markOwnedTranscriptRetry: sessionPromptState.markOwnedTranscriptRetry,
+  });
+  if (overflowRecovery.action === "retry") {
+    recordRecoveryDecision("accepted", "overflow_recovery");
+    return retry();
+  }
+  if (overflowRecovery.action === "surface") {
+    recordRecoveryDecision("rejected", "overflow_unrecoverable");
+    return completeBlocked(
+      overflowRecovery.kind,
+      overflowRecovery.errorText,
+      overflowRecovery.userText,
+      attempt.finalPromptText,
+    );
+  }
+  let keepPromptFailureOnModel = false;
+  if (!currentAttemptReplaySafe || !attempt.replayMetadata.replaySafe) {
+    const runContext = getAgentRunContext(params.runId);
+    const canFallback =
+      runInput.fallbackConfigured &&
+      params.isFinalFallbackAttempt === false &&
+      runContext !== undefined;
+    const canRepairCurrentStep =
+      currentAttemptReplaySafe &&
+      failureReason !== "rate_limit" &&
+      (Boolean(promptError) || attemptAssistant?.stopReason === "error");
+    const canRecoverRejection =
+      !promptError &&
+      ((failureReason === "auth" &&
+        (canFallback || Boolean(runtime.lastProfileId || runtime.runtimeAuthState))) ||
+        (failureReason === "rate_limit" && canFallback));
+    if (
+      !(canRepairCurrentStep || canRecoverRejection) ||
+      outputLimitFailure ||
+      !settledRunTools ||
+      !canContinueToolResults ||
+      signalOwnedInterruption ||
+      externalAbort ||
+      attempt.itemLifecycle.activeCount !== 0 ||
+      isTerminalAssistantError(attemptAssistant) ||
+      params.modelRun === true ||
+      params.promptMode === "none"
+    ) {
+      recordRecoveryDecision("rejected", "replay_unsafe");
+      return { action: "proceed" };
+    }
+    const continuation = {
+      unsettledTail: !rejectedWithoutOutput,
+      ...(sessionPromptState.activePrompt.includeToolFailureInstruction
+        ? { includeToolFailureInstruction: true }
+        : {}),
+    };
+    if (canFallback) {
+      runContext.transcriptContinuation = continuation;
+    }
+    if (
+      failureReason !== "rate_limit" &&
+      (!canRepairCurrentStep || !sessionPromptState.activePrompt.internal)
+    ) {
+      sessionPromptState.markOwnedTranscriptRetry();
+      sessionPromptState.continueFromCurrentTranscript(continuation);
+    }
+    recordRecoveryDecision("accepted", "settled_tools_fallback");
+    if (!promptError) {
+      return {
+        action: "proceed",
+        settledToolContinuation: canFallback ? "model_fallback" : "same_model",
+      };
+    }
+    keepPromptFailureOnModel = runInput.fallbackConfigured && !canFallback;
+  }
+  const hasCodexAppServerTimeoutOutcome = Boolean(
+    attempt.codexAppServerFailure &&
+    (attempt.promptTimeoutOutcome || isEmbeddedRunTimeoutFinal(attempt)),
+  );
+  if (promptError && promptErrorSource !== "compaction" && attempt.codexAppServerFailure) {
+    const recoveryRetry = resolveCodexAppServerRecoveryRetry({
+      attempt,
+      retryAvailable: input.codexAppServerRecoveryRetryAvailable,
+    });
+    if (recoveryRetry.retry) {
+      runInput.laneController.throwIfAborted();
+      sessionPromptState.suppressNextUserMessagePersistence = true;
+      log.warn(
+        `codex app-server replay-safe failure; retrying once failureKind=${attempt.codexAppServerFailure?.kind} ` +
+          `runId=${params.runId} sessionId=${params.sessionId}`,
+      );
+      recordRecoveryDecision("accepted", "harness_retry");
+      return retry({ codexAppServerRecoveryRetries: input.codexAppServerRecoveryRetries + 1 });
+    }
+    if (!hasCodexAppServerTimeoutOutcome) {
+      recordRecoveryDecision("rejected", "harness_retry_unavailable");
+      throw toErrorObject(promptError, "Prompt failed");
+    }
+  }
+  if (
+    promptError &&
+    !terminalInterrupted &&
+    promptErrorSource !== "compaction" &&
+    !hasCodexAppServerTimeoutOutcome
+  ) {
+    const promptFailureOutcome = await handleEmbeddedPromptFailure({
+      runInput: keepPromptFailureOnModel ? { ...runInput, fallbackConfigured: false } : runInput,
+      preparedRuntime,
+      normalizedAttempt,
+      runtime,
+      terminal,
+      suspensionSessionId: sessionPromptState.sessionId ?? params.sessionId,
+      runtimeAuthRetry: input.runtimeAuthRetry,
+      buildErrorAgentMeta: buildAttemptErrorMeta,
+      failover: failoverRetryController,
+      rateLimitRetriesExhausted: failoverRetryController.rateLimitRetriesExhausted,
+      getThinkLevel: () => preparedRuntime.snapshot().thinkLevel,
+      traceAttempts: input.traceAttempts,
+      previousRetryFailoverReason: input.lastRetryFailoverReason,
+    }).catch((error: unknown) => {
+      if (keepPromptFailureOnModel && error instanceof Error) {
+        recordModelFallbackStop(error);
+      }
+      throw error;
+    });
+    if (promptFailureOutcome.action === "complete") {
+      recordRecoveryDecision("rejected", "prompt_failure");
+      return { action: "complete", result: promptFailureOutcome.result };
+    }
+    preparedRuntime.setThinkLevel(promptFailureOutcome.thinkLevel);
+    recordRecoveryDecision("accepted", "prompt_recovery");
+    return retry({
+      authRetryPending: promptFailureOutcome.authRetryPending,
+      lastRetryFailoverReason: promptFailureOutcome.lastRetryFailoverReason,
+      thinkLevel: promptFailureOutcome.thinkLevel,
+    });
+  }
+  recordRecoveryDecision("rejected", "no_recovery");
+  return { action: "proceed" };
+}

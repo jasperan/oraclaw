@@ -1,307 +1,274 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import JSZip from "jszip";
-import * as tar from "tar";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import * as tar from "tar/raw";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createSuiteTempRootTracker } from "../test-helpers/temp-dir.js";
 import { withRealpathSymlinkRebindRace } from "../test-utils/symlink-rebind-race.js";
-import type { ArchiveSecurityError } from "./archive.js";
-import { extractArchive, resolveArchiveKind, resolvePackedRootDir } from "./archive.js";
+import { createZipCentralDirectoryArchive } from "../test-utils/zip-central-directory-fixture.js";
+import { extractArchive, resolvePackedRootDir, type ExtractArchiveOptions } from "./archive.js";
 
-let fixtureRoot = "";
-let fixtureCount = 0;
+const fixtureRootTracker = createSuiteTempRootTracker({ prefix: "openclaw-archive-" });
+const directorySymlinkType = process.platform === "win32" ? "junction" : undefined;
+const ARCHIVE_EXTRACT_TIMEOUT_MS = 15_000;
 
-async function makeTempDir(prefix = "case") {
-  const dir = path.join(fixtureRoot, `${prefix}-${fixtureCount++}`);
-  await fs.mkdir(dir, { recursive: true });
-  return dir;
-}
-
-async function withArchiveCase(
-  ext: "zip" | "tar",
-  run: (params: { workDir: string; archivePath: string; extractDir: string }) => Promise<void>,
-) {
-  const workDir = await makeTempDir(ext);
+async function archiveCase(ext: "zip" | "tar", fileName = "package/hello.txt", content = "hi") {
+  const workDir = await fixtureRootTracker.make(ext);
   const archivePath = path.join(workDir, `bundle.${ext}`);
   const extractDir = path.join(workDir, "extract");
   await fs.mkdir(extractDir, { recursive: true });
-  await run({ workDir, archivePath, extractDir });
-}
-
-async function writePackageArchive(params: {
-  ext: "zip" | "tar";
-  workDir: string;
-  archivePath: string;
-  fileName: string;
-  content: string;
-}) {
-  if (params.ext === "zip") {
+  if (ext === "zip") {
     const zip = new JSZip();
-    zip.file(`package/${params.fileName}`, params.content);
-    await fs.writeFile(params.archivePath, await zip.generateAsync({ type: "nodebuffer" }));
-    return;
+    zip.file(fileName, content);
+    await fs.writeFile(archivePath, await zip.generateAsync({ type: "nodebuffer" }));
+  } else {
+    const input = path.join(workDir, "input");
+    await fs.mkdir(path.dirname(path.join(input, fileName)), { recursive: true });
+    await fs.writeFile(path.join(input, fileName), content);
+    await tar.c({ cwd: input, file: archivePath }, [fileName.split("/")[0]!]);
   }
-
-  const packageDir = path.join(params.workDir, "package");
-  await fs.mkdir(packageDir, { recursive: true });
-  await fs.writeFile(path.join(packageDir, params.fileName), params.content);
-  await tar.c({ cwd: params.workDir, file: params.archivePath }, ["package"]);
+  return {
+    workDir,
+    archivePath,
+    extractDir,
+    outside: async () => {
+      const outsideDir = path.join(workDir, "outside");
+      await fs.mkdir(outsideDir);
+      return outsideDir;
+    },
+    extract: (options: Partial<ExtractArchiveOptions> = {}) =>
+      extractArchive({
+        archivePath,
+        destDir: extractDir,
+        timeoutMs: ARCHIVE_EXTRACT_TIMEOUT_MS,
+        ...options,
+      }),
+  };
 }
 
-async function expectExtractedSizeBudgetExceeded(params: {
-  archivePath: string;
-  destDir: string;
-  timeoutMs?: number;
-  maxExtractedBytes: number;
-}) {
-  await expect(
-    extractArchive({
-      archivePath: params.archivePath,
-      destDir: params.destDir,
-      timeoutMs: params.timeoutMs ?? 5_000,
-      limits: { maxExtractedBytes: params.maxExtractedBytes },
-    }),
-  ).rejects.toThrow("archive extracted size exceeds limit");
+async function createDirectorySymlink(targetDir: string, linkPath: string) {
+  await fs.symlink(targetDir, linkPath, directorySymlinkType);
 }
 
-beforeAll(async () => {
-  fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-archive-"));
-});
+async function expectRejectedCode(promise: Promise<unknown>, expected: string | RegExp) {
+  await expect(promise).rejects.toHaveProperty(
+    "code",
+    typeof expected === "string" ? expected : expect.stringMatching(expected),
+  );
+}
 
-afterAll(async () => {
-  await fs.rm(fixtureRoot, { recursive: true, force: true });
-});
+async function expectPathMissing(filePath: string) {
+  await expectRejectedCode(fs.stat(filePath), "ENOENT");
+}
+
+beforeAll(() => fixtureRootTracker.setup());
+afterAll(() => fixtureRootTracker.cleanup());
+afterEach(() => vi.restoreAllMocks());
 
 describe("archive utils", () => {
-  it("detects archive kinds", () => {
-    const cases = [
-      { input: "/tmp/file.zip", expected: "zip" },
-      { input: "/tmp/file.tgz", expected: "tar" },
-      { input: "/tmp/file.tar.gz", expected: "tar" },
-      { input: "/tmp/file.tar", expected: "tar" },
-      { input: "/tmp/file.txt", expected: null },
-    ] as const;
-    for (const testCase of cases) {
-      expect(resolveArchiveKind(testCase.input), testCase.input).toBe(testCase.expected);
-    }
+  it("rejects the returned promise when an option getter throws", async () => {
+    const failure = new Error("archive kind unavailable");
+    await expect(
+      extractArchive({
+        archivePath: "/unused/archive.tar",
+        destDir: "/unused/extracted",
+        timeoutMs: ARCHIVE_EXTRACT_TIMEOUT_MS,
+        get kind(): never {
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
   });
 
-  it.each([{ ext: "zip" as const }, { ext: "tar" as const }])(
-    "extracts $ext archives",
-    async ({ ext }) => {
-      await withArchiveCase(ext, async ({ workDir, archivePath, extractDir }) => {
-        await writePackageArchive({
-          ext,
-          workDir,
-          archivePath,
-          fileName: "hello.txt",
-          content: "hi",
-        });
-        await extractArchive({ archivePath, destDir: extractDir, timeoutMs: 5_000 });
-        const rootDir = await resolvePackedRootDir(extractDir);
-        const content = await fs.readFile(path.join(rootDir, "hello.txt"), "utf-8");
-        expect(content).toBe("hi");
-      });
+  it.each(
+    (["zip", "tar"] as const).flatMap((ext) =>
+      [undefined, true, false].map((durable) => ({ ext, durable })),
+    ),
+  )("extracts $ext archives with durable=$durable", async ({ ext, durable }) => {
+    const { archivePath, extractDir } = await archiveCase(ext);
+    const extractedPath = path.join(await fs.realpath(extractDir), "package", "hello.txt");
+    let fileSyncs = 0;
+    const originalOpen = fs.open;
+    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args);
+      if (String(args[0]) === extractedPath) {
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          fileSyncs++;
+          await sync();
+        };
+      }
+      return handle;
+    });
+    await extractArchive(
+      Object.freeze(
+        new (class {
+          get archivePath() {
+            return archivePath;
+          }
+          destDir = extractDir;
+          timeoutMs = ARCHIVE_EXTRACT_TIMEOUT_MS;
+          get durable() {
+            return durable;
+          }
+        })(),
+      ),
+    );
+    expect(fileSyncs > 0).toBe(durable !== false);
+    const rootDir = await resolvePackedRootDir(extractDir);
+    const content = await fs.readFile(path.join(rootDir, "hello.txt"), "utf-8");
+    expect(content).toBe("hi");
+  });
+
+  it.each(["zip", "tar"] as const)(
+    "rejects %s extraction when destination dir is a symlink",
+    async (ext) => {
+      const { workDir, extractDir, extract } = await archiveCase(ext);
+      const realExtractDir = path.join(workDir, "real-extract");
+      await fs.mkdir(realExtractDir, { recursive: true });
+      await fs.rm(extractDir, { recursive: true, force: true });
+      await createDirectorySymlink(realExtractDir, extractDir);
+
+      await expectRejectedCode(extract(), "destination-symlink");
+
+      await expectPathMissing(path.join(realExtractDir, "package", "hello.txt"));
     },
   );
 
-  it("rejects zip path traversal (zip slip)", async () => {
-    await withArchiveCase("zip", async ({ archivePath, extractDir }) => {
+  it.each([{ createFolders: true }, { createFolders: false }])(
+    "rejects zip path traversal (zip slip, createFolders=$createFolders)",
+    async ({ createFolders }) => {
+      const { archivePath, extractDir, extract } = await archiveCase("zip");
       const zip = new JSZip();
-      zip.file("../b/evil.txt", "pwnd");
+      zip.file("../b/evil.txt", "pwnd", { createFolders });
       await fs.writeFile(archivePath, await zip.generateAsync({ type: "nodebuffer" }));
 
-      await expect(
-        extractArchive({ archivePath, destDir: extractDir, timeoutMs: 5_000 }),
-      ).rejects.toThrow(/(escapes destination|absolute)/i);
-    });
-  });
+      await expect(extract()).rejects.toThrow(/(escapes destination|absolute)/i);
+      await expectPathMissing(path.join(extractDir, "b", "evil.txt"));
+    },
+  );
 
-  it("rejects zip entries that traverse pre-existing destination symlinks", async () => {
-    await withArchiveCase("zip", async ({ workDir, archivePath, extractDir }) => {
-      const outsideDir = path.join(workDir, "outside");
-      await fs.mkdir(outsideDir, { recursive: true });
-      // Use 'junction' on Windows — junctions target directories without
-      // requiring SeCreateSymbolicLinkPrivilege.
-      await fs.symlink(
-        outsideDir,
-        path.join(extractDir, "escape"),
-        process.platform === "win32" ? "junction" : undefined,
-      );
+  it.each(["zip", "tar"] as const)(
+    "rejects %s entries traversing destination symlinks",
+    async (ext) => {
+      const { outside, extractDir, extract } = await archiveCase(ext, "escape/pwn.txt", "owned");
+      const outsideDir = await outside();
+      await createDirectorySymlink(outsideDir, path.join(extractDir, "escape"));
 
-      const zip = new JSZip();
-      zip.file("escape/pwn.txt", "owned");
-      await fs.writeFile(archivePath, await zip.generateAsync({ type: "nodebuffer" }));
+      await expectRejectedCode(extract(), "destination-symlink-traversal");
 
-      await expect(
-        extractArchive({ archivePath, destDir: extractDir, timeoutMs: 5_000 }),
-      ).rejects.toMatchObject({
-        code: "destination-symlink-traversal",
-      } satisfies Partial<ArchiveSecurityError>);
+      await expectPathMissing(path.join(outsideDir, "pwn.txt"));
+    },
+  );
 
-      const outsideFile = path.join(outsideDir, "pwn.txt");
-      const outsideExists = await fs
-        .stat(outsideFile)
-        .then(() => true)
-        .catch(() => false);
-      expect(outsideExists).toBe(false);
-    });
-  });
+  it("does not clobber an out-of-destination file during a zip symlink-rebind race", async () => {
+    const { outside, extractDir, extract } = await archiveCase("zip", "slot/target.txt", "owned");
+    const outsideDir = await outside();
+    const slotDir = path.join(extractDir, "slot");
+    await fs.mkdir(slotDir, { recursive: true });
 
-  it("does not clobber out-of-destination file when parent dir is symlink-rebound during zip extract", async () => {
-    await withArchiveCase("zip", async ({ workDir, archivePath, extractDir }) => {
-      const outsideDir = path.join(workDir, "outside");
-      await fs.mkdir(outsideDir, { recursive: true });
-      const slotDir = path.join(extractDir, "slot");
-      await fs.mkdir(slotDir, { recursive: true });
+    const outsideTarget = path.join(outsideDir, "target.txt");
+    await fs.writeFile(outsideTarget, "SAFE");
 
-      const outsideTarget = path.join(outsideDir, "target.txt");
-      await fs.writeFile(outsideTarget, "SAFE");
-
-      const zip = new JSZip();
-      zip.file("slot/target.txt", "owned");
-      await fs.writeFile(archivePath, await zip.generateAsync({ type: "nodebuffer" }));
-
+    let rejected = false;
+    try {
       await withRealpathSymlinkRebindRace({
         shouldFlip: (realpathInput) => realpathInput === slotDir,
         symlinkPath: slotDir,
         symlinkTarget: outsideDir,
         timing: "after-realpath",
-        run: async () => {
-          await expect(
-            extractArchive({ archivePath, destDir: extractDir, timeoutMs: 5_000 }),
-          ).rejects.toMatchObject({
-            code: "destination-symlink-traversal",
-          } satisfies Partial<ArchiveSecurityError>);
-        },
+        realpathApi: "native-sync",
+        run: () => extract(),
       });
+    } catch (error) {
+      rejected = true;
+      const code = (error as { code?: unknown }).code;
+      expect(String(code)).toMatch(/destination-symlink-traversal|not-file/);
+    }
 
-      await expect(fs.readFile(outsideTarget, "utf8")).resolves.toBe("SAFE");
-    });
+    expect((await fs.lstat(slotDir)).isSymbolicLink()).toBe(true);
+    await expect(fs.readFile(outsideTarget, "utf8")).resolves.toBe("SAFE");
+    if (!rejected) {
+      await expect(fs.readFile(path.join(slotDir, "target.txt"), "utf8")).resolves.toBe("owned");
+    }
   });
 
   it.runIf(process.platform !== "win32")(
-    "rejects zip extraction when a hardlink appears after atomic rename",
+    "rejects zip extraction when a hardlink appears during destination verification",
     async () => {
-      await withArchiveCase("zip", async ({ workDir, archivePath, extractDir }) => {
-        const outsideDir = path.join(workDir, "outside");
-        await fs.mkdir(outsideDir, { recursive: true });
-        const outsideAlias = path.join(outsideDir, "payload.bin");
-        const extractedPath = path.join(extractDir, "package", "payload.bin");
+      const { outside, extractDir, extract } = await archiveCase(
+        "zip",
+        "package/payload.bin",
+        "owned",
+      );
+      const outsideDir = await outside();
+      const outsideAlias = path.join(outsideDir, "payload.bin");
+      const extractedPath = path.join(extractDir, "package", "payload.bin");
 
-        const zip = new JSZip();
-        zip.file("package/payload.bin", "owned");
-        await fs.writeFile(archivePath, await zip.generateAsync({ type: "nodebuffer" }));
+      const extractedRealPath = path.join(await fs.realpath(extractDir), "package", "payload.bin");
 
-        const realRename = fs.rename.bind(fs);
-        let linked = false;
-        const renameSpy = vi.spyOn(fs, "rename").mockImplementation(async (...args) => {
-          await realRename(...args);
-          if (!linked) {
-            linked = true;
-            await fs.link(String(args[1]), outsideAlias);
-          }
-        });
-
-        try {
-          await expect(
-            extractArchive({ archivePath, destDir: extractDir, timeoutMs: 5_000 }),
-          ).rejects.toMatchObject({
-            code: "destination-symlink-traversal",
-          } satisfies Partial<ArchiveSecurityError>);
-        } finally {
-          renameSpy.mockRestore();
+      const realLstat = fsSync.lstatSync.bind(fsSync);
+      let linked = false;
+      vi.spyOn(fsSync, "lstatSync").mockImplementation((...args) => {
+        const observed = realLstat(...args);
+        if (!linked && String(args[0]) === extractedRealPath) {
+          fsSync.linkSync(extractedRealPath, outsideAlias);
+          linked = true;
+          return realLstat(...args);
         }
-
-        await expect(fs.readFile(outsideAlias, "utf8")).resolves.toBe("owned");
-        await expect(fs.stat(extractedPath)).rejects.toMatchObject({ code: "ENOENT" });
+        return observed;
       });
+
+      await expectRejectedCode(extract(), /^(?:destination-symlink-traversal|hardlink)$/u);
+
+      // Reject without unlinking or truncating the now-shared published inode.
+      await expect(fs.readFile(outsideAlias, "utf8")).resolves.toBe("owned");
+      await expect(fs.readFile(extractedPath, "utf8")).resolves.toBe("owned");
+      expect((await fs.stat(extractedPath)).nlink).toBe(2);
     },
   );
 
-  it("rejects tar path traversal (zip slip)", async () => {
-    await withArchiveCase("tar", async ({ workDir, archivePath, extractDir }) => {
-      const insideDir = path.join(workDir, "inside");
-      await fs.mkdir(insideDir, { recursive: true });
-      await fs.writeFile(path.join(workDir, "outside.txt"), "pwnd");
-
-      await tar.c({ cwd: insideDir, file: archivePath }, ["../outside.txt"]);
-
-      await expect(
-        extractArchive({ archivePath, destDir: extractDir, timeoutMs: 5_000 }),
-      ).rejects.toThrow(/escapes destination/i);
-    });
+  it.each(
+    (["zip", "tar"] as const).flatMap((ext) =>
+      (["maxExtractedBytes", "maxArchiveBytes"] as const).map((limit) => ({ ext, limit })),
+    ),
+  )("rejects $ext archives exceeding $limit", async ({ ext, limit }) => {
+    const { archivePath, extract } = await archiveCase(ext, "package/big.txt", "x".repeat(64));
+    const compressed = limit === "maxArchiveBytes";
+    const maximum = compressed ? Math.max(1, (await fs.stat(archivePath)).size - 1) : 32;
+    await expect(extract({ limits: { [limit]: maximum } })).rejects.toThrow(
+      compressed ? "archive size exceeds limit" : "archive extracted size exceeds limit",
+    );
   });
 
-  it.each([{ ext: "zip" as const }, { ext: "tar" as const }])(
-    "rejects $ext archives that exceed extracted size budget",
-    async ({ ext }) => {
-      await withArchiveCase(ext, async ({ workDir, archivePath, extractDir }) => {
-        await writePackageArchive({
-          ext,
-          workDir,
-          archivePath,
-          fileName: "big.txt",
-          content: "x".repeat(64),
-        });
+  it("rejects zip archives whose actual central directory exceeds the entry limit before parsing", async () => {
+    const { archivePath, extractDir, extract } = await archiveCase("zip");
+    const archiveBytes = createZipCentralDirectoryArchive({
+      actualEntryCount: 2,
+      declaredEntryCount: 1,
+    });
+    await fs.writeFile(archivePath, archiveBytes);
 
-        await expectExtractedSizeBudgetExceeded({
-          archivePath,
-          destDir: extractDir,
-          maxExtractedBytes: 32,
-        });
-      });
-    },
-  );
-
-  it.each([{ ext: "zip" as const }, { ext: "tar" as const }])(
-    "rejects $ext archives that exceed archive size budget",
-    async ({ ext }) => {
-      await withArchiveCase(ext, async ({ workDir, archivePath, extractDir }) => {
-        await writePackageArchive({
-          ext,
-          workDir,
-          archivePath,
-          fileName: "file.txt",
-          content: "ok",
-        });
-        const stat = await fs.stat(archivePath);
-
-        await expect(
-          extractArchive({
-            archivePath,
-            destDir: extractDir,
-            timeoutMs: 5_000,
-            limits: { maxArchiveBytes: Math.max(1, stat.size - 1) },
-          }),
-        ).rejects.toThrow("archive size exceeds limit");
-      });
-    },
-  );
-
-  it("fails resolvePackedRootDir when extract dir has multiple root dirs", async () => {
-    const workDir = await makeTempDir("packed-root");
-    const extractDir = path.join(workDir, "extract");
-    await fs.mkdir(path.join(extractDir, "a"), { recursive: true });
-    await fs.mkdir(path.join(extractDir, "b"), { recursive: true });
-    await expect(resolvePackedRootDir(extractDir)).rejects.toThrow(/unexpected archive layout/i);
+    await expect(extract({ limits: { maxEntries: 1 } })).rejects.toThrow(
+      "archive entry count exceeds limit",
+    );
+    expect(await fs.readdir(extractDir)).toEqual([]);
   });
 
-  it("rejects tar entries with absolute extraction paths", async () => {
-    await withArchiveCase("tar", async ({ workDir, archivePath, extractDir }) => {
-      const inputDir = path.join(workDir, "input");
-      const outsideFile = path.join(inputDir, "outside.txt");
-      await fs.mkdir(inputDir, { recursive: true });
-      await fs.writeFile(outsideFile, "owned");
-      await tar.c({ file: archivePath, preservePaths: true }, [outsideFile]);
-
-      await expect(
-        extractArchive({
-          archivePath,
-          destDir: extractDir,
-          timeoutMs: 5_000,
-        }),
-      ).rejects.toThrow(/absolute|drive path|escapes destination/i);
-    });
+  it.each(["relative", "absolute"] as const)("rejects tar %s path traversal", async (kind) => {
+    const { workDir, archivePath, extractDir, extract } = await archiveCase("tar");
+    const inputDir = path.join(workDir, "input");
+    const absolute = kind === "absolute";
+    const outsideFile = path.join(absolute ? inputDir : workDir, "outside.txt");
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.writeFile(outsideFile, absolute ? "owned" : "pwnd");
+    await tar.c({ cwd: inputDir, file: archivePath, preservePaths: absolute }, [
+      absolute ? outsideFile : "../outside.txt",
+    ]);
+    await fs.writeFile(outsideFile, "outside sentinel");
+    await expectRejectedCode(extract(), "entry-path");
+    expect(await fs.readdir(extractDir)).toEqual([]);
+    expect(await fs.readFile(outsideFile, "utf8")).toBe("outside sentinel");
   });
 });

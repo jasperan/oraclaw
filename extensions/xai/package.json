@@ -1,0 +1,19 @@
+{
+  "name": "@openclaw/xai-plugin",
+  "version": "2026.12.10",
+  "private": true,
+  "description": "OpenClaw xAI plugin",
+  "type": "module",
+  "dependencies": {
+    "typebox": "1.4.5",
+    "ws": "8.23.0"
+  },
+  "devDependencies": {
+    "@openclaw/plugin-sdk": "workspace:*"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

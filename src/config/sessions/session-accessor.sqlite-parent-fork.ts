@@ -1,0 +1,538 @@
+import { randomUUID } from "node:crypto";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import {
+  isPendingBackgroundResultMessage,
+  projectPlacedBackgroundResultMessage,
+  readBackgroundResultPlacement,
+} from "../../../packages/agent-core/src/harness/session/background-result-placement.js";
+import { iterateSessionContextEntries } from "../../../packages/agent-core/src/harness/session/session.js";
+import {
+  extractToolCallsFromAssistant,
+  extractToolResultId,
+} from "../../../packages/agent-core/src/harness/session/tool-result-pairing.js";
+import { derivePromptTokens, normalizeUsage } from "../../agents/usage.js";
+import { projectModelContextMessages } from "../../shared/model-context-message.js";
+import { OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER } from "../../shared/transcript-only-openclaw-assistant.js";
+import type {
+  SessionParentForkDecision,
+  ForkSessionFromParentTranscriptParams,
+  TranscriptEvent,
+} from "./session-accessor.sqlite-contract.js";
+import { findSessionTranscriptHeader, isIndexedSessionEntry } from "./session-entry-codec.js";
+import { normalizeSessionContextEntryBoundaries } from "./session-entry-navigation.js";
+import { isRetiredCompactionReplay } from "./session-model-context-entry.js";
+import { createSessionTranscriptHeader } from "./transcript-header.js";
+import {
+  isSessionTranscriptLeafControl,
+  mergeSessionTranscriptVisiblePathWithOpaqueAppendPath,
+  scanSessionTranscriptTree,
+  selectSessionTranscriptTreePathNodes,
+} from "./transcript-tree.js";
+import type { SessionEntry } from "./types.js";
+import { resolveFreshSessionTotalTokens } from "./types.js";
+import { MIN_READABLE_SESSION_VERSION } from "./version.js";
+
+export type ParentForkSourceTranscript = {
+  appendMode?: "side";
+  appendParentId: string | null;
+  branchEntries: TranscriptEvent[];
+  cwd?: string;
+  version: number;
+  labelsToWrite: Array<{ targetId: string; label: string; timestamp: string }>;
+  leafId: string | null;
+  preserveLeafControl: boolean;
+};
+
+const DEFAULT_PARENT_FORK_MAX_TOKENS = 100_000;
+
+export function planParentForkDecision(
+  parentEntry: SessionEntry,
+  transcriptEstimate?: number,
+  options: { maxTokens?: number; preferTranscriptEstimate?: boolean } = {},
+): SessionParentForkDecision {
+  const maxTokens =
+    normalizePositiveTokenCount(options.maxTokens) ?? DEFAULT_PARENT_FORK_MAX_TOKENS;
+  const parentTokens = options.preferTranscriptEstimate
+    ? transcriptEstimate
+    : normalizePositiveTokenCount(
+        Math.max(resolveFreshSessionTotalTokens(parentEntry) ?? 0, transcriptEstimate ?? 0),
+      );
+  if (typeof parentTokens === "number" && parentTokens > maxTokens) {
+    return {
+      status: "skip",
+      reason: "parent-too-large",
+      maxTokens,
+      parentTokens,
+      message:
+        `Parent context is too large to fork (${parentTokens}/${maxTokens} tokens); ` +
+        "starting with isolated context instead.",
+    };
+  }
+  return {
+    status: "fork",
+    maxTokens,
+    ...(typeof parentTokens === "number" ? { parentTokens } : {}),
+  };
+}
+
+export function estimateParentForkPromptTokens(
+  source: ParentForkSourceTranscript | null,
+  readEvent: (event: TranscriptEvent) => TranscriptEvent = (event) => event,
+): number | undefined {
+  if (!source) {
+    return undefined;
+  }
+  let byteEstimate = 0;
+  let latestUsageEstimate: number | undefined;
+  let trailingBytes = 0;
+  for (const { event, context, placed } of selectParentForkTokenEstimateEvents(
+    source.branchEntries,
+    readEvent,
+  )) {
+    if (
+      context !== "reset-retained" &&
+      isRecord(event) &&
+      isRecord(event.message) &&
+      event.message.excludeFromContext === true
+    ) {
+      continue;
+    }
+    let contextEvent = event;
+    if (isRecord(event) && isRecord(event.message)) {
+      let message = event.message;
+      if (
+        isIndexedSessionEntry(event) &&
+        event.type === "message" &&
+        event.message.role === "assistant" &&
+        isRetiredCompactionReplay(event.message.providerReplay)
+      ) {
+        const { providerReplay: _retired, ...rest } = event.message;
+        message = rest;
+      }
+      contextEvent = { ...event, message: projectModelContextMessages([message])[0] };
+    }
+    const serializedBytes = Buffer.byteLength(JSON.stringify(contextEvent)) + 1;
+    byteEstimate += serializedBytes;
+    // Retained messages carry usage from before the latest compaction or reset.
+    if (placed || context !== "current" || !isRecord(event)) {
+      if (latestUsageEstimate !== undefined) {
+        trailingBytes += serializedBytes;
+      }
+      continue;
+    }
+    const message = isRecord(event.message) ? event.message : undefined;
+    const usageRaw = isRecord(message?.usage)
+      ? message.usage
+      : isRecord(event.usage)
+        ? event.usage
+        : undefined;
+    if (!usageRaw) {
+      if (latestUsageEstimate !== undefined) {
+        trailingBytes += serializedBytes;
+      }
+      continue;
+    }
+    const contextUsage = readTranscriptContextUsage(usageRaw);
+    if (
+      (message?.api === "cli" && contextUsage === undefined) ||
+      contextUsage?.state === "unavailable"
+    ) {
+      latestUsageEstimate = undefined;
+      trailingBytes = 0;
+      continue;
+    }
+    if (contextUsage?.state === "available") {
+      latestUsageEstimate = normalizePositiveTokenCount(contextUsage.totalTokens);
+      trailingBytes = 0;
+      continue;
+    }
+    const usage = normalizeUsage(usageRaw);
+    const promptTokens = normalizePositiveTokenCount(
+      derivePromptTokens({
+        input: usage?.input,
+        cacheRead: usage?.cacheRead,
+        cacheWrite: usage?.cacheWrite,
+      }),
+    );
+    const outputTokens = normalizePositiveTokenCount(usage?.output) ?? 0;
+    const totalTokens =
+      promptTokens === undefined
+        ? undefined
+        : normalizePositiveTokenCount(promptTokens + outputTokens);
+    if (typeof totalTokens === "number") {
+      latestUsageEstimate = totalTokens;
+      trailingBytes = 0;
+    }
+  }
+  if (latestUsageEstimate !== undefined) {
+    return normalizePositiveTokenCount(latestUsageEstimate + Math.ceil(trailingBytes / 4));
+  }
+  return normalizePositiveTokenCount(Math.ceil(byteEstimate / 4));
+}
+
+function* selectParentForkTokenEstimateEvents(
+  branch: readonly TranscriptEvent[],
+  readEvent: (event: TranscriptEvent) => TranscriptEvent,
+): Generator<{
+  event: TranscriptEvent;
+  context: "current" | "retained" | "reset-retained" | "opaque";
+  placed?: boolean;
+}> {
+  if (branch.some((entry) => readBackgroundResultPlacement(entry))) {
+    for (const { entry, placement, context } of iterateSessionContextEntries(
+      branch.filter(isIndexedSessionEntry),
+    )) {
+      // Hydrate before projecting: placement carries ancestry, not the result body.
+      const hydrated = readEvent(entry);
+      const hydratedPlacement = placement ? readEvent(placement) : undefined;
+      yield {
+        event:
+          isRecord(hydratedPlacement) &&
+          isIndexedSessionEntry(hydrated) &&
+          hydrated.type === "message"
+            ? {
+                ...hydratedPlacement,
+                type: "message",
+                message: projectPlacedBackgroundResultMessage(hydrated.message),
+              }
+            : hydrated,
+        context,
+        placed: placement !== undefined,
+      };
+    }
+    return;
+  }
+  if (
+    !branch.some(
+      (event) => isRecord(event) && (event.type === "compaction" || event.type === "reset"),
+    )
+  ) {
+    for (const event of branch) {
+      yield { event: readEvent(event), context: "current" };
+    }
+    return;
+  }
+  const indexedEntries = branch.filter(isIndexedSessionEntry);
+  const selected = Array.from(iterateSessionContextEntries(indexedEntries));
+  const boundary = selected[0]?.entry;
+  if (boundary?.type !== "compaction" && boundary?.type !== "reset") {
+    for (const event of branch) {
+      yield { event: readEvent(event), context: "current" };
+    }
+    return;
+  }
+  const contexts = new Map(selected.map(({ entry, context }) => [entry.id, context]));
+  const indexedIds = new Set(indexedEntries.map((entry) => entry.id));
+  const boundaryIndex = branch.findIndex((entry) => isRecord(entry) && entry.id === boundary.id);
+  for (const [index, event] of branch.entries()) {
+    const context =
+      isRecord(event) && typeof event.id === "string" ? contexts.get(event.id) : undefined;
+    if (context) {
+      yield { event: readEvent(event), context };
+    } else if (
+      index > boundaryIndex &&
+      (!isRecord(event) || typeof event.id !== "string" || !indexedIds.has(event.id))
+    ) {
+      yield { event: readEvent(event), context: "opaque" };
+    }
+  }
+}
+
+function normalizePositiveTokenCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+function readTranscriptContextUsage(
+  usageRaw: Record<string, unknown>,
+): { state: "available"; totalTokens: number } | { state: "unavailable" } | undefined {
+  const contextUsage = usageRaw.contextUsage;
+  if (!isRecord(contextUsage)) {
+    return undefined;
+  }
+  if (contextUsage.state === "unavailable") {
+    return { state: "unavailable" };
+  }
+  if (contextUsage.state !== "available") {
+    return undefined;
+  }
+  const totalTokens = normalizePositiveTokenCount(contextUsage.totalTokens);
+  return totalTokens === undefined ? undefined : { state: "available", totalTokens };
+}
+
+export function resolveParentForkSourceTranscript(
+  fileEntries: readonly TranscriptEvent[],
+  forkFrom?: "last-completed",
+): ParentForkSourceTranscript | null {
+  if (fileEntries.length === 0) {
+    return null;
+  }
+  const header = findSessionTranscriptHeader(fileEntries);
+  const entries = fileEntries.filter((entry) => !(isRecord(entry) && entry.type === "session"));
+  const tree = scanSessionTranscriptTree(entries);
+  const visiblePath = selectSessionTranscriptTreePathNodes(tree, tree.leafId);
+  const appendPath = selectSessionTranscriptTreePathNodes(tree, tree.appendParentId);
+  const mergedPath = mergeSessionTranscriptVisiblePathWithOpaqueAppendPath({
+    visiblePath,
+    appendPath,
+    appendParentId: tree.appendParentId,
+  });
+  const visibleBranchEntries = normalizeSessionContextEntryBoundaries(
+    mergedPath.nodes.flatMap((node) => {
+      if (!isRecord(node.entry)) {
+        return [];
+      }
+      const parentId = node.selectedParentId;
+      return [node.entry.parentId === parentId ? node.entry : { ...node.entry, parentId }];
+    }),
+    tree.nodes,
+  );
+  let branchEntries =
+    forkFrom === "last-completed"
+      ? visibleBranchEntries.slice(0, findLastCompletedForkIndex(visibleBranchEntries) + 1)
+      : visibleBranchEntries;
+  if (forkFrom === "last-completed" && !hasForkHistory(branchEntries, forkFrom)) {
+    // A reset can retain unanswered input without completing the first turn.
+    branchEntries = [];
+  }
+  const pathEntryIds = new Set(
+    branchEntries.flatMap((entry) =>
+      isRecord(entry) && typeof entry.id === "string" ? [entry.id] : [],
+    ),
+  );
+  const lastLeafUpdateNode = tree.nodes.findLast((node) => node.leafId !== undefined);
+  const lastBranchEntry = branchEntries.at(-1);
+  const lastBranchEntryId =
+    isRecord(lastBranchEntry) && typeof lastBranchEntry.id === "string" ? lastBranchEntry.id : null;
+  return {
+    appendParentId: forkFrom === "last-completed" ? lastBranchEntryId : mergedPath.appendParentId,
+    ...(forkFrom !== "last-completed" && lastLeafUpdateNode?.appendMode
+      ? { appendMode: lastLeafUpdateNode.appendMode }
+      : {}),
+    branchEntries,
+    cwd: typeof header?.cwd === "string" ? header.cwd : undefined,
+    version: header?.version ?? MIN_READABLE_SESSION_VERSION,
+    labelsToWrite: entries.flatMap((entry) =>
+      isRecord(entry) &&
+      entry.type === "label" &&
+      typeof entry.label === "string" &&
+      typeof entry.targetId === "string" &&
+      typeof entry.id === "string" &&
+      !pathEntryIds.has(entry.id) &&
+      pathEntryIds.has(entry.targetId) &&
+      typeof entry.timestamp === "string"
+        ? [{ targetId: entry.targetId, label: entry.label, timestamp: entry.timestamp }]
+        : [],
+    ),
+    leafId: forkFrom === "last-completed" ? lastBranchEntryId : tree.leafId,
+    preserveLeafControl:
+      forkFrom !== "last-completed" && isSessionTranscriptLeafControl(lastLeafUpdateNode?.entry),
+  };
+}
+
+function findLastCompletedForkIndex(entries: readonly TranscriptEvent[]): number {
+  return entries.findLastIndex((entry) => {
+    if (!isRecord(entry)) {
+      return false;
+    }
+    // A reset is stable even before the next assistant response completes.
+    if (entry.type === "reset" || readBackgroundResultPlacement(entry)) {
+      return true;
+    }
+    const message = isRecord(entry.message) ? entry.message : undefined;
+    // Commands and delivery notices can commit while a model turn is still
+    // running; they must not make its unfinished tail a completed fork prefix.
+    // Legacy model responses without a reason remain stable boundaries.
+    return (
+      message?.role === "assistant" &&
+      message.provider !== OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER &&
+      !isPendingBackgroundResultMessage(message) &&
+      message.stopReason !== "toolUse"
+    );
+  });
+}
+
+function hasForkHistory(entries: readonly TranscriptEvent[], mode: "current" | "last-completed") {
+  return entries.some(
+    (entry) =>
+      isRecord(entry) &&
+      entry.type === "message" &&
+      isRecord(entry.message) &&
+      (entry.message.role === "assistant" || (mode === "current" && entry.message.role === "user")),
+  );
+}
+
+function generateEntryId(existingIds: Set<string>): string {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const id = randomUUID().slice(0, 8);
+    if (!existingIds.has(id)) {
+      existingIds.add(id);
+      return id;
+    }
+  }
+  const id = randomUUID();
+  existingIds.add(id);
+  return id;
+}
+
+export function hasCommittedParentFork(existing: unknown, expected: unknown): boolean {
+  if (existing === undefined) {
+    return false;
+  }
+  if (
+    isRecord(existing) &&
+    isRecord(expected) &&
+    existing.type === "session" &&
+    existing.id === expected.id &&
+    typeof existing.parentSession === "string" &&
+    existing.parentSession === expected.parentSession
+  ) {
+    return true;
+  }
+  throw new Error("Parent fork target already contains another transcript");
+}
+
+export function buildForkedChildTranscriptEvents(params: {
+  parentSessionFile: string;
+  source: ParentForkSourceTranscript;
+  targetSessionId: string;
+}): TranscriptEvent[] {
+  const keepHistory =
+    params.source.preserveLeafControl || hasForkHistory(params.source.branchEntries, "current");
+  const header = {
+    ...createSessionTranscriptHeader({
+      cwd: params.source.cwd,
+      sessionId: params.targetSessionId,
+      version: keepHistory ? params.source.version : undefined,
+    }),
+    parentSession: params.parentSessionFile,
+  };
+  if (!keepHistory) {
+    return [header];
+  }
+
+  const pathEntryIds = new Set(
+    params.source.branchEntries.flatMap((entry) =>
+      isRecord(entry) && typeof entry.id === "string" ? [entry.id] : [],
+    ),
+  );
+  const lastPathEntry = params.source.branchEntries.at(-1);
+  const lastPathEntryId =
+    isRecord(lastPathEntry) && typeof lastPathEntry.id === "string" ? lastPathEntry.id : null;
+  const pendingResults: TranscriptEvent[] = [];
+  let forkLeafId = params.source.leafId;
+  const completed = new Set<string>();
+  const visiblePath = selectSessionTranscriptTreePathNodes(
+    scanSessionTranscriptTree(params.source.branchEntries),
+    params.source.leafId,
+  );
+  // A fork can cut through its own spawn call. Missing at this boundary is not an abort.
+  for (const { entry } of visiblePath.toReversed()) {
+    if (!isIndexedSessionEntry(entry)) {
+      continue;
+    }
+    if (entry.type === "reset" || entry.type === "compaction" || entry.type === "branch_summary") {
+      break;
+    }
+    if (entry.type !== "message") {
+      continue;
+    }
+    const message = entry.message;
+    if (message.role === "toolResult") {
+      const id = extractToolResultId(message);
+      if (id) {
+        completed.add(id);
+      }
+      continue;
+    }
+    if (
+      message.role === "assistant" &&
+      message.stopReason !== "error" &&
+      message.stopReason !== "aborted"
+    ) {
+      for (const call of extractToolCallsFromAssistant(message)) {
+        if (completed.has(call.id)) {
+          continue;
+        }
+        const id = generateEntryId(pathEntryIds);
+        const timestamp = Date.now();
+        pendingResults.push({
+          type: "message",
+          id,
+          parentId: forkLeafId,
+          timestamp: new Date(timestamp).toISOString(),
+          message: {
+            role: "toolResult",
+            toolCallId: call.id,
+            toolName: call.name ?? "unknown",
+            content: [
+              {
+                type: "text",
+                text: "The parent session's result for this tool call was not available when this conversation was forked.",
+              },
+            ],
+            isError: false,
+            timestamp,
+          },
+        });
+        forkLeafId = id;
+      }
+    }
+    break;
+  }
+  let parentId = pendingResults.length ? forkLeafId : lastPathEntryId;
+  const labelEntries = params.source.labelsToWrite.map(({ targetId, label, timestamp }) => {
+    const entry = {
+      type: "label",
+      id: generateEntryId(pathEntryIds),
+      parentId,
+      timestamp,
+      targetId,
+      label,
+    };
+    parentId = entry.id;
+    return entry;
+  });
+  const leafEntry = params.source.preserveLeafControl
+    ? {
+        type: "leaf",
+        id: generateEntryId(pathEntryIds),
+        parentId,
+        timestamp: new Date().toISOString(),
+        targetId: forkLeafId,
+        appendParentId: params.source.appendParentId,
+        ...(params.source.appendMode ? { appendMode: params.source.appendMode } : {}),
+      }
+    : null;
+  return [
+    // The parent transcript keeps counting the copied branch.
+    { ...header, ...(lastPathEntryId ? { inheritedThrough: [lastPathEntryId] } : {}) },
+    ...params.source.branchEntries,
+    ...pendingResults,
+    ...labelEntries,
+    ...(leafEntry ? [leafEntry] : []),
+  ];
+}
+
+export function resolveParentForkLimitDecision(
+  params: Pick<
+    ForkSessionFromParentTranscriptParams,
+    "enforceTokenLimit" | "forkFrom" | "maxTokens" | "parentEntry"
+  >,
+  source: ParentForkSourceTranscript,
+  readEvent: (event: TranscriptEvent) => TranscriptEvent = (event) => event,
+): Extract<SessionParentForkDecision, { status: "skip" }> | undefined {
+  if (!params.enforceTokenLimit) {
+    return undefined;
+  }
+  const decision = planParentForkDecision(
+    params.parentEntry,
+    estimateParentForkPromptTokens(source, readEvent),
+    {
+      maxTokens: params.maxTokens,
+      preferTranscriptEstimate: params.forkFrom === "last-completed",
+    },
+  );
+  return decision.status === "skip" ? decision : undefined;
+}

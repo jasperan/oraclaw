@@ -1,725 +1,743 @@
-import { createHmac, createHash } from "node:crypto";
-import type { ReasoningLevel, ThinkLevel } from "../auto-reply/thinking.js";
-import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
-import type { MemoryCitationsMode } from "../config/types.memory.js";
-import { listDeliverableMessageChannels } from "../utils/message-channel.js";
-import type { ResolvedTimeFormat } from "./date-time.js";
-import type { EmbeddedContextFile } from "./pi-embedded-helpers.js";
-import type { EmbeddedSandboxInfo } from "./pi-embedded-runner/types.js";
-import { sanitizeForPromptLiteral } from "./sanitize-for-prompt.js";
-
 /**
- * Controls which hardcoded sections are included in the system prompt.
- * - "full": All sections (default, for main agent)
- * - "minimal": Reduced sections (Tooling, Workspace, Runtime) - used for subagents
- * - "none": Just basic identity line, no sections
+ * OpenClaw system prompt renderer.
+ *
+ * Assembles runtime, workspace, tooling, memory, delegation, channel, and cache-boundary prompt sections.
  */
-export type PromptMode = "full" | "minimal" | "none";
-type OwnerIdDisplay = "raw" | "hash";
+import {
+  normalizePromptCapabilityIds,
+  SYSTEM_PROMPT_CACHE_BOUNDARY,
+  SYSTEM_PROMPT_RELOCATABLE_BOUNDARY,
+  SYSTEM_PROMPT_RELOCATABLE_BOUNDARY_END,
+} from "@openclaw/ai/internal/shared";
+import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import {
+  normalizeStringEntries,
+  normalizeStringEntriesLower,
+  normalizeUniqueStringEntries,
+} from "@openclaw/normalization-core/string-normalization";
+import type { SourceReplyDeliveryMode } from "../auto-reply/get-reply-options.types.js";
+import type { ReasoningLevel } from "../auto-reply/thinking.js";
+import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
+import { normalizeChatType } from "../channels/chat-type.js";
+import { CHANNEL_IDS } from "../channels/ids.js";
+import type { SubagentDelegationMode } from "../config/types.agent-defaults.js";
+import type { MemoryCitationsMode } from "../config/types.memory.js";
+import { LruCache } from "../infra/lru-cache.js";
+import { isOpenClawMainPromptSurface } from "../plugins/agent-prompt-surface-kind.js";
+import {
+  buildMemoryPromptSection,
+  type PreparedMemoryPromptSection,
+} from "../plugins/memory-state.js";
+import type { AgentPromptSurfaceKind } from "../plugins/types.js";
+import { listDeliverableMessageChannels } from "../utils/message-channel.js";
+import type { BootstrapMode } from "./bootstrap-mode.js";
+import { buildBootstrapSystemPromptSection } from "./bootstrap-prompt.js";
+import { buildSubagentPromptGuidance } from "./delegation-guidance.js";
+import type { EmbeddedContextFile } from "./embedded-agent-helpers/context-file.js";
+import type {
+  EmbeddedFullAccessBlockedReason,
+  EmbeddedSandboxInfo,
+} from "./embedded-agent-runner/types.js";
+import { filterProjectScopedCuratedContextFiles } from "./project-memory-bootstrap.js";
+import { buildPromisedWorkPromptSection } from "./promised-work-prompt.js";
+import { sanitizeForPromptLiteral } from "./sanitize-for-prompt.js";
+import {
+  buildProjectContextSection,
+  isBootstrapContextFile,
+  prepareContextFilesForPrompt,
+} from "./system-prompt-context-files.js";
+import type {
+  ProviderSystemPromptContribution,
+  ProviderSystemPromptSectionId,
+} from "./system-prompt-contribution.js";
+import {
+  buildExecApprovalPromptGuidance,
+  buildOpenClawControlSection,
+} from "./system-prompt-control.js";
+import { buildDocumentationSection } from "./system-prompt-documentation.js";
+import {
+  SYSTEM_PROMPT_SECTIONS,
+  type SystemPromptSectionId,
+  type SystemPromptSectionRegion,
+} from "./system-prompt-manifest.js";
+import {
+  buildAssistantOutputDirectivesSection,
+  buildMessagingSection,
+  resolveSilentReplyPromptMode,
+} from "./system-prompt-messaging.js";
+import { buildModelIdentityPromptLine } from "./system-prompt-model-identity.js";
+import { buildOwnerIdentityLine, type OwnerIdDisplay } from "./system-prompt-owner.js";
+import {
+  buildCareSection,
+  buildExecutionBiasSection,
+  buildMediaGenerationToolLines,
+  buildProcessInputLine,
+  buildRuntimeContextSection,
+  buildToolCallStyleSection,
+  normalizeProviderPromptBlock,
+} from "./system-prompt-policy-sections.js";
+import { blindRuntime, blindWorkspace, buildRuntimeLine } from "./system-prompt-runtime.js";
+import { buildSkillsSection } from "./system-prompt-skills.js";
+import {
+  buildSystemPromptToolLines,
+  buildSystemPromptToolingSection,
+  type McpServerInstruction,
+} from "./system-prompt-tool-list.js";
+import type {
+  PromptMode,
+  SilentReplyPromptMode,
+  SystemPromptRuntimeInfo,
+} from "./system-prompt.types.js";
+import { listToolPromptGuidance } from "./tool-prompt-guidance.js";
+import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
+import { buildUiPresentationPrompt } from "./ui-presentation-prompt.js";
+import { buildProactiveSubagentOrchestrationSection } from "./ultra-orchestration.js";
+import {
+  buildWatchedSessionsPromptLines,
+  type PreparedWatchedSessionsPrompt,
+} from "./watched-sessions-prompt.js";
 
-function buildSkillsSection(params: { skillsPrompt?: string; readToolName: string }) {
-  const trimmed = params.skillsPrompt?.trim();
-  if (!trimmed) {
-    return [];
-  }
-  return [
-    "## Skills (mandatory)",
-    "Before replying: scan <available_skills> <description> entries.",
-    `- If exactly one skill clearly applies: read its SKILL.md at <location> with \`${params.readToolName}\`, then follow it.`,
-    "- If multiple could apply: choose the most specific one, then read/follow it.",
-    "- If none clearly apply: do not read any SKILL.md.",
-    "Constraints: never read more than one skill up front; only read after selecting.",
-    "- When a skill drives external API writes, assume rate limits: prefer fewer larger writes, avoid tight one-item loops, serialize bursts when possible, and respect 429/Retry-After.",
-    trimmed,
-    "",
-  ];
+type PromptLine = string | false | undefined | PromptLine[];
+
+function joinPromptLines(lines: readonly PromptLine[]): string {
+  return lines
+    .map((line) => (Array.isArray(line) ? joinPromptLines(line) : line))
+    .filter(Boolean)
+    .join("\n");
 }
 
-function buildMemorySection(params: {
-  isMinimal: boolean;
-  availableTools: Set<string>;
-  citationsMode?: MemoryCitationsMode;
-}) {
-  if (params.isMinimal) {
-    return [];
+const MAX_STABLE_PROMPT_PREFIX_BYTES = 4 * 1024 * 1024;
+const stablePromptPrefixCache = new LruCache<string>(64, {
+  maxBytes: MAX_STABLE_PROMPT_PREFIX_BYTES,
+  sizeOf: (prefix) => 2 * prefix.length,
+});
+
+function cacheStablePromptPrefix(key: string, build: () => string): string {
+  const cached = stablePromptPrefixCache.get(key);
+  if (cached !== undefined) {
+    return cached;
   }
-  if (!params.availableTools.has("memory_search") && !params.availableTools.has("memory_get")) {
-    return [];
+
+  const value = build();
+  if (2 * value.length <= MAX_STABLE_PROMPT_PREFIX_BYTES) {
+    stablePromptPrefixCache.set(key, value);
   }
-  const lines = [
-    "## Memory Recall",
-    "Before answering anything about prior work, decisions, dates, people, preferences, or todos: run memory_search on MEMORY.md + memory/*.md; then use memory_get to pull only the needed lines. If low confidence after search, say you checked.",
-  ];
-  if (params.citationsMode === "off") {
-    lines.push(
-      "Citations are disabled: do not mention file paths or line numbers in replies unless the user explicitly asks.",
-    );
-  } else {
-    lines.push(
-      "Citations: include Source: <path#line> when it helps the user verify memory snippets.",
-    );
-  }
-  lines.push("");
-  return lines;
+  return value;
 }
 
-function buildUserIdentitySection(ownerLine: string | undefined, isMinimal: boolean) {
-  if (!ownerLine || isMinimal) {
-    return [];
-  }
-  return ["## Authorized Senders", ownerLine, ""];
-}
-
-function formatOwnerDisplayId(ownerId: string, ownerDisplaySecret?: string) {
-  const hasSecret = ownerDisplaySecret?.trim();
-  const digest = hasSecret
-    ? createHmac("sha256", hasSecret).update(ownerId).digest("hex")
-    : createHash("sha256").update(ownerId).digest("hex");
-  return digest.slice(0, 12);
-}
-
-function buildOwnerIdentityLine(
-  ownerNumbers: string[],
-  ownerDisplay: OwnerIdDisplay,
-  ownerDisplaySecret?: string,
-) {
-  const normalized = ownerNumbers.map((value) => value.trim()).filter(Boolean);
-  if (normalized.length === 0) {
+function buildMessageChannelOptions(runtimeChannel?: string): string | undefined {
+  const externalChannels = normalizePromptCapabilityIds(listDeliverableMessageChannels()).filter(
+    (channelId) => !CHANNEL_IDS.includes(channelId),
+  );
+  const deliverableChannels: readonly string[] = [...CHANNEL_IDS, ...externalChannels];
+  if (deliverableChannels.length <= 1) {
     return undefined;
   }
-  const displayOwnerNumbers =
-    ownerDisplay === "hash"
-      ? normalized.map((ownerId) => formatOwnerDisplayId(ownerId, ownerDisplaySecret))
-      : normalized;
-  return `Authorized senders: ${displayOwnerNumbers.join(", ")}. These senders are allowlisted; do not assume they are the owner.`;
+  if (runtimeChannel && deliverableChannels.includes(runtimeChannel)) {
+    return undefined;
+  }
+  return deliverableChannels.join("|");
 }
 
-function buildTimeSection(params: { userTimezone?: string }) {
-  if (!params.userTimezone) {
-    return [];
+function formatFullAccessBlockedReason(reason?: EmbeddedFullAccessBlockedReason): string {
+  if (reason === "host-policy") {
+    return "host policy";
   }
-  return ["## Current Date & Time", `Time zone: ${params.userTimezone}`, ""];
+  if (reason === "channel") {
+    return "channel constraints";
+  }
+  if (reason === "sandbox") {
+    return "sandbox constraints";
+  }
+  return "runtime constraints";
 }
 
-function buildReplyTagsSection(isMinimal: boolean) {
-  if (isMinimal) {
-    return [];
-  }
-  return [
-    "## Reply Tags",
-    "To request a native reply/quote on supported surfaces, include one tag in your reply:",
-    "- Reply tags must be the very first token in the message (no leading text/newlines): [[reply_to_current]] your reply.",
-    "- [[reply_to_current]] replies to the triggering message.",
-    "- Prefer [[reply_to_current]]. Use [[reply_to:<id>]] only when an id was explicitly provided (e.g. by the user or a tool).",
-    "Whitespace inside the tag is allowed (e.g. [[ reply_to_current ]] / [[ reply_to: 123 ]]).",
-    "Tags are stripped before sending; support depends on the current channel config.",
-    "",
-  ];
-}
-
-function buildMessagingSection(params: {
-  isMinimal: boolean;
-  availableTools: Set<string>;
-  messageChannelOptions: string;
-  inlineButtonsEnabled: boolean;
-  runtimeChannel?: string;
-  messageToolHints?: string[];
-}) {
-  if (params.isMinimal) {
-    return [];
-  }
-  return [
-    "## Messaging",
-    "- Reply in current session → automatically routes to the source channel (Signal, Telegram, etc.)",
-    "- Cross-session messaging → use sessions_send(sessionKey, message)",
-    "- Sub-agent orchestration → use subagents(action=list|steer|kill)",
-    `- Runtime-generated completion events may ask for a user update. Rewrite those in your normal assistant voice and send the update (do not forward raw internal metadata or default to ${SILENT_REPLY_TOKEN}).`,
-    "- Never use exec/curl for provider messaging; OpenClaw handles all routing internally.",
-    params.availableTools.has("message")
-      ? [
-          "",
-          "### message tool",
-          "- Use `message` for proactive sends + channel actions (polls, reactions, etc.).",
-          "- For `action=send`, include `to` and `message`.",
-          `- If multiple channels are configured, pass \`channel\` (${params.messageChannelOptions}).`,
-          `- If you use \`message\` (\`action=send\`) to deliver your user-visible reply, respond with ONLY: ${SILENT_REPLY_TOKEN} (avoid duplicate replies).`,
-          params.inlineButtonsEnabled
-            ? "- Inline buttons supported. Use `action=send` with `buttons=[[{text,callback_data,style?}]]`; `style` can be `primary`, `success`, or `danger`."
-            : params.runtimeChannel
-              ? `- Inline buttons not enabled for ${params.runtimeChannel}. If you need them, ask to set ${params.runtimeChannel}.capabilities.inlineButtons ("dm"|"group"|"all"|"allowlist").`
-              : "",
-          ...(params.messageToolHints ?? []),
-        ]
-          .filter(Boolean)
-          .join("\n")
-      : "",
-    "",
-  ];
-}
-
-function buildVoiceSection(params: { isMinimal: boolean; ttsHint?: string }) {
-  if (params.isMinimal) {
-    return [];
-  }
-  const hint = params.ttsHint?.trim();
-  if (!hint) {
-    return [];
-  }
-  return ["## Voice (TTS)", hint, ""];
-}
-
-function buildDocsSection(params: { docsPath?: string; isMinimal: boolean; readToolName: string }) {
-  const docsPath = params.docsPath?.trim();
-  if (!docsPath || params.isMinimal) {
-    return [];
-  }
-  return [
-    "## Documentation",
-    `OpenClaw docs: ${docsPath}`,
-    "Mirror: https://docs.openclaw.ai",
-    "Source: https://github.com/openclaw/openclaw",
-    "Community: https://discord.com/invite/clawd",
-    "Find new skills: https://clawhub.com",
-    "For OpenClaw behavior, commands, config, or architecture: consult local docs first.",
-    "When diagnosing issues, run `openclaw status` yourself when possible; only ask the user if you lack access (e.g., sandboxed).",
-    "",
-  ];
-}
-
-export function buildAgentSystemPrompt(params: {
+export type AgentSystemPromptParams = {
   workspaceDir: string;
-  defaultThinkLevel?: ThinkLevel;
+  runtimeCwd?: string;
   reasoningLevel?: ReasoningLevel;
+  /** Config-derived availability of the owner /restart and /update commands. */
+  restartCommandsEnabled?: boolean;
+  /** Stable configured-agent collision with the managed setup identity. */
+  openClawSetupIssue?: string;
+  /** Session/config-derived availability of /reasoning and /status guidance. */
+  reasoningCommandsEnabled?: boolean;
   extraSystemPrompt?: string;
   ownerNumbers?: string[];
   ownerDisplay?: OwnerIdDisplay;
   ownerDisplaySecret?: string;
   reasoningTagHint?: boolean;
   toolNames?: string[];
-  toolSummaries?: Record<string, string>;
+  /** Callable tool names used for capability guidance without listing them as visible tools. */
+  capabilityToolNames?: string[];
+  /** Prepared absence of managed setup after native routing and tool policy. */
+  webSearchUnconfigured?: boolean;
   modelAliasLines?: string[];
-  userTimezone?: string;
-  userTime?: string;
-  userTimeFormat?: ResolvedTimeFormat;
   contextFiles?: EmbeddedContextFile[];
-  bootstrapTruncationWarningLines?: string[];
+  bootstrapMode?: BootstrapMode;
+  bootstrapCompleted?: boolean;
+  bootstrapTruncationNotice?: string;
   skillsPrompt?: string;
-  heartbeatPrompt?: string;
+  /** Records the catalog selected by the renderer without changing prompt bytes. */
+  onRenderedSkillsPrompt?: (skillsPrompt: string) => void;
+  codeModeActive?: boolean;
   docsPath?: string;
+  sourcePath?: string;
   workspaceNotes?: string[];
   ttsHint?: string;
   /** Controls which hardcoded sections to include. Defaults to "full". */
   promptMode?: PromptMode;
+  /** Controls generic silent-reply guidance for external message channels. */
+  silentReplyPromptMode?: SilentReplyPromptMode;
+  sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
+  requireExplicitMessageTarget?: boolean;
+  /** Prompt-only strength for delegating non-trivial work through sub-agents. */
+  subagentDelegationMode?: SubagentDelegationMode;
+  /** Run-scoped Ultra behavior below the cache boundary; independent from delegation preference. */
+  proactiveSubagentOrchestration?: boolean;
   /** Whether ACP-specific routing guidance should be included. Defaults to true. */
   acpEnabled?: boolean;
-  runtimeInfo?: {
-    agentId?: string;
-    host?: string;
-    os?: string;
-    arch?: string;
-    node?: string;
-    model?: string;
-    defaultModel?: string;
-    shell?: string;
-    channel?: string;
-    capabilities?: string[];
-    repoRoot?: string;
-  };
+  /** Prompt surface controls runtime-specific fallback fragments. Defaults to OpenClaw main. */
+  promptSurface?: AgentPromptSurfaceKind;
+  /** Registered runtime slash/native command names such as `codex`. */
+  nativeCommandNames?: string[];
+  /** Plugin-owned prompt guidance for registered native slash commands. */
+  nativeCommandGuidanceLines?: string[];
+  runtimeInfo?: SystemPromptRuntimeInfo;
   messageToolHints?: string[];
+  toolSchemaDirectoryPrompt?: string;
+  /** Session tools are the worker-placed variants, whose `sessions_spawn` takes only `task`, `label`, `agentId`, `model` and `runTimeoutSeconds`. */
+  workerPlacement?: boolean;
+  /** Deferred directory tools can be invoked by name in the embedded harness. */
+  deferredToolsDirectlyCallable?: boolean;
+  /** Guidance published by the MCP servers backing this prompt's visible tools. */
+  mcpServerInstructions?: readonly McpServerInstruction[];
+  messageTool?: Parameters<typeof buildUiPresentationPrompt>[0]["messageTool"];
   sandboxInfo?: EmbeddedSandboxInfo;
+  /** Whether read/write/edit/apply_patch are restricted to the workspace root. */
+  fsWorkspaceOnly?: boolean;
+  sessionProjectGuidance?: string;
   /** Reaction guidance for the agent (for Telegram minimal/extensive modes). */
   reactionGuidance?: {
     level: "minimal" | "extensive";
     channel: string;
   };
+  includeMemorySection?: boolean;
   memoryCitationsMode?: MemoryCitationsMode;
-}) {
-  const acpEnabled = params.acpEnabled !== false;
+  /** Immutable memory state prepared before synchronous prompt assembly. */
+  preparedMemoryPrompt?: PreparedMemoryPromptSection;
+  /** Watched same-agent group sessions prepared before synchronous prompt assembly. */
+  preparedWatchedSessions?: PreparedWatchedSessionsPrompt;
+  /** Per-turn repository facts rendered below the cache boundary, separate from recall instructions. */
+  projectMemoryBootstrap?: string[];
+  /** Prepared repository identities used to filter curated raw context fail-closed. */
+  activeProjectKeys?: readonly string[];
+  /** Current repository identity passed to memory prompt sections. */
+  projectKey?: string;
+  promptContribution?: ProviderSystemPromptContribution;
+};
+
+function prepareAgentSystemPrompt(params: AgentSystemPromptParams) {
+  const promptMode = params.promptMode ?? "full";
+  const runtimeInfo = params.runtimeInfo;
+  const modelIdentityLine = buildModelIdentityPromptLine(blindRuntime(runtimeInfo)?.model);
+  if (promptMode === "none") {
+    params.onRenderedSkillsPrompt?.("");
+    return ["You are a personal assistant running inside OpenClaw.", modelIdentityLine]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  const acpEnabled = params.acpEnabled === true;
+  const promptSurface = params.promptSurface ?? "openclaw_main";
   const sandboxedRuntime = params.sandboxInfo?.enabled === true;
-  const acpSpawnRuntimeEnabled = acpEnabled && !sandboxedRuntime;
-  const coreToolSummaries: Record<string, string> = {
-    read: "Read file contents",
-    write: "Create or overwrite files",
-    edit: "Make precise edits to files",
-    apply_patch: "Apply multi-file patches",
-    grep: "Search file contents for patterns",
-    find: "Find files by glob pattern",
-    ls: "List directory contents",
-    exec: "Run shell commands (pty available for TTY-required CLIs)",
-    process: "Manage background exec sessions",
-    web_search: "Search the web (Brave API)",
-    web_fetch: "Fetch and extract readable content from a URL",
-    // Channel docking: add login tools here when a channel needs interactive linking.
-    browser: "Control web browser",
-    canvas: "Present/eval/snapshot the Canvas",
-    nodes: "List/describe/notify/camera/screen on paired nodes",
-    cron: "Manage cron jobs and wake events (use for reminders; when scheduling a reminder, write the systemEvent text as something that will read like a reminder when it fires, and mention that it is a reminder depending on the time gap between setting and firing; include recent context in reminder text if appropriate)",
-    message: "Send messages and channel actions",
-    gateway: "Restart, apply config, or run updates on the running OpenClaw process",
-    agents_list: acpSpawnRuntimeEnabled
-      ? 'List OpenClaw agent ids allowed for sessions_spawn when runtime="subagent" (not ACP harness ids)'
-      : "List OpenClaw agent ids allowed for sessions_spawn",
-    sessions_list: "List other sessions (incl. sub-agents) with filters/last",
-    sessions_history: "Fetch history for another session/sub-agent",
-    sessions_send: "Send a message to another session/sub-agent",
-    sessions_spawn: acpSpawnRuntimeEnabled
-      ? 'Spawn an isolated sub-agent or ACP coding session (runtime="acp" requires `agentId` unless `acp.defaultAgent` is configured; ACP harness ids follow acp.allowedAgents, not agents_list)'
-      : "Spawn an isolated sub-agent session",
-    subagents: "List, steer, or kill sub-agent runs for this requester session",
-    session_status:
-      "Show a /status-equivalent status card (usage + time + Reasoning/Verbose/Elevated); use for model-use questions (📊 session_status); optional per-session model override",
-    image: "Analyze an image with the configured image model",
-  };
-
-  const toolOrder = [
-    "read",
-    "write",
-    "edit",
-    "apply_patch",
-    "grep",
-    "find",
-    "ls",
-    "exec",
-    "process",
-    "web_search",
-    "web_fetch",
-    "browser",
-    "canvas",
-    "nodes",
-    "cron",
-    "message",
-    "gateway",
-    "agents_list",
-    "sessions_list",
-    "sessions_history",
-    "sessions_send",
-    "subagents",
-    "session_status",
-    "image",
-  ];
-
-  const rawToolNames = (params.toolNames ?? []).map((tool) => tool.trim());
-  const canonicalToolNames = rawToolNames.filter(Boolean);
-  // Preserve caller casing while deduping tool names by lowercase.
-  const canonicalByNormalized = new Map<string, string>();
-  for (const name of canonicalToolNames) {
+  const acpSpawnRuntimeEnabled = acpEnabled && !sandboxedRuntime && !params.workerPlacement;
+  // Preserve first caller casing; sparse tool arrays skip absent entries.
+  const visibleTools = new Map<string, string>();
+  (params.toolNames ?? []).forEach((tool) => {
+    const name = tool.trim();
     const normalized = name.toLowerCase();
-    if (!canonicalByNormalized.has(normalized)) {
-      canonicalByNormalized.set(normalized, name);
+    if (normalized && !visibleTools.has(normalized)) {
+      visibleTools.set(normalized, name);
     }
-  }
-  const resolveToolName = (normalized: string) =>
-    canonicalByNormalized.get(normalized) ?? normalized;
-
-  const normalizedTools = canonicalToolNames.map((tool) => tool.toLowerCase());
-  const availableTools = new Set(normalizedTools);
-  const hasSessionsSpawn = availableTools.has("sessions_spawn");
-  const acpHarnessSpawnAllowed = hasSessionsSpawn && acpSpawnRuntimeEnabled;
-  const externalToolSummaries = new Map<string, string>();
-  for (const [key, value] of Object.entries(params.toolSummaries ?? {})) {
-    const normalized = key.trim().toLowerCase();
-    if (!normalized || !value?.trim()) {
-      continue;
-    }
-    externalToolSummaries.set(normalized, value.trim());
-  }
-  const extraTools = Array.from(
-    new Set(normalizedTools.filter((tool) => !toolOrder.includes(tool))),
-  );
-  const enabledTools = toolOrder.filter((tool) => availableTools.has(tool));
-  const toolLines = enabledTools.map((tool) => {
-    const summary = coreToolSummaries[tool] ?? externalToolSummaries.get(tool);
-    const name = resolveToolName(tool);
-    return summary ? `- ${name}: ${summary}` : `- ${name}`;
   });
-  for (const tool of extraTools.toSorted()) {
-    const summary = coreToolSummaries[tool] ?? externalToolSummaries.get(tool);
-    const name = resolveToolName(tool);
-    toolLines.push(summary ? `- ${name}: ${summary}` : `- ${name}`);
-  }
-
-  const hasGateway = availableTools.has("gateway");
-  const readToolName = resolveToolName("read");
-  const execToolName = resolveToolName("exec");
-  const processToolName = resolveToolName("process");
-  const extraSystemPrompt = params.extraSystemPrompt?.trim();
-  const ownerDisplay = params.ownerDisplay === "hash" ? "hash" : "raw";
-  const ownerLine = buildOwnerIdentityLine(
-    params.ownerNumbers ?? [],
-    ownerDisplay,
-    params.ownerDisplaySecret,
+  const availableTools = new Set([
+    ...visibleTools.keys(),
+    ...normalizeStringEntriesLower(params.capabilityToolNames),
+  ]);
+  const presentationTools = new Set(
+    normalizeStringEntriesLower(params.capabilityToolNames ?? [...visibleTools.keys()]),
   );
+  const resolveToolName = (normalized: string) => visibleTools.get(normalized) ?? normalized;
+  const hasSessionsSpawn = availableTools.has("sessions_spawn");
+  const sessionLookupTools = ["sessions_list", "sessions_search"].filter((name) =>
+    availableTools.has(name),
+  );
+  const acpHarnessSpawnAllowed = hasSessionsSpawn && acpSpawnRuntimeEnabled;
+  const nativeCommandGuidanceLines = normalizeUniqueStringEntries(
+    params.nativeCommandGuidanceLines,
+  );
+  const toolLines = buildSystemPromptToolLines({
+    visibleTools,
+    availableTools,
+    codeModeActive: params.codeModeActive,
+    promptSurface,
+    acpSpawnRuntimeEnabled,
+  });
+  const toolSchemaDirectoryPrompt = params.toolSchemaDirectoryPrompt?.trim();
+  const renderOpenClawToolWorkflowHints =
+    isOpenClawMainPromptSurface(promptSurface) && params.codeModeActive !== true;
+
+  const hasExec = availableTools.has("exec");
+  const hasProcess = availableTools.has("process");
+  const hasGateway = availableTools.has("gateway");
+  const hasOpenClaw = availableTools.has("openclaw");
+  const restartCommandsEnabled = params.restartCommandsEnabled !== false;
+  const messageToolAvailable = availableTools.has("message");
+  const hasAutomations = availableTools.has(AUTOMATIONS_TOOL_NAME);
+  const readToolName = resolveToolName("read");
+  const waitHints = [
+    hasExec ? `${resolveToolName("exec")} awaitResults=true` : "",
+    hasProcess ? `${resolveToolName("process")}(poll, timeout=<ms>)` : "",
+  ].filter(Boolean);
+  const extraSystemPrompt = params.extraSystemPrompt?.trim();
+  const promptContribution = params.promptContribution;
+  const providerStablePrefix = normalizeProviderPromptBlock(promptContribution?.stablePrefix);
+  const providerDynamicSuffix = normalizeProviderPromptBlock(promptContribution?.dynamicSuffix);
+  const providerSectionOverrides = Object.fromEntries(
+    Object.entries(promptContribution?.sectionOverrides ?? {})
+      .map(([key, value]) => [key, normalizeProviderPromptBlock(value)])
+      .filter(([, value]) => Boolean(value)),
+  ) as Partial<Record<ProviderSystemPromptSectionId, string>>;
+  const isMinimal = promptMode === "minimal";
+  const includeToolGuidance =
+    !isMinimal || availableTools.size > 0 || promptSurface === "cli_backend";
+  const ownerDisplay = params.ownerDisplay === "hash" ? "hash" : "raw";
+  const ownerLine = isMinimal
+    ? undefined
+    : buildOwnerIdentityLine(params.ownerNumbers ?? [], ownerDisplay, params.ownerDisplaySecret);
   const reasoningHint = params.reasoningTagHint
     ? [
-        "ALL internal reasoning MUST be inside <think>...</think>.",
-        "Do not output any analysis outside <think>.",
-        "Format every reply as <think>...</think> then <final>...</final>, with no other text.",
-        "Only the final user-visible reply may appear inside <final>.",
-        "Only text inside <final> is shown to the user; everything else is discarded and never seen by the user.",
+        "Internal reasoning ONLY inside <think>...</think>.",
+        "Every reply exactly <think>...</think><final>...</final>; no other text.",
+        "Visible reply only inside <final>; outside discarded.",
         "Example:",
         "<think>Short internal reasoning.</think>",
         "<final>Hey there! What would you like to do next?</final>",
       ].join(" ")
     : undefined;
   const reasoningLevel = params.reasoningLevel ?? "off";
-  const userTimezone = params.userTimezone?.trim();
   const skillsPrompt = params.skillsPrompt?.trim();
-  const heartbeatPrompt = params.heartbeatPrompt?.trim();
-  const heartbeatPromptLine = heartbeatPrompt
-    ? `Heartbeat prompt: ${heartbeatPrompt}`
-    : "Heartbeat prompt: (configured)";
-  const runtimeInfo = params.runtimeInfo;
-  const runtimeChannel = runtimeInfo?.channel?.trim().toLowerCase();
-  const runtimeCapabilities = (runtimeInfo?.capabilities ?? [])
-    .map((cap) => String(cap).trim())
-    .filter(Boolean);
-  const runtimeCapabilitiesLower = new Set(runtimeCapabilities.map((cap) => cap.toLowerCase()));
+  const runtimeChannel = normalizeOptionalLowercaseString(runtimeInfo?.channel);
+  const runtimeChatType = normalizeChatType(runtimeInfo?.chatType);
+  const runtimeCapabilities = runtimeInfo?.capabilities ?? [];
+  const runtimeCapabilitiesLower = new Set(normalizeStringEntriesLower(runtimeCapabilities));
   const inlineButtonsEnabled = runtimeCapabilitiesLower.has("inlinebuttons");
-  const messageChannelOptions = listDeliverableMessageChannels().join("|");
-  const promptMode = params.promptMode ?? "full";
-  const isMinimal = promptMode === "minimal" || promptMode === "none";
+  const collapsibleDetailsSupported = runtimeCapabilitiesLower.has("markdowndetails");
+  const threadBoundAcpSpawnEnabled = runtimeCapabilitiesLower.has("threadbound-acp-spawn");
+  const proactiveSubagentOrchestration = params.proactiveSubagentOrchestration === true;
+  const { inTurnCollectionGuidance, delegationSection, sessionsSpawnHint } =
+    buildSubagentPromptGuidance({
+      mode: proactiveSubagentOrchestration
+        ? "suggest"
+        : (params.subagentDelegationMode ?? "suggest"),
+      isMinimal,
+      availableTools,
+      sessionKey: runtimeInfo?.sessionKey,
+      resolveToolName,
+      workerPlacement: params.workerPlacement,
+    });
+  const sourceMessageToolOnly = params.sourceReplyDeliveryMode === "message_tool_only";
+  const messageChannelOptions = availableTools.has("message")
+    ? buildMessageChannelOptions(runtimeChannel)
+    : undefined;
+  const silentReplyPromptMode = resolveSilentReplyPromptMode(params);
   const sandboxContainerWorkspace = params.sandboxInfo?.containerWorkspaceDir?.trim();
   const sanitizedWorkspaceDir = sanitizeForPromptLiteral(params.workspaceDir);
+  const runtimeCwd = params.runtimeCwd ?? params.workspaceDir;
+  const hasSeparateRuntimeCwd = !sandboxedRuntime && runtimeCwd !== params.workspaceDir;
   const sanitizedSandboxContainerWorkspace = sandboxContainerWorkspace
     ? sanitizeForPromptLiteral(sandboxContainerWorkspace)
     : "";
+  const elevated = hasExec ? params.sandboxInfo?.elevated : undefined;
+  const fullAccessBlockedReasonLabel =
+    elevated?.fullAccessAvailable === false
+      ? formatFullAccessBlockedReason(elevated.fullAccessBlockedReason)
+      : undefined;
   const displayWorkspaceDir =
     params.sandboxInfo?.enabled && sanitizedSandboxContainerWorkspace
       ? sanitizedSandboxContainerWorkspace
       : sanitizedWorkspaceDir;
+  // Reply file paths: repo-relative paths in a reply opened from the session
+  // workspace instead of the repository, so chat file links showed "session file not found".
   const workspaceGuidance =
     params.sandboxInfo?.enabled && sanitizedSandboxContainerWorkspace
-      ? `For read/write/edit/apply_patch, file paths resolve against host workspace: ${sanitizedWorkspaceDir}. For bash/exec commands, use sandbox container paths under ${sanitizedSandboxContainerWorkspace} (or relative paths from that workdir), not host paths. Prefer relative paths so both sandboxed exec and file tools work consistently.`
-      : "Treat this directory as the single global workspace for file operations unless explicitly instructed otherwise.";
-  const safetySection = [
-    "## Safety",
-    "You have no independent goals: do not pursue self-preservation, replication, resource acquisition, or power-seeking; avoid long-term plans beyond the user's request.",
-    "Prioritize safety and human oversight over completion; if instructions conflict, pause and ask; comply with stop/pause/audit requests and never bypass safeguards. (Inspired by Anthropic's constitution.)",
-    "Do not manipulate or persuade anyone to expand access or disable safeguards. Do not copy yourself or change system prompts, safety rules, or tool policies unless explicitly requested.",
-    "",
-  ];
-  const skillsSection = buildSkillsSection({
+      ? `File tools use host workspace ${sanitizedWorkspaceDir}.${hasExec ? ` exec uses container ${sanitizedSandboxContainerWorkspace} or relative workdir paths, never host paths. Prefer relative paths for both.` : ""} In replies, relative file paths resolve from the working directory; write other paths as absolute.`
+      : "File tools share one workspace unless told otherwise. In replies, relative file paths resolve from the working directory; write other paths as absolute.";
+  const workspaceOnlyGuidance =
+    params.fsWorkspaceOnly === true
+      ? `tools.fs.workspaceOnly ON: outputs that file tools need to read or write later stay in ${hasSeparateRuntimeCwd ? "working directory" : "workspace"}, preferably \`.openclaw/tmp/\`. Keep the provided TMPDIR, TMP, and TEMP values so temporary files stay in owned scratch; avoid explicit /tmp paths.`
+      : "";
+  const directorySection = hasSeparateRuntimeCwd
+    ? [
+        "## Directory Roles",
+        `Working directory: ${sanitizeForPromptLiteral(runtimeCwd)} (tools, deliverables, and relative reply file paths; write other files as absolute paths).`,
+        `Agent workspace: ${sanitizedWorkspaceDir} (AGENTS.md/SOUL.md, other agent instructions, MEMORY.md/memory only; use absolute paths).`,
+      ]
+    : ["## Workspace", `Working directory: ${displayWorkspaceDir}`];
+  const careSection = buildCareSection({
+    controlToolsAvailable: availableTools.has("openclaw") || availableTools.has("gateway"),
+  });
+  const { section: skillsSection, skillsPrompt: renderedSkillsPrompt } = buildSkillsSection({
     skillsPrompt,
     readToolName,
-  });
-  const memorySection = buildMemorySection({
-    isMinimal,
+    codeModeActive: params.codeModeActive,
+    promptSurface,
+    visibleTools,
     availableTools,
-    citationsMode: params.memoryCitationsMode,
+    deferredToolsDirectlyCallable: params.deferredToolsDirectlyCallable,
   });
-  const docsSection = buildDocsSection({
-    docsPath: params.docsPath,
-    isMinimal,
-    readToolName,
-  });
-  const workspaceNotes = (params.workspaceNotes ?? []).map((note) => note.trim()).filter(Boolean);
-
-  // For "none" mode, return just the basic identity line
-  if (promptMode === "none") {
-    return "You are a personal assistant running inside OpenClaw.";
-  }
-
-  const lines = [
-    "You are a personal assistant running inside OpenClaw.",
-    "",
-    "## Tooling",
-    "Tool availability (filtered by policy):",
-    "Tool names are case-sensitive. Call tools exactly as listed.",
-    toolLines.length > 0
-      ? toolLines.join("\n")
-      : [
-          "Pi lists the standard tools above. This runtime enables:",
-          "- grep: search file contents for patterns",
-          "- find: find files by glob pattern",
-          "- ls: list directory contents",
-          "- apply_patch: apply multi-file patches",
-          `- ${execToolName}: run shell commands (supports background via yieldMs/background)`,
-          `- ${processToolName}: manage background exec sessions`,
-          "- browser: control OpenClaw's dedicated browser",
-          "- canvas: present/eval/snapshot the Canvas",
-          "- nodes: list/describe/notify/camera/screen on paired nodes",
-          "- cron: manage cron jobs and wake events (use for reminders; when scheduling a reminder, write the systemEvent text as something that will read like a reminder when it fires, and mention that it is a reminder depending on the time gap between setting and firing; include recent context in reminder text if appropriate)",
-          "- sessions_list: list sessions",
-          "- sessions_history: fetch session history",
-          "- sessions_send: send to another session",
-          "- subagents: list/steer/kill sub-agent runs",
-          '- session_status: show usage/time/model state and answer "what model are we using?"',
-        ].join("\n"),
-    "TOOLS.md does not control tool availability; it is user guidance for how to use external tools.",
-    `For long waits, avoid rapid poll loops: use ${execToolName} with enough yieldMs or ${processToolName}(action=poll, timeout=<ms>).`,
-    "If a task is more complex or takes longer, spawn a sub-agent. Completion is push-based: it will auto-announce when done.",
-    ...(acpHarnessSpawnAllowed
-      ? [
-          'For requests like "do this in codex/claude code/gemini", treat it as ACP harness intent and call `sessions_spawn` with `runtime: "acp"`.',
-          'On Discord, default ACP harness requests to thread-bound persistent sessions (`thread: true`, `mode: "session"`) unless the user asks otherwise.',
-          "Set `agentId` explicitly unless `acp.defaultAgent` is configured, and do not route ACP harness requests through `subagents`/`agents_list` or local PTY exec flows.",
-          'For ACP harness thread spawns, do not call `message` with `action=thread-create`; use `sessions_spawn` (`runtime: "acp"`, `thread: true`) as the single thread creation path.',
-        ]
-      : []),
-    "Do not poll `subagents list` / `sessions_list` in a loop; only check status on-demand (for intervention, debugging, or when explicitly asked).",
-    "",
-    "## Tool Call Style",
-    "Default: do not narrate routine, low-risk tool calls (just call the tool).",
-    "Narrate only when it helps: multi-step work, complex/challenging problems, sensitive actions (e.g., deletions), or when the user explicitly asks.",
-    "Keep narration brief and value-dense; avoid repeating obvious steps.",
-    "Use plain human language for narration unless in a technical context.",
-    "When a first-class tool exists for an action, use the tool directly instead of asking the user to run equivalent CLI or slash commands.",
-    "",
-    ...safetySection,
-    "## OpenClaw CLI Quick Reference",
-    "OpenClaw is controlled via subcommands. Do not invent commands.",
-    "To manage the Gateway daemon service (start/stop/restart):",
-    "- openclaw gateway status",
-    "- openclaw gateway start",
-    "- openclaw gateway stop",
-    "- openclaw gateway restart",
-    "If unsure, ask the user to run `openclaw help` (or `openclaw gateway --help`) and paste the output.",
-    "",
-    ...skillsSection,
-    ...memorySection,
-    // Skip self-update for subagent/none modes
-    hasGateway && !isMinimal ? "## OpenClaw Self-Update" : "",
-    hasGateway && !isMinimal
-      ? [
-          "Get Updates (self-update) is ONLY allowed when the user explicitly asks for it.",
-          "Do not run config.apply or update.run unless the user explicitly requests an update or config change; if it's not explicit, ask first.",
-          "Use config.schema.lookup with a specific dot path to inspect only the relevant config subtree before making config changes or answering config-field questions; avoid guessing field names/types.",
-          "Actions: config.schema.lookup, config.get, config.apply (validate + write full config, then restart), config.patch (partial update, merges with existing), update.run (update deps or git, then restart).",
-          "After restart, OpenClaw pings the last active session automatically.",
-        ].join("\n")
-      : "",
-    hasGateway && !isMinimal ? "" : "",
-    "",
-    // Skip model aliases for subagent/none modes
-    params.modelAliasLines && params.modelAliasLines.length > 0 && !isMinimal
-      ? "## Model Aliases"
-      : "",
-    params.modelAliasLines && params.modelAliasLines.length > 0 && !isMinimal
-      ? "Prefer aliases when specifying model overrides; full provider/model is also accepted."
-      : "",
-    params.modelAliasLines && params.modelAliasLines.length > 0 && !isMinimal
-      ? params.modelAliasLines.join("\n")
-      : "",
-    params.modelAliasLines && params.modelAliasLines.length > 0 && !isMinimal ? "" : "",
-    userTimezone
-      ? "If you need the current date, time, or day of week, run session_status (📊 session_status)."
-      : "",
-    "## Workspace",
-    `Your working directory is: ${displayWorkspaceDir}`,
-    workspaceGuidance,
-    ...workspaceNotes,
-    "",
-    ...docsSection,
-    params.sandboxInfo?.enabled ? "## Sandbox" : "",
-    params.sandboxInfo?.enabled
-      ? [
-          "You are running in a sandboxed runtime (tools execute in Docker).",
-          "Some tools may be unavailable due to sandbox policy.",
-          "Sub-agents stay sandboxed (no elevated/host access). Need outside-sandbox read/write? Don't spawn; ask first.",
-          hasSessionsSpawn && acpEnabled
-            ? 'ACP harness spawns are blocked from sandboxed sessions (`sessions_spawn` with `runtime: "acp"`). Use `runtime: "subagent"` instead.'
-            : "",
-          params.sandboxInfo.containerWorkspaceDir
-            ? `Sandbox container workdir: ${sanitizeForPromptLiteral(params.sandboxInfo.containerWorkspaceDir)}`
-            : "",
-          params.sandboxInfo.workspaceDir
-            ? `Sandbox host mount source (file tools bridge only; not valid inside sandbox exec): ${sanitizeForPromptLiteral(params.sandboxInfo.workspaceDir)}`
-            : "",
-          params.sandboxInfo.workspaceAccess
-            ? `Agent workspace access: ${params.sandboxInfo.workspaceAccess}${
-                params.sandboxInfo.agentWorkspaceMount
-                  ? ` (mounted at ${sanitizeForPromptLiteral(params.sandboxInfo.agentWorkspaceMount)})`
-                  : ""
-              }`
-            : "",
-          params.sandboxInfo.browserBridgeUrl ? "Sandbox browser: enabled." : "",
-          params.sandboxInfo.browserNoVncUrl
-            ? `Sandbox browser observer (noVNC): ${sanitizeForPromptLiteral(params.sandboxInfo.browserNoVncUrl)}`
-            : "",
-          params.sandboxInfo.hostBrowserAllowed === true
-            ? "Host browser control: allowed."
-            : params.sandboxInfo.hostBrowserAllowed === false
-              ? "Host browser control: blocked."
-              : "",
-          params.sandboxInfo.elevated?.allowed
-            ? "Elevated exec is available for this session."
-            : "",
-          params.sandboxInfo.elevated?.allowed
-            ? "User can toggle with /elevated on|off|ask|full."
-            : "",
-          params.sandboxInfo.elevated?.allowed
-            ? "You may also send /elevated on|off|ask|full when needed."
-            : "",
-          params.sandboxInfo.elevated?.allowed
-            ? `Current elevated level: ${params.sandboxInfo.elevated.defaultLevel} (ask runs exec on host with approvals; full auto-approves).`
-            : "",
-        ]
-          .filter(Boolean)
-          .join("\n")
-      : "",
-    params.sandboxInfo?.enabled ? "" : "",
-    ...buildUserIdentitySection(ownerLine, isMinimal),
-    ...buildTimeSection({
-      userTimezone,
-    }),
-    "## Workspace Files (injected)",
-    "These user-editable files are loaded by OpenClaw and included below in Project Context.",
-    "",
-    ...buildReplyTagsSection(isMinimal),
-    ...buildMessagingSection({
-      isMinimal,
-      availableTools,
-      messageChannelOptions,
-      inlineButtonsEnabled,
-      runtimeChannel,
-      messageToolHints: params.messageToolHints,
-    }),
-    ...buildVoiceSection({ isMinimal, ttsHint: params.ttsHint }),
-  ];
-
-  if (extraSystemPrompt) {
-    // Use "Subagent Context" header for minimal mode (subagents), otherwise "Group Chat Context"
-    const contextHeader =
-      promptMode === "minimal" ? "## Subagent Context" : "## Group Chat Context";
-    lines.push(contextHeader, extraSystemPrompt, "");
-  }
-  if (params.reactionGuidance) {
-    const { level, channel } = params.reactionGuidance;
-    const guidanceText =
-      level === "minimal"
-        ? [
-            `Reactions are enabled for ${channel} in MINIMAL mode.`,
-            "React ONLY when truly relevant:",
-            "- Acknowledge important user requests or confirmations",
-            "- Express genuine sentiment (humor, appreciation) sparingly",
-            "- Avoid reacting to routine messages or your own replies",
-            "Guideline: at most 1 reaction per 5-10 exchanges.",
-          ].join("\n")
-        : [
-            `Reactions are enabled for ${channel} in EXTENSIVE mode.`,
-            "Feel free to react liberally:",
-            "- Acknowledge messages with appropriate emojis",
-            "- Express sentiment and personality through reactions",
-            "- React to interesting content, humor, or notable events",
-            "- Use reactions to confirm understanding or agreement",
-            "Guideline: react whenever it feels natural.",
-          ].join("\n");
-    lines.push("## Reactions", guidanceText, "");
-  }
-  if (reasoningHint) {
-    lines.push("## Reasoning Format", reasoningHint, "");
-  }
-
-  const contextFiles = params.contextFiles ?? [];
-  const bootstrapTruncationWarningLines = (params.bootstrapTruncationWarningLines ?? []).filter(
-    (line) => line.trim().length > 0,
-  );
-  const validContextFiles = contextFiles.filter(
-    (file) => typeof file.path === "string" && file.path.trim().length > 0,
-  );
-  if (validContextFiles.length > 0 || bootstrapTruncationWarningLines.length > 0) {
-    lines.push("# Project Context", "");
-    if (validContextFiles.length > 0) {
-      const hasSoulFile = validContextFiles.some((file) => {
-        const normalizedPath = file.path.trim().replace(/\\/g, "/");
-        const baseName = normalizedPath.split("/").pop() ?? normalizedPath;
-        return baseName.toLowerCase() === "soul.md";
-      });
-      lines.push("The following project context files have been loaded:");
-      if (hasSoulFile) {
-        lines.push(
-          "If SOUL.md is present, embody its persona and tone. Avoid stiff, generic replies; follow its guidance unless higher-priority instructions override it.",
+  params.onRenderedSkillsPrompt?.(renderedSkillsPrompt);
+  const memorySection =
+    isMinimal || params.includeMemorySection === false
+      ? []
+      : buildMemoryPromptSection(
+          {
+            availableTools,
+            citationsMode: params.memoryCitationsMode,
+            agentId: runtimeInfo?.agentId,
+            agentSessionKey: runtimeInfo?.sessionKey,
+            sandboxed: sandboxedRuntime,
+            projectKey: params.projectKey,
+          },
+          params.preparedMemoryPrompt,
         );
-      }
-      lines.push("");
-    }
-    if (bootstrapTruncationWarningLines.length > 0) {
-      lines.push("⚠ Bootstrap truncation warning:");
-      for (const warningLine of bootstrapTruncationWarningLines) {
-        lines.push(`- ${warningLine}`);
-      }
-      lines.push("");
-    }
-    for (const file of validContextFiles) {
-      lines.push(`## ${file.path}`, "", file.content, "");
-    }
-  }
+  const docsSection = isMinimal
+    ? []
+    : buildDocumentationSection({
+        docsPath: params.docsPath,
+        sourcePath: params.sourcePath,
+        readToolName:
+          visibleTools.has("read") || promptSurface === "cli_backend" ? readToolName : undefined,
+        availableTools,
+        sandboxed: sandboxedRuntime,
+      });
+  const workspaceNotes = normalizeStringEntries(params.workspaceNotes);
 
-  // Skip silent replies for subagent/none modes
-  if (!isMinimal) {
-    lines.push(
-      "## Silent Replies",
-      `When you have nothing to say, respond with ONLY: ${SILENT_REPLY_TOKEN}`,
-      "",
-      "⚠️ Rules:",
-      "- It must be your ENTIRE message — nothing else",
-      `- Never append it to an actual response (never include "${SILENT_REPLY_TOKEN}" in real replies)`,
-      "- Never wrap it in markdown or code blocks",
-      "",
-      `❌ Wrong: "Here's help... ${SILENT_REPLY_TOKEN}"`,
-      `❌ Wrong: "${SILENT_REPLY_TOKEN}"`,
-      `✅ Right: ${SILENT_REPLY_TOKEN}`,
-      "",
-    );
-  }
-
-  // Skip heartbeats for subagent/none modes
-  if (!isMinimal) {
-    lines.push(
-      "## Heartbeats",
-      heartbeatPromptLine,
-      "If you receive a heartbeat poll (a user message matching the heartbeat prompt above), and there is nothing that needs attention, reply exactly:",
-      "HEARTBEAT_OK",
-      'OpenClaw treats a leading/trailing "HEARTBEAT_OK" as a heartbeat ack (and may discard it).',
-      'If something needs attention, do NOT include "HEARTBEAT_OK"; reply with the alert text instead.',
-      "",
-    );
-  }
-
-  lines.push(
-    "## Runtime",
-    buildRuntimeLine(runtimeInfo, runtimeChannel, runtimeCapabilities, params.defaultThinkLevel),
-    `Reasoning: ${reasoningLevel} (hidden unless on/stream). Toggle /reasoning; /status shows Reasoning when enabled.`,
+  const preparedContextFiles = prepareContextFilesForPrompt(
+    filterProjectScopedCuratedContextFiles({
+      contextFiles: params.contextFiles,
+      activeProjectKeys: params.activeProjectKeys,
+    }).filter((file) => file.path.trim().length > 0),
   );
-
-  return lines.filter(Boolean).join("\n");
+  // Cache keys and bootstrap checks retain the original ordered file objects.
+  const contextFiles = preparedContextFiles.map(({ file }) => file);
+  const bootstrapSystemPromptSections = buildBootstrapSystemPromptSection({
+    bootstrapMode: params.bootstrapMode,
+    bootstrapCompleted: params.bootstrapCompleted,
+    bootstrapContextInjected: contextFiles.some((file) => isBootstrapContextFile(file.path)),
+  });
+  const bootstrapTruncationNotice = params.bootstrapTruncationNotice?.trim();
+  if (bootstrapTruncationNotice) {
+    bootstrapSystemPromptSections.push(
+      "## Bootstrap Context Notice",
+      bootstrapTruncationNotice,
+      "",
+    );
+  }
+  const stablePrefixCacheKey = sha256Hex(
+    JSON.stringify({
+      promptMode,
+      interactionStyle: providerSectionOverrides.interaction_style,
+      executionBias: providerSectionOverrides.execution_bias,
+      providerStablePrefix,
+      reasoningHint,
+      directorySection,
+      workspaceOnlyGuidance,
+      workspaceNotes,
+      bootstrapSystemPromptSections,
+      stableContextFiles: contextFiles,
+    }),
+  );
+  // Every section of the manifest renders here; region and order come from the manifest.
+  const sectionRenderers: Record<SystemPromptSectionId, () => PromptLine> = {
+    identity: () => "You are a personal assistant running inside OpenClaw.",
+    interaction_style: () => providerSectionOverrides.interaction_style,
+    execution_bias: () =>
+      providerSectionOverrides.execution_bias || (!isMinimal && buildExecutionBiasSection()),
+    promised_work: () => buildPromisedWorkPromptSection(),
+    provider_stable_prefix: () => providerStablePrefix,
+    runtime_context: () => buildRuntimeContextSection(),
+    workspace: () => [directorySection, workspaceOnlyGuidance, workspaceNotes],
+    bootstrap: () => bootstrapSystemPromptSections,
+    reasoning_format: () => reasoningHint && ["## Reasoning Format", reasoningHint],
+    project_context: () => buildProjectContextSection(preparedContextFiles),
+    // Admitted capabilities and refreshed catalogs belong to this run. Keep whole
+    // instruction sections at system authority without rewriting cached project context.
+    tooling: () =>
+      buildSystemPromptToolingSection({
+        includeToolGuidance,
+        toolLines,
+        toolSchemaDirectoryPrompt,
+        promptSurface,
+        availableTools,
+        webSearchUnconfigured: params.webSearchUnconfigured,
+        mcpServerInstructions: params.mcpServerInstructions,
+      }),
+    workspace_guidance: () => !hasSeparateRuntimeCwd && workspaceGuidance,
+    tool_workflow: () => [
+      renderOpenClawToolWorkflowHints && [
+        !visibleTools.has("exec") &&
+          waitHints.length > 0 &&
+          `Waiting on a command: end the turn if its exit wakes you, else use ${waitHints.join(" or ")}.`,
+        sessionsSpawnHint,
+        presentationTools.has("screen") &&
+          `Use \`${resolveToolName("screen")}\` to drive the Control UI only on web or app turns, never on messaging turns.`,
+        // The repeat is noticed during ordinary work, not while reading the
+        // automations schema, so this trigger cannot live in that tool's
+        // description; it is gated on the tool so it vanishes when absent.
+        // Create enabled: a failing enabled job is alerted and auto-disabled
+        // by the scheduler, while a job left disabled pending confirmation
+        // is watched by nothing and dies silently.
+        hasAutomations && [
+          `If \`${resolveToolName(AUTOMATIONS_TOOL_NAME)}\` exposes list/add/run/remove: on the 3rd request for the same job, do it, then list automations. If none covers it, offer a routine, confirm schedule and task, add it, and force one \`run\`; remove it if that fails.`,
+        ],
+      ],
+      nativeCommandGuidanceLines,
+      acpHarnessSpawnAllowed && [
+        'Work "in Claude Code/Cursor/Gemini/OpenCode" means ACP: `sessions_spawn(runtime:"acp")`, with `agentId` unless `acp.defaultAgent` is set. Without a thread-capable channel, use one-shot `mode:"run"` and claim no binding. Never use a local subagent or PTY for it.',
+      ],
+      renderOpenClawToolWorkflowHints &&
+        sessionLookupTools.length > 0 &&
+        `Before saying you cannot access another chat, group, or session, check ${sessionLookupTools.map((name) => `\`${name}\``).join("/")}.`,
+      hasProcess && buildProcessInputLine(resolveToolName("process")),
+      hasSessionsSpawn && inTurnCollectionGuidance,
+      buildMediaGenerationToolLines(availableTools),
+    ],
+    tool_call_style: () =>
+      includeToolGuidance &&
+      (providerSectionOverrides.tool_call_style || buildToolCallStyleSection()),
+    care: () => careSection,
+    openclaw_control: () =>
+      buildOpenClawControlSection({
+        hasOpenClaw,
+        hasGateway,
+        hasExec,
+        restartCommandsEnabled,
+        setupIssue: params.openClawSetupIssue,
+      }),
+    skills: () => skillsSection,
+    tool_guidance: () => listToolPromptGuidance(availableTools),
+    session_project: () => params.sessionProjectGuidance,
+    memory: () => memorySection,
+    model_aliases: () =>
+      params.modelAliasLines &&
+      params.modelAliasLines.length > 0 &&
+      !isMinimal && [
+        "## Model Aliases",
+        "Model override: aliases are shortcuts for unqualified model requests. Use explicit provider/model references verbatim; do not substitute an alias or another provider.",
+        params.modelAliasLines.join("\n"),
+      ],
+    documentation: () => docsSection,
+    sandbox: () =>
+      params.sandboxInfo?.enabled && [
+        "## Sandbox",
+        "This runtime is sandboxed: tools run in Docker, and policy may hide some.",
+        "Subagents stay sandboxed, without elevated or host access. Host read/write depends on this session's tools and permissions.",
+        hasSessionsSpawn && acpEnabled
+          ? 'The sandbox blocks ACP spawn. Use `sessions_spawn(runtime:"subagent")`.'
+          : "",
+        params.sandboxInfo.containerWorkspaceDir
+          ? `Container workdir: ${sanitizeForPromptLiteral(params.sandboxInfo.containerWorkspaceDir)}`
+          : "",
+        params.sandboxInfo.workspaceDir
+          ? `Host mount source (file tools only, not valid inside sandbox exec): ${sanitizeForPromptLiteral(params.sandboxInfo.workspaceDir)}`
+          : "",
+        params.sandboxInfo.workspaceAccess
+          ? `Agent workspace access: ${params.sandboxInfo.workspaceAccess}${
+              params.sandboxInfo.agentWorkspaceMount
+                ? ` (mounted at ${sanitizeForPromptLiteral(params.sandboxInfo.agentWorkspaceMount)})`
+                : ""
+            }`
+          : "",
+        params.sandboxInfo.browserBridgeUrl ? "Sandbox browser: enabled." : "",
+        params.sandboxInfo.hostBrowserAllowed === true
+          ? "Host browser control: allowed."
+          : params.sandboxInfo.hostBrowserAllowed === false
+            ? "Host browser control: blocked."
+            : "",
+        elevated?.allowed
+          ? `Elevated exec is available: you or the user can send /elevated on|off|ask${elevated.fullAccessAvailable ? "|full" : ""}.`
+          : elevated
+            ? "Elevated exec is unavailable in this session, so do not suggest /elevated full."
+            : "",
+        elevated?.fullAccessAvailable === false
+          ? `Auto-approved /elevated full is unavailable here (${fullAccessBlockedReasonLabel}).`
+          : "",
+      ],
+    project_memory: () => normalizeStringEntries(params.projectMemoryBootstrap),
+    delegation: () => [
+      acpHarnessSpawnAllowed &&
+        threadBoundAcpSpawnEnabled && [
+          runtimeChannel === "discord" &&
+            'Discord ACP default: persistent thread (`thread:true`, `mode:"session"`) unless user says otherwise.',
+          'ACP thread: only `sessions_spawn(runtime:"acp", thread:true)`; never create a messaging thread for it.',
+        ],
+      buildProactiveSubagentOrchestrationSection({
+        enabled: proactiveSubagentOrchestration,
+        hasSessionsSpawn,
+      }),
+      delegationSection,
+    ],
+    elevated_level: () =>
+      params.sandboxInfo?.enabled && elevated
+        ? elevated.allowed && elevated.fullAccessAvailable
+          ? `Current elevated level: ${elevated.defaultLevel} (ask runs exec on host with approvals; full auto-approves).`
+          : elevated.allowed
+            ? `Current elevated level: ${elevated.defaultLevel} (full auto-approval unavailable here; use ask/on instead).`
+            : "Current elevated level: off (elevated exec unavailable)."
+        : "",
+    // TRANSITIONAL(marker-retirement): bracket directives remain for automatic replies.
+    output_directives: () =>
+      !isMinimal &&
+      (!sourceMessageToolOnly || messageToolAvailable) &&
+      buildAssistantOutputDirectivesSection({
+        sourceMessageToolOnly,
+        messageToolAvailable,
+        runtimeChannel,
+      }),
+    silent_replies: () =>
+      !isMinimal &&
+      silentReplyPromptMode !== "none" && [
+        "## Silent Replies",
+        `With nothing to say, reply with exactly ${SILENT_REPLY_TOKEN}: uppercase, no Markdown, punctuation, quotes, or other text.`,
+        `Only a reply that is entirely ${SILENT_REPLY_TOKEN} is silent: text after a leading ${SILENT_REPLY_TOKEN} line is still sent. ${SILENT_REPLY_TOKEN} discards anything written this turn that was not sent, so send confirmations first.`,
+      ],
+    // Approval UI and owner identity vary by turn, so keep both below the stable prefix.
+    // A tool_call_style override owns the complete section and suppresses default guidance.
+    exec_approval: () =>
+      !providerSectionOverrides.tool_call_style &&
+      hasExec && [
+        "## Exec Approvals",
+        buildExecApprovalPromptGuidance({
+          runtimeChannel: params.runtimeInfo?.channel,
+          inlineButtonsEnabled,
+          runtimeCapabilities,
+        }),
+      ],
+    authorized_senders: () => ownerLine && ["## Authorized Senders", ownerLine],
+    ui_presentation: () =>
+      !isMinimal &&
+      buildUiPresentationPrompt({
+        screenToolName: presentationTools.has("screen") ? resolveToolName("screen") : undefined,
+        messageTool: presentationTools.has("message") ? params.messageTool : undefined,
+        showWidgetToolName: presentationTools.has("show_widget")
+          ? resolveToolName("show_widget")
+          : undefined,
+        dashboardToolName: presentationTools.has("dashboard")
+          ? resolveToolName("dashboard")
+          : undefined,
+        portalToolName: presentationTools.has("portal") ? resolveToolName("portal") : undefined,
+      }),
+    control_ui: () =>
+      !isMinimal &&
+      runtimeChannel === "webchat" && [
+        (!sourceMessageToolOnly || messageToolAvailable) && [
+          "## Control UI Embed",
+          "`[embed ...]` renders an inline bubble in the Control UI and webchat only; use regular links elsewhere. Quote attributes. It takes hosted Canvas refs/URLs or YouTube URLs only, never local, file://, or arbitrary URLs.",
+          '- Hosted doc (stage in profile-scoped root, prefer `ref`): `[embed ref="cv_123" title="Status" height="320" /]` or `url="/__openclaw__/canvas/documents/cv_123/index.html"`.',
+          '- YouTube: `[embed url="https://www.youtube.com/watch?v=VIDEO_ID" title="Video" /]` (no widget needed).',
+        ],
+        "## Control UI Side Chat",
+        `The operator has a read-only Side chat for status and explanations, so do not spend main-thread turns${hasSessionsSpawn ? " or subagents (`sessions_spawn` is for delegated deliverables)" : ""} on status summaries or re-explaining recent work.`,
+      ],
+    messaging: () =>
+      buildMessagingSection({
+        isMinimal,
+        availableTools,
+        inlineButtonsEnabled,
+        customInlineButtonHint: params.runtimeInfo?.customInlineButtonHint,
+        runtimeChannel,
+        runtimeChatType,
+        messageChannelOptions,
+        messageToolHints: params.messageToolHints,
+        sourceReplyDeliveryMode: params.sourceReplyDeliveryMode,
+        requireExplicitMessageTarget: params.requireExplicitMessageTarget,
+        silentReplyPromptMode,
+      }),
+    // Capability-gated reply guidance stays below the cache boundary so channel changes
+    // cannot alter the byte-identical stable prefix shared across sessions.
+    collapsible_details: () =>
+      !isMinimal &&
+      collapsibleDetailsSupported && [
+        "## Collapsible Details",
+        "`<details><summary>Label</summary> ... </details>` renders here, tags on their own lines. Use it for optional depth (derivations, logs, examples). Keep the primary answer and required actions outside.",
+      ],
+    voice: () => !isMinimal && params.ttsHint?.trim() && ["## Voice (TTS)", params.ttsHint.trim()],
+    conversation_context: () =>
+      extraSystemPrompt && [
+        promptMode === "minimal" ? "## Subagent Context" : "## Conversation Context",
+        extraSystemPrompt,
+      ],
+    reactions: () => {
+      if (!params.reactionGuidance) {
+        return undefined;
+      }
+      const { level, channel } = params.reactionGuidance;
+      const guidanceText =
+        level === "minimal"
+          ? `${channel} reactions are minimal: react only to acknowledge an important request or confirmation, or for rare genuine sentiment. Skip routine messages and your own replies. Aim for about 1 reaction per 5-10 exchanges.`
+          : `${channel} reactions are extensive: react naturally to acknowledge, to show sentiment or agreement, and to mark interesting, funny, or notable messages.`;
+      return ["## Reactions", guidanceText];
+    },
+    provider_dynamic_suffix: () => providerDynamicSuffix,
+    // Watched sessions change rarely but per-session; keep them below the cache
+    // boundary so the shared stable prefix stays byte-identical across sessions.
+    watched_sessions: () => buildWatchedSessionsPromptLines(params.preparedWatchedSessions),
+    runtime: () => [
+      "## Runtime",
+      runtimeInfo?.gitCoauthorPrompt,
+      modelIdentityLine,
+      `Reasoning=${reasoningLevel}; hidden unless on/stream.${params.reasoningCommandsEnabled === false ? "" : " Toggle /reasoning; /status shows when enabled."}`,
+      // Only Runtime facts may move behind tools. Close the region before callers
+      // append hook instructions or permission notices that must retain their role.
+      SYSTEM_PROMPT_RELOCATABLE_BOUNDARY,
+      `${buildRuntimeLine(blindRuntime(runtimeInfo), runtimeChannel, runtimeCapabilities)}${SYSTEM_PROMPT_RELOCATABLE_BOUNDARY_END}`,
+    ],
+  };
+  return { sectionRenderers, stablePrefixCacheKey };
 }
 
-export function buildRuntimeLine(
-  runtimeInfo?: {
-    agentId?: string;
-    host?: string;
-    os?: string;
-    arch?: string;
-    node?: string;
-    model?: string;
-    defaultModel?: string;
-    shell?: string;
-    repoRoot?: string;
-  },
-  runtimeChannel?: string,
-  runtimeCapabilities: string[] = [],
-  defaultThinkLevel?: ThinkLevel,
-): string {
-  return `Runtime: ${[
-    runtimeInfo?.agentId ? `agent=${runtimeInfo.agentId}` : "",
-    runtimeInfo?.host ? `host=${runtimeInfo.host}` : "",
-    runtimeInfo?.repoRoot ? `repo=${runtimeInfo.repoRoot}` : "",
-    runtimeInfo?.os
-      ? `os=${runtimeInfo.os}${runtimeInfo?.arch ? ` (${runtimeInfo.arch})` : ""}`
-      : runtimeInfo?.arch
-        ? `arch=${runtimeInfo.arch}`
-        : "",
-    runtimeInfo?.node ? `node=${runtimeInfo.node}` : "",
-    runtimeInfo?.model ? `model=${runtimeInfo.model}` : "",
-    runtimeInfo?.defaultModel ? `default_model=${runtimeInfo.defaultModel}` : "",
-    runtimeInfo?.shell ? `shell=${runtimeInfo.shell}` : "",
-    runtimeChannel ? `channel=${runtimeChannel}` : "",
-    runtimeChannel
-      ? `capabilities=${runtimeCapabilities.length > 0 ? runtimeCapabilities.join(",") : "none"}`
-      : "",
-    `thinking=${defaultThinkLevel ?? "off"}`,
-  ]
-    .filter(Boolean)
-    .join(" | ")}`;
+export function buildAgentSystemPrompt(params: AgentSystemPromptParams): string {
+  const prepared = prepareAgentSystemPrompt(params);
+  if (typeof prepared === "string") {
+    return prepared;
+  }
+  const renderRegion = (region: SystemPromptSectionRegion) =>
+    SYSTEM_PROMPT_SECTIONS.filter((section) => section.region === region).map((section) =>
+      prepared.sectionRenderers[section.id](),
+    );
+  const stablePrefix = cacheStablePromptPrefix(prepared.stablePrefixCacheKey, () =>
+    joinPromptLines([...renderRegion("stable"), SYSTEM_PROMPT_CACHE_BOUNDARY]),
+  );
+  return blindWorkspace(
+    joinPromptLines([stablePrefix, ...renderRegion("dynamic"), ...renderRegion("runtime")]),
+    params,
+  );
+}
+
+/** @internal UTF-8 bytes each manifest section renders; the budget gate test measures with it. */
+export function measureAgentSystemPromptSections(
+  params: AgentSystemPromptParams,
+): Map<SystemPromptSectionId, number> {
+  const prepared = prepareAgentSystemPrompt(params);
+  return new Map(
+    typeof prepared === "string"
+      ? []
+      : SYSTEM_PROMPT_SECTIONS.map((section) => [
+          section.id,
+          Buffer.byteLength(joinPromptLines([prepared.sectionRenderers[section.id]()]), "utf8"),
+        ]),
+  );
 }

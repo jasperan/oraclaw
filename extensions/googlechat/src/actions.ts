@@ -1,173 +1,83 @@
-import type {
-  ChannelMessageActionAdapter,
-  ChannelMessageActionName,
-  OpenClawConfig,
-} from "openclaw/plugin-sdk/googlechat";
 import {
-  createActionGate,
-  extractToolSend,
   jsonResult,
-  readNumberParam,
-  readReactionParams,
+  readStringArrayParam,
   readStringParam,
-} from "openclaw/plugin-sdk/googlechat";
-import { listEnabledGoogleChatAccounts, resolveGoogleChatAccount } from "./accounts.js";
-import {
-  createGoogleChatReaction,
-  deleteGoogleChatReaction,
-  listGoogleChatReactions,
-  sendGoogleChatMessage,
-  uploadGoogleChatAttachment,
-} from "./api.js";
-import { getGoogleChatRuntime } from "./runtime.js";
+} from "openclaw/plugin-sdk/channel-actions";
+import type { ChannelMessageActionContext } from "openclaw/plugin-sdk/channel-contract";
+import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { resolveGoogleChatAccount } from "./accounts.js";
+import { sendGoogleChatMessage } from "./api.js";
+import { formatGoogleChatMediaText } from "./format.js";
 import { resolveGoogleChatOutboundSpace } from "./targets.js";
 
-const providerId = "googlechat";
+const OUTBOUND_MEDIA_KEYS = ["media", "mediaUrl", "path", "filePath", "fileUrl"] as const;
+const STRUCTURED_ATTACHMENT_MEDIA_KEYS = [...OUTBOUND_MEDIA_KEYS, "url"] as const;
 
-function listEnabledAccounts(cfg: OpenClawConfig) {
-  return listEnabledGoogleChatAccounts(cfg).filter(
-    (account) => account.enabled && account.credentialSource !== "none",
-  );
+function readGoogleChatMediaUrls(params: Record<string, unknown>): string[] {
+  return [
+    ...OUTBOUND_MEDIA_KEYS.map((key) => readStringParam(params, key)),
+    ...(readStringArrayParam(params, "mediaUrls") ?? []),
+    ...(Array.isArray(params.attachments) ? params.attachments : []).flatMap((attachment) =>
+      isRecord(attachment)
+        ? STRUCTURED_ATTACHMENT_MEDIA_KEYS.map((key) => readStringParam(attachment, key))
+        : [],
+    ),
+  ].filter((value): value is string => value !== undefined);
 }
 
-function isReactionsEnabled(accounts: ReturnType<typeof listEnabledAccounts>, cfg: OpenClawConfig) {
-  for (const account of accounts) {
-    const gate = createActionGate(
-      (account.config.actions ??
-        (cfg.channels?.["googlechat"] as { actions?: unknown })?.actions) as Record<
-        string,
-        boolean | undefined
-      >,
+export async function handleGoogleChatAction({
+  action,
+  params,
+  cfg,
+  accountId,
+  assertDirectAdapterHandoff,
+  onPlatformSendDispatch,
+}: ChannelMessageActionContext) {
+  if (action === "upload-file") {
+    throw new Error(
+      "Google Chat outbound attachments require user OAuth and are not supported by this service-account channel.",
     );
-    if (gate("reactions")) {
-      return true;
-    }
   }
-  return false;
-}
 
-function resolveAppUserNames(account: { config: { botUser?: string | null } }) {
-  return new Set(["users/app", account.config.botUser?.trim()].filter(Boolean) as string[]);
-}
+  const mediaUrls = action === "send" ? readGoogleChatMediaUrls(params) : [];
+  const content =
+    action === "send"
+      ? formatGoogleChatMediaText(
+          readStringParam(params, "message", {
+            required: mediaUrls.length === 0,
+            allowEmpty: true,
+          }),
+          mediaUrls,
+        )
+      : "";
 
-export const googlechatMessageActions: ChannelMessageActionAdapter = {
-  listActions: ({ cfg }) => {
-    const accounts = listEnabledAccounts(cfg);
-    if (accounts.length === 0) {
-      return [];
-    }
-    const actions = new Set<ChannelMessageActionName>([]);
-    actions.add("send");
-    if (isReactionsEnabled(accounts, cfg)) {
-      actions.add("react");
-      actions.add("reactions");
-    }
-    return Array.from(actions);
-  },
-  extractToolSend: ({ args }) => {
-    return extractToolSend(args, "sendMessage");
-  },
-  handleAction: async ({ action, params, cfg, accountId }) => {
-    const account = resolveGoogleChatAccount({
-      cfg: cfg,
-      accountId,
+  const account = resolveGoogleChatAccount({
+    cfg,
+    accountId,
+  });
+  if (account.credentialSource === "none" || account.tokenStatus === "configured_unavailable") {
+    throw new Error("Google Chat credentials are missing.");
+  }
+
+  if (action === "send") {
+    const to = readStringParam(params, "to", { required: true });
+    const threadId = readStringParam(params, "threadId") ?? readStringParam(params, "replyTo");
+    const space = await resolveGoogleChatOutboundSpace({
+      account,
+      target: to,
+      assertDirectAdapterHandoff,
     });
-    if (account.credentialSource === "none") {
-      throw new Error("Google Chat credentials are missing.");
-    }
 
-    if (action === "send") {
-      const to = readStringParam(params, "to", { required: true });
-      const content = readStringParam(params, "message", {
-        required: true,
-        allowEmpty: true,
-      });
-      const mediaUrl = readStringParam(params, "media", { trim: false });
-      const threadId = readStringParam(params, "threadId") ?? readStringParam(params, "replyTo");
-      const space = await resolveGoogleChatOutboundSpace({ account, target: to });
+    const sent = await sendGoogleChatMessage({
+      account,
+      space,
+      text: content,
+      thread: threadId,
+      assertDirectAdapterHandoff,
+      onPlatformSendDispatch,
+    });
+    return jsonResult({ ok: true, to: space, ...sent });
+  }
 
-      if (mediaUrl) {
-        const core = getGoogleChatRuntime();
-        const maxBytes = (account.config.mediaMaxMb ?? 20) * 1024 * 1024;
-        const loaded = await core.channel.media.fetchRemoteMedia({ url: mediaUrl, maxBytes });
-        const upload = await uploadGoogleChatAttachment({
-          account,
-          space,
-          filename: loaded.fileName ?? "attachment",
-          buffer: loaded.buffer,
-          contentType: loaded.contentType,
-        });
-        await sendGoogleChatMessage({
-          account,
-          space,
-          text: content,
-          thread: threadId ?? undefined,
-          attachments: upload.attachmentUploadToken
-            ? [
-                {
-                  attachmentUploadToken: upload.attachmentUploadToken,
-                  contentName: loaded.fileName,
-                },
-              ]
-            : undefined,
-        });
-        return jsonResult({ ok: true, to: space });
-      }
-
-      await sendGoogleChatMessage({
-        account,
-        space,
-        text: content,
-        thread: threadId ?? undefined,
-      });
-      return jsonResult({ ok: true, to: space });
-    }
-
-    if (action === "react") {
-      const messageName = readStringParam(params, "messageId", { required: true });
-      const { emoji, remove, isEmpty } = readReactionParams(params, {
-        removeErrorMessage: "Emoji is required to remove a Google Chat reaction.",
-      });
-      if (remove || isEmpty) {
-        const reactions = await listGoogleChatReactions({ account, messageName });
-        const appUsers = resolveAppUserNames(account);
-        const toRemove = reactions.filter((reaction) => {
-          const userName = reaction.user?.name?.trim();
-          if (appUsers.size > 0 && !appUsers.has(userName ?? "")) {
-            return false;
-          }
-          if (emoji) {
-            return reaction.emoji?.unicode === emoji;
-          }
-          return true;
-        });
-        for (const reaction of toRemove) {
-          if (!reaction.name) {
-            continue;
-          }
-          await deleteGoogleChatReaction({ account, reactionName: reaction.name });
-        }
-        return jsonResult({ ok: true, removed: toRemove.length });
-      }
-      const reaction = await createGoogleChatReaction({
-        account,
-        messageName,
-        emoji,
-      });
-      return jsonResult({ ok: true, reaction });
-    }
-
-    if (action === "reactions") {
-      const messageName = readStringParam(params, "messageId", { required: true });
-      const limit = readNumberParam(params, "limit", { integer: true });
-      const reactions = await listGoogleChatReactions({
-        account,
-        messageName,
-        limit: limit ?? undefined,
-      });
-      return jsonResult({ ok: true, reactions });
-    }
-
-    throw new Error(`Action ${action} is not supported for provider ${providerId}.`);
-  },
-};
+  throw new Error(`Action ${action} is not supported for provider googlechat.`);
+}

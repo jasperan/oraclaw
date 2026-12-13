@@ -1,71 +1,143 @@
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 import {
+  normalizeTrimmedStringList,
+  uniqueStrings,
+} from "@openclaw/normalization-core/string-normalization";
+import { sanitizeServerName, TOOL_NAME_SEPARATOR } from "./agent-bundle-mcp-names.js";
+import { IMPLICIT_ALLOW_ALL_FROM_ALSO_ALLOW } from "./sandbox-tool-policy.js";
+import { toolPolicyNames } from "./tool-operation-identity.js";
+import {
+  attachToolAllowlistIntersection,
   expandToolGroups,
+  isToolExecutionAllowlist,
   normalizeToolList,
-  normalizeToolName,
-  resolveToolProfilePolicy,
-  TOOL_GROUPS,
+  normalizeToolPolicyName,
+  readToolAllowlistIntersection,
 } from "./tool-policy-shared.js";
-import type { AnyAgentTool } from "./tools/common.js";
 export {
+  attachToolAllowlistIntersection,
+  attachToolExecutionAllowlist,
+  couldNormalizeToolNamePrefixToAllowedTool,
   expandToolGroups,
   normalizeToolList,
-  normalizeToolName,
+  normalizeToolPolicyName,
+  readToolAllowlistIntersection,
   resolveToolProfilePolicy,
-  TOOL_GROUPS,
 } from "./tool-policy-shared.js";
-export type { ToolProfileId } from "./tool-policy-shared.js";
 
-// Keep tool-policy browser-safe: do not import tools/common at runtime.
-function wrapOwnerOnlyToolExecution(tool: AnyAgentTool, senderIsOwner: boolean): AnyAgentTool {
-  if (tool.ownerOnly !== true || senderIsOwner || !tool.execute) {
-    return tool;
-  }
-  return {
-    ...tool,
-    execute: async () => {
-      throw new Error("Tool restricted to owner senders.");
-    },
-  };
-}
-
-const OWNER_ONLY_TOOL_NAME_FALLBACKS = new Set<string>(["whatsapp_login", "cron", "gateway"]);
-
-export function isOwnerOnlyToolName(name: string) {
-  return OWNER_ONLY_TOOL_NAME_FALLBACKS.has(normalizeToolName(name));
-}
-
-function isOwnerOnlyTool(tool: AnyAgentTool) {
-  return tool.ownerOnly === true || isOwnerOnlyToolName(tool.name);
-}
-
-export function applyOwnerOnlyToolPolicy(tools: AnyAgentTool[], senderIsOwner: boolean) {
-  const withGuard = tools.map((tool) => {
-    if (!isOwnerOnlyTool(tool)) {
-      return tool;
-    }
-    return wrapOwnerOnlyToolExecution(tool, senderIsOwner);
-  });
-  if (senderIsOwner) {
-    return withGuard;
-  }
-  return withGuard.filter((tool) => !isOwnerOnlyTool(tool));
-}
-
+/** Tool allow/deny policy shape accepted by agent and sandbox config. */
 export type ToolPolicyLike = {
   allow?: string[];
   deny?: string[];
+  [IMPLICIT_ALLOW_ALL_FROM_ALSO_ALLOW]?: true;
 };
 
+/** Plugin-owned tool group expansion state. */
 export type PluginToolGroups = {
   all: string[];
+  /** Claimed owners still match deny entries. */
   byPlugin: Map<string, string[]>;
+  /** Only verified owners can grant plugin-scoped access. */
+  allowByPlugin: Map<string, string[]>;
 };
 
-export type AllowlistResolution = {
-  policy: ToolPolicyLike | undefined;
+/** Analysis of an allowlist after matching core and plugin tool ids. */
+type AllowlistResolution = {
   unknownAllowlist: string[];
-  strippedAllowlist: boolean;
 };
+
+export type DeclaredToolAllowlistContext = {
+  pluginToolNames?: Iterable<string>;
+  pluginIds?: Iterable<string>;
+  mcpServerNames?: Iterable<string>;
+};
+
+/** Synthetic allowlist entry that means "use default plugin tools". */
+export const DEFAULT_PLUGIN_TOOLS_ALLOWLIST_ENTRY = "__openclaw_default_plugin_tools__";
+
+const SHIPPED_PLUGIN_POLICY_FAMILY_CORE_TOOLS = new Map<string, readonly string[]>([
+  // `canvas` is a shipped operator policy family. Keep promoted `show_widget`
+  // in that family so existing allow/deny configs retain their old surface.
+  ["canvas", ["show_widget"]],
+]);
+
+const SHIPPED_CORE_POLICY_RENAMES = new Map<string, string>([
+  // Mirror the shipped plugin-family mapping above without renaming runtime events:
+  // old update_plan allow/deny entries now govern the replacement progress_card tool.
+  ["update_plan", "progress_card"],
+]);
+
+/** Expands shipped policy names into their current tool families. */
+export function expandShippedCoreToolPolicyNames(list: string[] | undefined): string[] | undefined {
+  if (!list) {
+    return undefined;
+  }
+  const expandNames = (entries: string[]) =>
+    isToolExecutionAllowlist(entries)
+      ? entries
+      : uniqueStrings(
+          entries.flatMap((entry) => {
+            const normalized = normalizeToolPolicyName(entry);
+            return [
+              SHIPPED_CORE_POLICY_RENAMES.get(normalized) ?? normalized,
+              ...(SHIPPED_PLUGIN_POLICY_FAMILY_CORE_TOOLS.get(normalized) ?? []),
+            ];
+          }),
+        );
+  const expanded = expandNames(list);
+  const restrictions = readToolAllowlistIntersection(list);
+  return restrictions
+    ? attachToolAllowlistIntersection(expanded, restrictions.map(expandNames))
+    : expanded;
+}
+
+/** Returns true when an allow policy is narrower than all/default plugin tools. */
+export function hasRestrictiveAllowPolicy(policy?: { allow?: string[] }): boolean {
+  if (!policy?.allow) {
+    return false;
+  }
+  if (isToolExecutionAllowlist(policy.allow)) {
+    return true;
+  }
+  const restrictions = readToolAllowlistIntersection(policy.allow);
+  if (restrictions) {
+    return restrictions.some((allow) => allow.length === 0 || hasRestrictiveAllowPolicy({ allow }));
+  }
+  const normalizedAllow = policy.allow.map((entry) => normalizeToolPolicyName(entry));
+  // A wildcard remains allow-all when additive entries are present. Treating
+  // those extras as restrictive would unnecessarily cap delegated sessions.
+  if (normalizedAllow.includes("*")) {
+    return false;
+  }
+  return normalizedAllow.some(
+    (entry) => Boolean(entry) && entry !== DEFAULT_PLUGIN_TOOLS_ALLOWLIST_ENTRY,
+  );
+}
+
+/** Returns whether a policy removes at least one tool from the default surface. */
+export function toolPolicyRestrictsTools(policy?: ToolPolicyLike): boolean {
+  if (!policy) {
+    return false;
+  }
+  if (isToolExecutionAllowlist(policy.allow) || expandToolGroups(policy.deny).length > 0) {
+    return true;
+  }
+  const restrictions = policy.allow && readToolAllowlistIntersection(policy.allow);
+  return restrictions
+    ? restrictions.some((allow) => allow.length === 0 || toolPolicyRestrictsTools({ allow }))
+    : Boolean(policy.allow?.length) && !expandToolGroups(policy.allow).includes("*");
+}
+
+/** Replaces an allowlist with the normalized names of an effective tool array. */
+export function replaceWithEffectiveToolAllowlist(
+  target: string[],
+  tools: ReadonlyArray<{ name: string }>,
+): void {
+  target.length = 0;
+  for (const name of uniqueStrings(normalizeToolList(tools.flatMap(toolPolicyNames)))) {
+    target.push(name);
+  }
+}
 
 export function collectExplicitAllowlist(policies: Array<ToolPolicyLike | undefined>): string[] {
   const entries: string[] = [];
@@ -73,68 +145,81 @@ export function collectExplicitAllowlist(policies: Array<ToolPolicyLike | undefi
     if (!policy?.allow) {
       continue;
     }
-    for (const value of policy.allow) {
-      if (typeof value !== "string") {
+    for (const value of readToolAllowlistIntersection(policy.allow)?.flat() ?? policy.allow) {
+      const trimmed = value.trim();
+      if (trimmed === "*" && policy[IMPLICIT_ALLOW_ALL_FROM_ALSO_ALLOW] === true) {
+        // alsoAllow implicitly injects "*" for sandbox compatibility; do not
+        // report that implicit wildcard as an explicit operator allow entry.
         continue;
       }
-      const trimmed = value.trim();
       if (trimmed) {
         entries.push(trimmed);
       }
     }
+    if (policy[IMPLICIT_ALLOW_ALL_FROM_ALSO_ALLOW] === true) {
+      entries.push(DEFAULT_PLUGIN_TOOLS_ALLOWLIST_ENTRY);
+    }
   }
-  return entries;
+  return uniqueStrings(entries);
+}
+
+export function collectExplicitDenylist(policies: Array<ToolPolicyLike | undefined>): string[] {
+  return policies.flatMap((policy) => normalizeTrimmedStringList(policy?.deny));
 }
 
 export function buildPluginToolGroups<T extends { name: string }>(params: {
   tools: T[];
-  toolMeta: (tool: T) => { pluginId: string } | undefined;
+  toolMeta: (tool: T) => { pluginId: string; ownerUnverified?: boolean } | undefined;
 }): PluginToolGroups {
   const all: string[] = [];
   const byPlugin = new Map<string, string[]>();
+  const allowByPlugin = new Map<string, string[]>();
   for (const tool of params.tools) {
     const meta = params.toolMeta(tool);
     if (!meta) {
       continue;
     }
-    const name = normalizeToolName(tool.name);
-    all.push(name);
-    const pluginId = meta.pluginId.toLowerCase();
+    const names = toolPolicyNames(tool).map(normalizeToolPolicyName);
+    all.push(...names);
+    const pluginId = normalizeOptionalLowercaseString(meta.pluginId);
+    if (!pluginId) {
+      continue;
+    }
     const list = byPlugin.get(pluginId) ?? [];
-    list.push(name);
+    list.push(...names);
     byPlugin.set(pluginId, list);
+    if (!meta.ownerUnverified) {
+      const allowed = allowByPlugin.get(pluginId) ?? [];
+      allowed.push(...names);
+      allowByPlugin.set(pluginId, allowed);
+    }
   }
-  return { all, byPlugin };
+  return { all, byPlugin, allowByPlugin };
 }
 
-export function expandPluginGroups(
+/** Expands group:plugins and plugin-id entries into concrete plugin tool names. */
+function expandPluginGroups(
   list: string[] | undefined,
   groups: PluginToolGroups,
+  mode: "allow" | "deny",
 ): string[] | undefined {
-  if (!list || list.length === 0) {
+  if (isToolExecutionAllowlist(list)) {
     return list;
   }
-  const expanded: string[] = [];
-  for (const entry of list) {
-    const normalized = normalizeToolName(entry);
-    if (normalized === "group:plugins") {
-      if (groups.all.length > 0) {
-        expanded.push(...groups.all);
-      } else {
-        expanded.push(normalized);
-      }
-      continue;
-    }
-    const tools = groups.byPlugin.get(normalized);
-    if (tools && tools.length > 0) {
-      expanded.push(...tools);
-      continue;
-    }
-    expanded.push(normalized);
+  const renamed = expandShippedCoreToolPolicyNames(list);
+  if (!renamed || renamed.length === 0) {
+    return renamed;
   }
-  return Array.from(new Set(expanded));
+  const expanded: string[] = [];
+  const byPlugin = mode === "allow" ? groups.allowByPlugin : groups.byPlugin;
+  for (const entry of renamed) {
+    const tools = entry === "group:plugins" ? groups.all : byPlugin.get(entry);
+    expanded.push(...(tools?.length ? tools : [entry]));
+  }
+  return uniqueStrings(expanded);
 }
 
+/** Expands plugin groups in a policy while preserving undefined policies. */
 export function expandPolicyWithPluginGroups(
   policy: ToolPolicyLike | undefined,
   groups: PluginToolGroups,
@@ -142,64 +227,113 @@ export function expandPolicyWithPluginGroups(
   if (!policy) {
     return undefined;
   }
+  const allow = expandPluginGroups(policy.allow, groups, "allow");
+  const restrictions = policy.allow && readToolAllowlistIntersection(policy.allow);
   return {
-    allow: expandPluginGroups(policy.allow, groups),
-    deny: expandPluginGroups(policy.deny, groups),
+    allow:
+      allow && restrictions
+        ? attachToolAllowlistIntersection(
+            allow,
+            restrictions.map(
+              (restriction) => expandPluginGroups(restriction, groups, "allow") ?? [],
+            ),
+          )
+        : allow,
+    deny: expandPluginGroups(policy.deny, groups, "deny"),
   };
 }
 
-export function stripPluginOnlyAllowlist(
+function buildDeclaredMcpToolPrefixes(serverNames?: Iterable<string>): Set<string> {
+  const prefixes = new Set<string>();
+  const usedNames = new Set<string>();
+  for (const serverName of serverNames ?? []) {
+    const safeName = sanitizeServerName(serverName, usedNames);
+    const prefix = normalizeToolPolicyName(safeName + TOOL_NAME_SEPARATOR);
+    if (prefix) {
+      prefixes.add(prefix);
+    }
+  }
+  return prefixes;
+}
+
+function isDeclaredMcpAllowlistEntry(entry: string, prefixes: Set<string>): boolean {
+  if (prefixes.size === 0) {
+    return false;
+  }
+  if (entry === "bundle-mcp") {
+    return true;
+  }
+  for (const prefix of prefixes) {
+    if (entry.length > prefix.length && entry.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Finds allowlist entries that match neither core nor declared plugin tools. */
+export function analyzeAllowlistByToolType(
   policy: ToolPolicyLike | undefined,
   groups: PluginToolGroups,
   coreTools: Set<string>,
+  declaredTools?: DeclaredToolAllowlistContext,
 ): AllowlistResolution {
   if (!policy?.allow || policy.allow.length === 0) {
-    return { policy, unknownAllowlist: [], strippedAllowlist: false };
+    return { unknownAllowlist: [] };
   }
-  const normalized = normalizeToolList(policy.allow);
+  const normalized = expandShippedCoreToolPolicyNames(policy.allow)?.filter(Boolean) ?? [];
   if (normalized.length === 0) {
-    return { policy, unknownAllowlist: [], strippedAllowlist: false };
+    return { unknownAllowlist: [] };
   }
   const pluginIds = new Set(groups.byPlugin.keys());
+  for (const value of declaredTools?.pluginIds ?? []) {
+    const pluginId = normalizeOptionalLowercaseString(value);
+    if (pluginId) {
+      pluginIds.add(pluginId);
+    }
+  }
   const pluginTools = new Set(groups.all);
+  for (const value of declaredTools?.pluginToolNames ?? []) {
+    const toolName = normalizeToolPolicyName(value);
+    if (toolName) {
+      pluginTools.add(toolName);
+    }
+  }
+  const mcpToolPrefixes = buildDeclaredMcpToolPrefixes(declaredTools?.mcpServerNames);
   const unknownAllowlist: string[] = [];
-  let hasCoreEntry = false;
   for (const entry of normalized) {
     if (entry === "*") {
-      hasCoreEntry = true;
       continue;
     }
     const isPluginEntry =
-      entry === "group:plugins" || pluginIds.has(entry) || pluginTools.has(entry);
+      entry === "group:plugins" ||
+      pluginIds.has(entry) ||
+      pluginTools.has(entry) ||
+      isDeclaredMcpAllowlistEntry(entry, mcpToolPrefixes);
     const expanded = expandToolGroups([entry]);
     const isCoreEntry = expanded.some((tool) => coreTools.has(tool));
-    if (isCoreEntry) {
-      hasCoreEntry = true;
-    }
     if (!isCoreEntry && !isPluginEntry) {
       unknownAllowlist.push(entry);
     }
   }
-  const strippedAllowlist = !hasCoreEntry;
-  // When an allowlist contains only plugin tools, we strip it to avoid accidentally
-  // disabling core tools. Users who want additive behavior should prefer `tools.alsoAllow`.
-  if (strippedAllowlist) {
-    // Note: logging happens in the caller (pi-tools/tools-invoke) after this function returns.
-    // We keep this note here for future maintainers.
-  }
   return {
-    policy: strippedAllowlist ? { ...policy, allow: undefined } : policy,
-    unknownAllowlist: Array.from(new Set(unknownAllowlist)),
-    strippedAllowlist,
+    unknownAllowlist: uniqueStrings(unknownAllowlist),
   };
 }
 
 export function mergeAlsoAllowPolicy<TPolicy extends { allow?: string[] }>(
   policy: TPolicy | undefined,
-  alsoAllow?: string[],
+  alsoAllow?: readonly string[],
 ): TPolicy | undefined {
-  if (!policy?.allow || !Array.isArray(alsoAllow) || alsoAllow.length === 0) {
+  // An empty allowlist already permits every tool; extras would turn it into a restriction.
+  if (!policy?.allow?.length || !alsoAllow?.length) {
     return policy;
   }
-  return { ...policy, allow: Array.from(new Set([...policy.allow, ...alsoAllow])) };
+  if (
+    isToolExecutionAllowlist(policy.allow) ||
+    readToolAllowlistIntersection(policy.allow)?.some(isToolExecutionAllowlist)
+  ) {
+    return policy;
+  }
+  return { ...policy, allow: uniqueStrings([...policy.allow, ...alsoAllow]) };
 }

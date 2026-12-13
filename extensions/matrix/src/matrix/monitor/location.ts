@@ -1,9 +1,14 @@
-import type { LocationMessageEventContent } from "@vector-im/matrix-bot-sdk";
 import {
   formatLocationText,
   toLocationContext,
   type NormalizedLocation,
-} from "openclaw/plugin-sdk/matrix";
+} from "openclaw/plugin-sdk/channel-inbound";
+import { parseStrictFiniteNumber } from "openclaw/plugin-sdk/number-runtime";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import type { LocationMessageEventContent } from "../sdk.js";
 import { EventType } from "./types.js";
 
 export type MatrixLocationPayload = {
@@ -11,57 +16,12 @@ export type MatrixLocationPayload = {
   context: ReturnType<typeof toLocationContext>;
 };
 
-type GeoUriParams = {
-  latitude: number;
-  longitude: number;
-  accuracy?: number;
-};
-
-function parseGeoUri(value: string): GeoUriParams | null {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return null;
+function decodeGeoUriParamValue(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
   }
-  if (!trimmed.toLowerCase().startsWith("geo:")) {
-    return null;
-  }
-  const payload = trimmed.slice(4);
-  const [coordsPart, ...paramParts] = payload.split(";");
-  const coords = coordsPart.split(",");
-  if (coords.length < 2) {
-    return null;
-  }
-  const latitude = Number.parseFloat(coords[0] ?? "");
-  const longitude = Number.parseFloat(coords[1] ?? "");
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-    return null;
-  }
-
-  const params = new Map<string, string>();
-  for (const part of paramParts) {
-    const segment = part.trim();
-    if (!segment) {
-      continue;
-    }
-    const eqIndex = segment.indexOf("=");
-    const rawKey = eqIndex === -1 ? segment : segment.slice(0, eqIndex);
-    const rawValue = eqIndex === -1 ? "" : segment.slice(eqIndex + 1);
-    const key = rawKey.trim().toLowerCase();
-    if (!key) {
-      continue;
-    }
-    const valuePart = rawValue.trim();
-    params.set(key, valuePart ? decodeURIComponent(valuePart) : "");
-  }
-
-  const accuracyRaw = params.get("u");
-  const accuracy = accuracyRaw ? Number.parseFloat(accuracyRaw) : undefined;
-
-  return {
-    latitude,
-    longitude,
-    accuracy: Number.isFinite(accuracy) ? accuracy : undefined,
-  };
 }
 
 export function resolveMatrixLocation(params: {
@@ -75,19 +35,53 @@ export function resolveMatrixLocation(params: {
   if (!isLocation) {
     return null;
   }
-  const geoUri = typeof content.geo_uri === "string" ? content.geo_uri.trim() : "";
+  const geoUri = normalizeOptionalString(content.geo_uri) ?? "";
   if (!geoUri) {
     return null;
   }
-  const parsed = parseGeoUri(geoUri);
-  if (!parsed) {
+  if (!geoUri.toLowerCase().startsWith("geo:")) {
     return null;
   }
-  const caption = typeof content.body === "string" ? content.body.trim() : "";
+  const payload = geoUri.slice(4);
+  const [coordsPart, ...paramParts] = payload.split(";");
+  if (!coordsPart) {
+    return null;
+  }
+  const coords = coordsPart.split(",");
+  if (coords.length < 2) {
+    return null;
+  }
+  const latitude = parseStrictFiniteNumber(coords[0] ?? "");
+  const longitude = parseStrictFiniteNumber(coords[1] ?? "");
+  if (latitude === undefined || longitude === undefined) {
+    return null;
+  }
+
+  const geoParams = new Map<string, string>();
+  for (const part of paramParts) {
+    const segment = part.trim();
+    if (!segment) {
+      continue;
+    }
+    const eqIndex = segment.indexOf("=");
+    const rawKey = eqIndex === -1 ? segment : segment.slice(0, eqIndex);
+    const rawValue = eqIndex === -1 ? "" : segment.slice(eqIndex + 1);
+    const key = normalizeLowercaseStringOrEmpty(rawKey);
+    if (!key) {
+      continue;
+    }
+    const valuePart = rawValue.trim();
+    geoParams.set(key, valuePart ? decodeGeoUriParamValue(valuePart) : "");
+  }
+
+  const accuracyRaw = geoParams.get("u");
+  const accuracy = accuracyRaw ? parseStrictFiniteNumber(accuracyRaw) : undefined;
+
+  const caption = normalizeOptionalString(content.body) ?? "";
   const location: NormalizedLocation = {
-    latitude: parsed.latitude,
-    longitude: parsed.longitude,
-    accuracy: parsed.accuracy,
+    latitude,
+    longitude,
+    accuracy,
     caption: caption || undefined,
     source: "pin",
     isLive: false,

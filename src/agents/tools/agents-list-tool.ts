@@ -1,22 +1,50 @@
-import { Type } from "@sinclair/typebox";
-import { loadConfig } from "../../config/config.js";
+import { Type, type Static } from "typebox";
+import { GatewayAgentRuntimeSchema } from "../../../packages/gateway-protocol/src/schema/model-runtime-options.js";
+import { getRuntimeConfig } from "../../config/config.js";
+import { normalizeAgentId } from "../../routing/session-key.js";
+import { resolveModelAgentRuntimeMetadata } from "../agent-runtime-metadata.js";
+import { listAgentEntries, listAgentIds } from "../agent-scope-config.js";
+import { resolveSessionAgentIds } from "../agent-scope.js";
+import { resolveDefaultModelForAgent } from "../model-selection.js";
 import {
-  DEFAULT_AGENT_ID,
-  normalizeAgentId,
-  parseAgentSessionKey,
-} from "../../routing/session-key.js";
-import { resolveAgentConfig } from "../agent-scope.js";
+  resolveSubagentAllowedTargetIds,
+  resolveSubagentSpawnTargetConfig,
+} from "../subagents/spawn/subagent-target-policy.js";
+import { describeAgentsListTool } from "../tool-description-presets.js";
 import type { AnyAgentTool } from "./common.js";
 import { jsonResult } from "./common.js";
 import { resolveInternalSessionKey, resolveMainSessionAlias } from "./sessions-helpers.js";
 
 const AgentsListToolSchema = Type.Object({});
+const AgentsListOutputSchema = Type.Object(
+  {
+    requester: Type.String(),
+    allowAny: Type.Boolean(),
+    agents: Type.Array(
+      Type.Object(
+        {
+          id: Type.String(),
+          name: Type.Optional(Type.String()),
+          configured: Type.Boolean(),
+          model: Type.Optional(Type.String()),
+          agentRuntime: Type.Optional(
+            Type.Object(
+              {
+                id: Type.String(),
+                source: GatewayAgentRuntimeSchema.properties.source,
+              },
+              { additionalProperties: false },
+            ),
+          ),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+  },
+  { additionalProperties: false },
+);
 
-type AgentListEntry = {
-  id: string;
-  name?: string;
-  configured: boolean;
-};
+type AgentListEntry = Static<typeof AgentsListOutputSchema>["agents"][number];
 
 export function createAgentsListTool(opts?: {
   agentSessionKey?: string;
@@ -26,36 +54,26 @@ export function createAgentsListTool(opts?: {
   return {
     label: "Agents",
     name: "agents_list",
-    description:
-      'List OpenClaw agent ids you can target with `sessions_spawn` when `runtime="subagent"` (based on subagent allowlists).',
+    description: describeAgentsListTool(false),
     parameters: AgentsListToolSchema,
+    outputSchema: AgentsListOutputSchema,
     execute: async () => {
-      const cfg = loadConfig();
-      const { mainKey, alias } = resolveMainSessionAlias(cfg);
+      const cfg = getRuntimeConfig();
+      const { alias } = resolveMainSessionAlias(cfg);
       const requesterInternalKey =
         typeof opts?.agentSessionKey === "string" && opts.agentSessionKey.trim()
-          ? resolveInternalSessionKey({
-              key: opts.agentSessionKey,
-              alias,
-              mainKey,
-            })
+          ? resolveInternalSessionKey({ key: opts.agentSessionKey, alias })
           : alias;
-      const requesterAgentId = normalizeAgentId(
-        opts?.requesterAgentIdOverride ??
-          parseAgentSessionKey(requesterInternalKey)?.agentId ??
-          DEFAULT_AGENT_ID,
-      );
+      const requesterAgentId = resolveSessionAgentIds({
+        config: cfg,
+        sessionKey: requesterInternalKey,
+        agentId: opts?.requesterAgentIdOverride,
+      }).sessionAgentId;
 
-      const allowAgents = resolveAgentConfig(cfg, requesterAgentId)?.subagents?.allowAgents ?? [];
-      const allowAny = allowAgents.some((value) => value.trim() === "*");
-      const allowSet = new Set(
-        allowAgents
-          .filter((value) => value.trim() && value.trim() !== "*")
-          .map((value) => normalizeAgentId(value)),
-      );
+      const { allowAgents } = resolveSubagentSpawnTargetConfig(cfg, requesterAgentId);
 
-      const configuredAgents = Array.isArray(cfg.agents?.list) ? cfg.agents?.list : [];
-      const configuredIds = configuredAgents.map((entry) => normalizeAgentId(entry.id));
+      const configuredAgents = listAgentEntries(cfg);
+      const configuredIds = listAgentIds(cfg);
       const configuredNameMap = new Map<string, string>();
       for (const entry of configuredAgents) {
         const name = entry?.name?.trim() ?? "";
@@ -65,32 +83,41 @@ export function createAgentsListTool(opts?: {
         configuredNameMap.set(normalizeAgentId(entry.id), name);
       }
 
-      const allowed = new Set<string>();
-      allowed.add(requesterAgentId);
-      if (allowAny) {
-        for (const id of configuredIds) {
-          allowed.add(id);
-        }
-      } else {
-        for (const id of allowSet) {
-          allowed.add(id);
-        }
-      }
-
-      const all = Array.from(allowed);
+      const allowed = resolveSubagentAllowedTargetIds({
+        requesterAgentId,
+        allowAgents,
+        configuredAgentIds: configuredIds,
+      });
+      const all = allowed.allowedIds;
       const rest = all
         .filter((id) => id !== requesterAgentId)
         .toSorted((a, b) => a.localeCompare(b));
-      const ordered = [requesterAgentId, ...rest];
-      const agents: AgentListEntry[] = ordered.map((id) => ({
-        id,
-        name: configuredNameMap.get(id),
-        configured: configuredIds.includes(id),
-      }));
+      const ordered = all.includes(requesterAgentId) ? [requesterAgentId, ...rest] : rest;
+      const agents: AgentListEntry[] = ordered.map((id) => {
+        const resolvedModel = resolveDefaultModelForAgent({ cfg, agentId: id });
+        // Publish the resolved identity (aliases are routing-only) so the model
+        // field matches the agentRuntime derived from the same resolvedModel.
+        const entry: AgentListEntry = {
+          id,
+          name: configuredNameMap.get(id),
+          configured: configuredIds.includes(id),
+        };
+        // An agent without a configured model lists no model or runtime.
+        if (resolvedModel) {
+          entry.model = `${resolvedModel.provider}/${resolvedModel.model}`;
+          entry.agentRuntime = resolveModelAgentRuntimeMetadata({
+            cfg,
+            agentId: id,
+            provider: resolvedModel.provider,
+            model: resolvedModel.model,
+          });
+        }
+        return entry;
+      });
 
       return jsonResult({
         requester: requesterAgentId,
-        allowAny,
+        allowAny: allowed.allowAny,
         agents,
       });
     },

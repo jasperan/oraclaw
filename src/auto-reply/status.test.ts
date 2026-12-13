@@ -1,16 +1,38 @@
-import fs from "node:fs";
-import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { withTempHome } from "openclaw/plugin-sdk/test-env";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MediaUnderstandingDecision } from "../../packages/media-understanding-common/src/types.js";
 import { normalizeTestText } from "../../test/helpers/normalize-text.js";
-import { withTempHome } from "../../test/helpers/temp-home.js";
+import { testing as cliBackendsTesting } from "../agents/cli-backends.test-support.js";
 import type { OpenClawConfig } from "../config/config.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../config/runtime-snapshot.js";
+import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
+import {
+  appendTranscriptMessageSync,
+  replaceSessionEntrySync,
+} from "../config/sessions/session-accessor.js";
+import { SESSION_TOTAL_TOKENS_VERSION } from "../config/sessions/types.js";
+import { readRecentSessionUsageFromTranscriptAsync } from "../gateway/session-transcript-usage.js";
+import { resolveAgentIdFromSessionKey } from "../routing/session-key.js";
+import { normalizeSessionDeliveryState } from "../utils/delivery-context.shared.js";
 import { createSuccessfulImageMediaDecision } from "./media-understanding.test-fixtures.js";
 import {
   buildCommandsMessage,
   buildCommandsMessagePaginated,
-  buildHelpMessage,
-  buildStatusMessage,
+  buildToolsMessage,
 } from "./status.js";
+import {
+  buildStatusMessage,
+  configureCliBackend,
+  fallbackRoute,
+  normalizedStatus,
+  modelArgs,
+  providerModels,
+  statusContext,
+  type StatusTestArgs,
+} from "./status.test-fixtures.js";
 
 const { listPluginCommands } = vi.hoisted(() => ({
   listPluginCommands: vi.fn(
@@ -22,686 +44,592 @@ vi.mock("../plugins/commands.js", () => ({
   listPluginCommands,
 }));
 
+const commandConfig = { commands: { config: false, debug: false } };
+beforeEach(() => configureCliBackend());
 afterEach(() => {
   vi.restoreAllMocks();
+  cliBackendsTesting.resetDepsForTest();
+  listPluginCommands.mockReset().mockImplementation(() => []);
 });
 
-describe("buildStatusMessage", () => {
-  it("summarizes agent readiness and context usage", () => {
-    const text = buildStatusMessage({
+function audioDecision(
+  outcome: MediaUnderstandingDecision["outcome"],
+  attempts: MediaUnderstandingDecision["attachments"][number]["attempts"],
+  chosen?: MediaUnderstandingDecision["attachments"][number]["chosen"],
+  attachmentIndex = 0,
+): MediaUnderstandingDecision {
+  return {
+    capability: "audio",
+    outcome,
+    attachmentDispositions: {
+      [attachmentIndex]: { kind: outcome === "success" ? "handled" : "failed" },
+    },
+    attachments: [{ attachmentIndex, attempts, ...(chosen ? { chosen } : {}) }],
+  };
+}
+
+const selected = { provider: "source", model: "large" };
+const active = { provider: "target", model: "small" };
+function fallbackContext(window: number | null, session: number, runtime?: number): StatusTestArgs {
+  const route = fallbackRoute(selected, active);
+  const providers: Parameters<typeof providerModels> = [
+    ["source", "large", { contextWindow: 1_048_576 }],
+  ];
+  if (window !== null) {
+    providers.push(["target", "small", { contextWindow: window }]);
+  }
+  return {
+    ...route,
+    config: providerModels(...providers),
+    runtimeContextTokens: runtime,
+    resolvedHarness: "openclaw",
+    sessionEntry: {
+      ...route.sessionEntry,
+      ...freshUsage(49_000),
+      contextTokens: session,
+      contextTokensSource: "runtime",
+      agentHarnessId: "openclaw",
+    },
+  };
+}
+
+it("shows sanitized TTS provider details in the voice status line", async () => {
+  await withTempHome(async () => {
+    using _ = vi.spyOn(Date, "now").mockReturnValue(0);
+    const normalized = normalizedStatus({
       config: {
-        models: {
+        tts: {
+          auto: "always",
+          provider: "openai",
           providers: {
-            anthropic: {
-              apiKey: "test-key",
-              models: [
-                {
-                  id: "pi:opus",
-                  cost: {
-                    input: 1,
-                    output: 1,
-                    cacheRead: 0,
-                    cacheWrite: 0,
-                  },
-                },
-              ],
+            openai: {
+              displayName: "NeuTTS local",
+              baseUrl: "http://username@127.0.0.1:18801/v1?token=hidden#fragment",
+              model: "neutts-nano",
+              voice: "clara",
             },
           },
         },
       } as unknown as OpenClawConfig,
-      agent: {
-        model: "anthropic/pi:opus",
-        contextTokens: 32_000,
-      },
-      sessionEntry: {
-        sessionId: "abc",
-        updatedAt: 0,
-        inputTokens: 1200,
-        outputTokens: 800,
-        totalTokens: 16_000,
-        contextTokens: 32_000,
-        thinkingLevel: "low",
-        verboseLevel: "on",
-        compactionCount: 2,
-      },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      resolvedThink: "medium",
-      resolvedVerbose: "off",
-      queue: { mode: "collect", depth: 0 },
-      modelAuth: "api-key",
-      now: 10 * 60_000, // 10 minutes later
+      agent: {},
     });
-    const normalized = normalizeTestText(text);
 
-    expect(normalized).toContain("OpenClaw");
-    expect(normalized).toContain("Model: anthropic/pi:opus");
-    expect(normalized).toContain("api-key");
-    expect(normalized).toContain("Tokens: 1.2k in / 800 out");
-    expect(normalized).toContain("Cost: $0.0020");
-    expect(normalized).toContain("Context: 16k/32k (50%)");
-    expect(normalized).toContain("Compactions: 2");
-    expect(normalized).toContain("Session: agent:main:main");
-    expect(normalized).toContain("updated 10m ago");
-    expect(normalized).toContain("Runtime: direct");
-    expect(normalized).toContain("Think: medium");
-    expect(normalized).not.toContain("verbose");
-    expect(normalized).toContain("elevated");
-    expect(normalized).toContain("Queue: collect");
+    expect(normalized).toContain(
+      "Voice: always · provider=openai · name=NeuTTS local · model=neutts-nano · voice=clara · endpoint=custom(http://127.0.0.1:18801/v1)",
+    );
+    expect(normalized).not.toContain("username");
+    expect(normalized).not.toContain("token=hidden");
+    expect(normalized).not.toContain("fragment");
+  });
+});
+
+it("sanitizes runtime labels sourced from session metadata", () => {
+  const text = buildStatusMessage({
+    sessionEntry: {
+      acp: {
+        backend: "acpx\nrewritten",
+        agent: "gemini\u001b[2K",
+        runtimeSessionName: "status-test",
+        mode: "persistent",
+        state: "idle",
+        lastActivityAt: 0,
+      },
+    },
   });
 
-  it("falls back to sessionEntry levels when resolved levels are not passed", () => {
-    const text = buildStatusMessage({
-      agent: {
-        model: "anthropic/pi:opus",
-      },
+  expect(normalizeTestText(text)).toContain("Runtime: gemini (acp/acpx\\nrewritten)");
+  expect(text).not.toContain("\u001b");
+});
+
+it("shows trace lines only when trace is enabled", () => {
+  const render = (sessionEntry: NonNullable<StatusTestArgs["sessionEntry"]>) =>
+    normalizedStatus({
+      ...modelArgs("anthropic", "test:opus"),
       sessionEntry: {
-        sessionId: "abc",
-        updatedAt: 0,
-        thinkingLevel: "high",
-        verboseLevel: "full",
-        reasoningLevel: "on",
+        ...sessionEntry,
+        pluginDebugEntries: [
+          {
+            pluginId: "active-memory",
+            lines: ["🔎 Active Memory Debug: spicy ramen; tacos"],
+          },
+        ],
       },
-      sessionKey: "agent:main:main",
-      queue: { mode: "collect", depth: 0 },
     });
-    const normalized = normalizeTestText(text);
+  expect(render({ verboseLevel: "on" })).not.toContain("Active Memory Debug: spicy ramen; tacos");
+  const visible = render({ verboseLevel: "off", traceLevel: "on" });
+  expect(visible).toContain("Active Memory Debug: spicy ramen; tacos");
+  expect(visible).toContain("trace");
+});
 
-    expect(normalized).toContain("Think: high");
-    expect(normalized).toContain("verbose:full");
-    expect(normalized).toContain("Reasoning: on");
-  });
-
-  it("notes channel model overrides in status output", () => {
-    const text = buildStatusMessage({
+it.each([undefined, "MiniMax-M2.7"])(
+  "uses the channel override model context window with explicit override=%s",
+  (modelOverride) => {
+    const normalized = normalizedStatus({
+      ...modelArgs("minimax-portal", "MiniMax-M2.7"),
       config: {
+        ...providerModels(
+          ["minimax-portal", "MiniMax-M2.7", { contextWindow: 200_000 }],
+          ["anthropic", "claude-opus-4-6", { contextWindow: 1_048_576 }],
+        ),
         channels: {
           modelByChannel: {
             discord: {
-              "123": "openai/gpt-4.1",
+              "123": "minimax-portal/MiniMax-M2.7",
             },
           },
         },
       } as unknown as OpenClawConfig,
-      agent: {
-        model: "openai/gpt-4.1",
-      },
       sessionEntry: {
-        sessionId: "abc",
-        updatedAt: 0,
-        channel: "discord",
+        delivery: normalizeSessionDeliveryState({ context: { channel: "discord" } }),
         groupId: "123",
+        ...freshUsage(49_000),
+        contextTokens: 1_048_576,
+        modelOverride,
       },
-      sessionKey: "agent:main:discord:channel:123",
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
     });
-    const normalized = normalizeTestText(text);
 
-    expect(normalized).toContain("Model: openai/gpt-4.1");
-    expect(normalized).toContain("channel override");
+    expect(normalized).toContain("Model: minimax-portal/MiniMax-M2.7");
+    expect(normalized.includes("channel override")).toBe(modelOverride === undefined);
+    expect(normalized).toContain("Context: 49k/200k");
+    expect(normalized).not.toContain("Context: 49k/1.0m");
+  },
+);
+
+it.each<[number | null, number, number | undefined, string]>([
+  [200_000, 1_048_576, undefined, "49k/200k"],
+  [null, 128_000, undefined, "49k/128k"],
+  [200_000, 1_048_576, 123_456, "49k/123k"],
+  [200_000, 123_456, undefined, "49k/123k"],
+])("renders fallback limits %j/%j/%j as %s", (window, session, runtime, context) => {
+  const text = normalizedStatus(fallbackContext(window, session, runtime));
+  expect(text).toContain("Fallback: target/small");
+  expect(text).toContain(`Context: ${context}`);
+  expect(text).not.toContain("Context: 49k/1.0m");
+  expect(text.includes("Context: 49k/200k")).toBe(context === "49k/200k");
+});
+
+function buildCliAliasStatus({ sessionEntry, ...args }: StatusTestArgs) {
+  configureCliBackend(true);
+  const route = fallbackRoute(
+    { provider: "anthropic", model: "claude-opus-4-7" },
+    { provider: "claude-cli", model: "claude-opus-4-7" },
+    "selected model unavailable",
+  );
+  return buildStatusMessage({
+    ...route,
+    activeModelAuth: "oauth (anthropic:claude-cli)",
+    ...args,
+    sessionEntry: {
+      ...route.sessionEntry,
+      inputTokens: 29,
+      outputTokens: 19_000,
+      ...sessionEntry,
+    },
   });
+}
 
-  it("shows 1M context window when anthropic context1m is enabled", () => {
-    const text = buildStatusMessage({
-      config: {
-        agents: {
-          defaults: {
-            model: "anthropic/claude-opus-4-6",
-            models: {
-              "anthropic/claude-opus-4-6": {
-                params: { context1m: true },
-              },
-            },
-          },
-        },
-      } as unknown as OpenClawConfig,
-      agent: {
-        model: "anthropic/claude-opus-4-6",
-      },
+it.each<[StatusTestArgs, string[], string[]]>([
+  [
+    {
       sessionEntry: {
-        sessionId: "ctx1m",
-        updatedAt: 0,
-        totalTokens: 200_000,
+        cacheRead: 3_000_000,
+        ...freshUsage(36_000),
+        contextTokens: 1_000_000,
       },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-    });
-
-    expect(normalizeTestText(text)).toContain("Context: 200k/1.0m");
-  });
-
-  it("uses per-agent sandbox config when config and session key are provided", () => {
-    const text = buildStatusMessage({
-      config: {
-        agents: {
-          list: [
-            { id: "main", default: true },
-            { id: "discord", sandbox: { mode: "all" } },
-          ],
-        },
-      } as unknown as OpenClawConfig,
-      agent: {},
-      sessionKey: "agent:discord:discord:channel:1456350065223270435",
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-    });
-
-    expect(normalizeTestText(text)).toContain("Runtime: docker/all");
-  });
-
-  it("shows verbose/elevated labels only when enabled", () => {
-    const text = buildStatusMessage({
-      agent: { model: "anthropic/claude-opus-4-5" },
-      sessionEntry: { sessionId: "v1", updatedAt: 0 },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      resolvedThink: "low",
-      resolvedVerbose: "on",
-      resolvedElevated: "on",
-      queue: { mode: "collect", depth: 0 },
-    });
-
-    expect(text).toContain("verbose");
-    expect(text).toContain("elevated");
-  });
-
-  it("includes media understanding decisions when present", () => {
-    const text = buildStatusMessage({
-      agent: { model: "anthropic/claude-opus-4-5" },
-      sessionEntry: { sessionId: "media", updatedAt: 0 },
-      sessionKey: "agent:main:main",
-      queue: { mode: "none" },
-      mediaDecisions: [
-        createSuccessfulImageMediaDecision() as unknown as NonNullable<
-          Parameters<typeof buildStatusMessage>[0]["mediaDecisions"]
-        >[number],
+      modelAuth: "unknown",
+    },
+    ["Endpoint: unknown", "Context: 36k/?"],
+    ["Auth: unknown"],
+  ],
+  [
+    {
+      config: providerModels([
+        "anthropic",
+        "claude-opus-4-7",
         {
-          capability: "audio",
-          outcome: "skipped",
-          attachments: [
-            {
-              attachmentIndex: 1,
-              attempts: [
-                {
-                  type: "provider",
-                  outcome: "skipped",
-                  reason: "maxBytes: too large",
-                },
-              ],
-            },
-          ],
+          cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
         },
-      ],
-    });
+      ]),
+      sessionEntry: {},
+      modelAuth: "api-key (env: ANTHROPIC_API_KEY)",
+    },
+    [],
+    ["api-key (env: ANTHROPIC_API_KEY)", "Cost:"],
+  ],
+])("renders CLI alias with %j", (args, present, absent) => {
+  const text = normalizeTestText(buildCliAliasStatus(args));
+  expect(text).toContain("Model: anthropic/claude-opus-4-7");
+  expect(text).toContain("oauth (anthropic:claude-cli)");
+  present.forEach((snippet) => expect(text).toContain(snippet));
+  expect(text).not.toContain("Fallback: claude-cli/claude-opus-4-7");
+  absent.forEach((snippet) => expect(text).not.toContain(snippet));
+});
 
-    const normalized = normalizeTestText(text);
-    expect(normalized).toContain("Media: image ok (openai/gpt-5.2) · audio skipped (maxBytes)");
-  });
-
-  it("omits media line when all decisions are none", () => {
-    const text = buildStatusMessage({
-      agent: { model: "anthropic/claude-opus-4-5" },
-      sessionEntry: { sessionId: "media-none", updatedAt: 0 },
-      sessionKey: "agent:main:main",
-      queue: { mode: "none" },
-      mediaDecisions: [
-        { capability: "image", outcome: "no-attachment", attachments: [] },
-        { capability: "audio", outcome: "no-attachment", attachments: [] },
-        { capability: "video", outcome: "no-attachment", attachments: [] },
-      ],
-    });
-
-    expect(normalizeTestText(text)).not.toContain("Media:");
-  });
-
-  it("does not show elevated label when session explicitly disables it", () => {
-    const text = buildStatusMessage({
-      agent: { model: "anthropic/claude-opus-4-5", elevatedDefault: "on" },
-      sessionEntry: { sessionId: "v1", updatedAt: 0, elevatedLevel: "off" },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      resolvedThink: "low",
-      resolvedVerbose: "off",
-      queue: { mode: "collect", depth: 0 },
-    });
-
-    const optionsLine = text.split("\n").find((line) => line.trim().startsWith("⚙️"));
-    expect(optionsLine).toBeTruthy();
-    expect(optionsLine).not.toContain("elevated");
-  });
-
-  it("shows selected model and active runtime model when they differ", () => {
-    const text = buildStatusMessage({
-      agent: {
-        model: "anthropic/claude-opus-4-5",
-        contextTokens: 32_000,
-      },
-      sessionEntry: {
-        sessionId: "override-1",
-        updatedAt: 0,
-        providerOverride: "openai",
-        modelOverride: "gpt-4.1-mini",
-        modelProvider: "anthropic",
-        model: "claude-haiku-4-5",
-        fallbackNoticeSelectedModel: "openai/gpt-4.1-mini",
-        fallbackNoticeActiveModel: "anthropic/claude-haiku-4-5",
-        fallbackNoticeReason: "rate limit",
-        contextTokens: 32_000,
-      },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-      modelAuth: "api-key",
-      activeModelAuth: "api-key di_123…abc (deepinfra:default)",
-    });
-
-    const normalized = normalizeTestText(text);
-    expect(normalized).toContain("Model: openai/gpt-4.1-mini");
-    expect(normalized).toContain("Fallback: anthropic/claude-haiku-4-5");
-    expect(normalized).toContain("(rate limit)");
-    expect(normalized).not.toContain(" - Reason:");
-    expect(normalized).not.toContain("Active:");
-    expect(normalized).toContain("di_123...abc");
-  });
-
-  it("omits active fallback details when runtime drift does not match fallback state", () => {
-    const text = buildStatusMessage({
-      agent: {
-        model: "openai/gpt-4.1-mini",
-        contextTokens: 32_000,
-      },
-      sessionEntry: {
-        sessionId: "runtime-drift-only",
-        updatedAt: 0,
-        modelProvider: "anthropic",
-        model: "claude-haiku-4-5",
-        fallbackNoticeSelectedModel: "fireworks/minimax-m2p5",
-        fallbackNoticeActiveModel: "deepinfra/moonshotai/Kimi-K2.5",
-        fallbackNoticeReason: "rate limit",
-      },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-      modelAuth: "api-key",
-      activeModelAuth: "api-key di_123…abc (deepinfra:default)",
-    });
-
-    const normalized = normalizeTestText(text);
-    expect(normalized).toContain("Model: openai/gpt-4.1-mini");
-    expect(normalized).not.toContain("Fallback:");
-    expect(normalized).not.toContain("(rate limit)");
-  });
-
-  it("omits active lines when runtime matches selected model", () => {
-    const text = buildStatusMessage({
-      agent: {
-        model: "openai/gpt-4.1-mini",
-        contextTokens: 32_000,
-      },
-      sessionEntry: {
-        sessionId: "selected-active-same",
-        updatedAt: 0,
-        modelProvider: "openai",
-        model: "gpt-4.1-mini",
-        fallbackNoticeReason: "unknown",
-      },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-      modelAuth: "api-key",
-    });
-
-    const normalized = normalizeTestText(text);
-    expect(normalized).not.toContain("Fallback:");
-  });
-
-  it("keeps provider prefix from configured model", () => {
-    const text = buildStatusMessage({
-      agent: {
-        model: "google-antigravity/claude-sonnet-4-5",
-      },
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-      modelAuth: "api-key",
-    });
-
-    expect(normalizeTestText(text)).toContain("Model: google-antigravity/claude-sonnet-4-5");
-  });
-
-  it("handles missing agent config gracefully", () => {
-    const text = buildStatusMessage({
-      agent: {},
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-      modelAuth: "api-key",
-    });
-
-    const normalized = normalizeTestText(text);
-    expect(normalized).toContain("Model:");
-    expect(normalized).toContain("Context:");
-    expect(normalized).toContain("Queue: collect");
-  });
-
-  it("includes group activation for group sessions", () => {
-    const text = buildStatusMessage({
-      agent: {},
-      sessionEntry: {
-        sessionId: "g1",
-        updatedAt: 0,
-        groupActivation: "always",
-        chatType: "group",
-      },
-      sessionKey: "agent:main:whatsapp:group:123@g.us",
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-      modelAuth: "api-key",
-    });
-
-    expect(text).toContain("Activation: always");
-  });
-
-  it("shows queue details when overridden", () => {
-    const text = buildStatusMessage({
-      agent: {},
-      sessionEntry: { sessionId: "q1", updatedAt: 0 },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      queue: {
-        mode: "collect",
-        depth: 3,
-        debounceMs: 2000,
-        cap: 5,
-        dropPolicy: "old",
-        showDetails: true,
-      },
-      modelAuth: "api-key",
-    });
-
-    expect(text).toContain("Queue: collect (depth 3 · debounce 2s · cap 5 · drop old)");
-  });
-
-  it("inserts usage summary beneath context line", () => {
-    const text = buildStatusMessage({
-      agent: { model: "anthropic/claude-opus-4-5", contextTokens: 32_000 },
-      sessionEntry: { sessionId: "u1", updatedAt: 0, totalTokens: 1000 },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-      usageLine: "📊 Usage: Claude 80% left (5h)",
-      modelAuth: "api-key",
-    });
-
-    const lines = normalizeTestText(text).split("\n");
-    const contextIndex = lines.findIndex((line) => line.includes("Context:"));
-    expect(contextIndex).toBeGreaterThan(-1);
-    expect(lines[contextIndex + 1]).toContain("Usage: Claude 80% left (5h)");
-  });
-
-  it("hides cost when not using an API key", () => {
-    const text = buildStatusMessage({
-      config: {
-        models: {
-          providers: {
-            anthropic: {
-              models: [
-                {
-                  id: "claude-opus-4-5",
-                  cost: {
-                    input: 1,
-                    output: 1,
-                    cacheRead: 0,
-                    cacheWrite: 0,
-                  },
-                },
-              ],
-            },
-          },
+it.each<[MediaUnderstandingDecision[], string, string?]>([
+  [
+    [
+      createSuccessfulImageMediaDecision(),
+      audioDecision(
+        "skipped",
+        [{ type: "provider", outcome: "skipped", reason: "maxBytes: too large" }],
+        undefined,
+        1,
+      ),
+    ],
+    "Media: image ok (openai/gpt-5.4) · audio skipped (maxBytes)",
+  ],
+  [
+    [
+      audioDecision("success", [], {
+        type: "cli",
+        provider: "whisper-cli",
+        model: "whisper-cli",
+        requestedBackend: "device:0",
+        observedBackend: "metal",
+        outcome: "success",
+      }),
+    ],
+    "Media: audio ok (whisper-cli observed=metal)",
+  ],
+  [
+    [
+      audioDecision("failed", [
+        { type: "provider", outcome: "skipped", reason: "empty output" },
+        {
+          type: "provider",
+          outcome: "failed",
+          reason: "Error: Audio transcription response missing text",
         },
-      } as unknown as OpenClawConfig,
-      agent: { model: "anthropic/claude-opus-4-5" },
-      sessionEntry: { sessionId: "c1", updatedAt: 0, inputTokens: 10 },
-      sessionKey: "agent:main:main",
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-      modelAuth: "oauth",
-    });
+      ]),
+    ],
+    "Media: audio failed (Audio transcription response missing text)",
+    "empty output",
+  ],
+])("renders media decisions %j", (mediaDecisions, expected, absent) => {
+  const text = normalizeTestText(buildStatusMessage({ queue: { mode: "none" }, mediaDecisions }));
+  expect(text).toContain(expected);
+  if (absent) {
+    expect(text).not.toContain(absent);
+  }
+});
 
-    expect(text).not.toContain("💵 Cost:");
+it.each([false, true])("renders configured fallbacks with a pinned model=%s", (pinned) => {
+  const text = normalizedStatus({
+    ...modelArgs("google", pinned ? "small" : "primary"),
+    configuredDefaultModelLabel: "google/primary",
+    agent: { model: { primary: "google/primary", fallbacks: ["google/small", "openai/other"] } },
+    sessionEntry: pinned
+      ? {
+          modelProvider: "google",
+          model: "small",
+          modelOverride: "small",
+          modelOverrideSource: "user",
+        }
+      : undefined,
   });
+  expect(text).toContain(pinned ? "Model: google/small" : "Fallbacks: google/small, openai/other");
+  expect(text.includes("Fallbacks:")).toBe(!pinned);
+});
 
-  function writeTranscriptUsageLog(params: {
-    dir: string;
-    agentId: string;
-    sessionId: string;
-    usage: {
-      input: number;
-      output: number;
-      cacheRead: number;
-      cacheWrite: number;
-      totalTokens: number;
+it("lists commands with aliases and hints", () => {
+  const text = buildCommandsMessage(commandConfig, [
+    { name: "demo_skill", skillName: "demo-skill", description: "Demo skill" },
+  ]);
+  expect(text).toContain("ℹ️ Slash commands");
+  expect(text).toContain("Status");
+  expect(text).toContain("/demo_skill - Demo skill");
+  expect(text).toContain("/commands - List all slash commands.");
+  expect(text).toContain("/skill - Run a skill by name.");
+  expect(text).toContain("/think (/thinking, /t) - Set thinking level.");
+  expect(text).toContain("/compact - Compact the session context.");
+  expect(text).toMatch(/\/models - \S/);
+  expect(text).not.toContain("/config");
+  expect(text).not.toContain("/debug");
+});
+
+it("includes plugin commands in the paginated list", () => {
+  listPluginCommands.mockReturnValue([
+    { name: "plugin_cmd", description: "Plugin command", pluginId: "demo-plugin" },
+  ]);
+  const renderPage = (page = 1) =>
+    buildCommandsMessagePaginated(commandConfig, undefined, {
+      surface: "telegram",
+      page,
+      forcePaginatedList: true,
+    });
+  const firstPage = renderPage();
+  expect(firstPage.text).toContain("ℹ️ Commands (1/");
+  expect(firstPage.text).toContain("Session");
+  expect(firstPage.text).toContain("/stop - Stop the current run.");
+  const pages = Array.from({ length: firstPage.totalPages }, (_, index) => renderPage(index + 1));
+  const pluginPage = pages.find((page) => page.text.includes("/plugin_cmd (demo-plugin)"));
+  expect(pluginPage?.text).toContain("Plugins");
+  expect(pluginPage?.text).toContain("/plugin_cmd (demo-plugin) - Plugin command");
+});
+
+const tool = (id: string, label: string, description: string, pluginId?: string) => ({
+  id,
+  label,
+  description,
+  rawDescription: description,
+  source: pluginId ? ("plugin" as const) : ("core" as const),
+  pluginId,
+});
+
+function group(tools: ReturnType<typeof tool>[], source: "core" | "plugin" = "core") {
+  return {
+    id: source,
+    label: source === "core" ? "Built-in tools" : "Connected tools",
+    source,
+    tools,
+  };
+}
+
+it("renders compact inventory with plugin ownership and availability notices", () => {
+  const text = buildToolsMessage({
+    agentId: "main",
+    profile: "coding",
+    groups: [
+      group([
+        tool("exec", "Exec", "Run shell commands"),
+        tool("web_search", "Web Search", "Search the web"),
+      ]),
+      group([tool("docs_lookup", "Docs", "Search docs", "docs")], "plugin"),
+    ],
+    notices: [
+      {
+        id: "browser-filtered-by-profile",
+        severity: "info",
+        message: 'Add tools.alsoAllow: ["browser"].',
+      },
+    ],
+  });
+  expect(text).toContain("Available tools");
+  expect(text).toContain("Profile: coding");
+  expect(text).toContain("Built-in tools");
+  expect(text).toContain("exec, web_search");
+  expect(text).toContain("Connected tools");
+  expect(text).toContain("docs_lookup (docs)");
+  expect(text).toContain("Use /tools verbose for descriptions.");
+  expect(text).not.toContain("unavailable right now");
+  expect(text).toContain("Notes");
+  expect(text).toContain('Add tools.alsoAllow: ["browser"].');
+});
+
+const openrouterArgs = {
+  ...modelArgs("openrouter", "google/gemini-2.5-pro"),
+  thinkingCatalog: [
+    { provider: "openrouter", id: "google/gemini-2.5-pro", contextWindow: 999_000 },
+    { provider: "google", id: "gemini-2.5-pro", contextWindow: 2_000_000 },
+  ],
+  config: providerModels(["google", "gemini-2.5-pro", { contextWindow: 2_000_000 }]),
+};
+function usage(input: number, output: number, cacheRead: number, totalTokens: number) {
+  return { input, output, cacheRead, cacheWrite: 0, totalTokens };
+}
+function freshUsage(totalTokens: number) {
+  return { totalTokens, totalTokensFresh: true, totalTokensVersion: SESSION_TOTAL_TOKENS_VERSION };
+}
+function withStatusHome(run: () => Promise<void>) {
+  return withTempHome(
+    async () => {
+      setRuntimeConfigSnapshot({});
+      await run();
+    },
+    { prefix: "openclaw-status-" },
+  ).finally(clearRuntimeConfigSnapshot);
+}
+
+describe("status transcript usage and model context", () => {
+  function transcriptFixture(
+    params: {
+      agentId?: string;
+      model?: string;
+      usage?: ReturnType<typeof usage>;
+    } = {},
+  ) {
+    const agentId = params.agentId ?? "main";
+    const scope = {
+      agentId,
+      sessionId: "status-transcript",
+      sessionKey: `agent:${agentId}:main`,
+      storePath: resolveSessionStorePathCore(undefined, { agentId }),
     };
-  }) {
-    const logPath = path.join(
-      params.dir,
-      ".openclaw",
-      "agents",
-      params.agentId,
-      "sessions",
-      `${params.sessionId}.jsonl`,
-    );
-    fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    fs.writeFileSync(
-      logPath,
-      [
-        JSON.stringify({
-          type: "message",
-          message: {
-            role: "assistant",
-            model: "claude-opus-4-5",
-            usage: params.usage,
+    replaceSessionEntrySync(scope, { sessionId: scope.sessionId, updatedAt: Date.now() });
+    const append = (message: Parameters<typeof appendTranscriptMessageSync>[1]["message"]) =>
+      appendTranscriptMessageSync(scope, { message });
+    append({
+      role: "assistant",
+      model: params.model ?? "claude-opus-4-6",
+      usage: params.usage ?? usage(1, 2, 1000, 1003),
+    });
+    return {
+      append,
+      render: async (args: StatusTestArgs = {}) => {
+        const sessionKey = "sessionKey" in args ? args.sessionKey : statusContext.sessionKey;
+        const readerAgentId =
+          args.agentId ?? (sessionKey ? resolveAgentIdFromSessionKey(sessionKey) : undefined);
+        const transcriptUsage = await readRecentSessionUsageFromTranscriptAsync(
+          {
+            agentId: readerAgentId,
+            sessionId: scope.sessionId,
+            sessionKey,
+            storePath: resolveSessionStorePathCore(undefined, { agentId: readerAgentId }),
           },
+          256 * 1024,
+        );
+        return buildStatusMessage({
+          ...args,
+          sessionEntry: { sessionId: scope.sessionId, ...args.sessionEntry },
+          transcriptUsage,
+        });
+      },
+    };
+  }
+
+  const runtimeEntry = {
+    totalTokens: 3,
+    modelProvider: "anthropic",
+    model: "claude-opus-4-6",
+    agentHarnessId: "openclaw" as const,
+    contextTokens: 32_000,
+    contextTokensSource: "runtime" as const,
+  };
+
+  it("reads fresh non-default agent usage while ignoring delivery mirrors", async () => {
+    await withStatusHome(async () => {
+      const { render, append } = transcriptFixture({ agentId: "worker1" });
+      const args: StatusTestArgs = {
+        sessionEntry: runtimeEntry,
+        sessionKey: "agent:worker1:telegram:12345",
+        resolvedHarness: "openclaw",
+      };
+      expect(normalizeTestText(await render(args))).toContain("Context: 1.0k/32k");
+      append({
+        role: "assistant",
+        provider: "openclaw",
+        model: "delivery-mirror",
+        usage: usage(0, 0, 0, 0),
+      });
+      const mirrored = normalizeTestText(await render(args));
+      expect(mirrored).toContain("Cache: 100% hit · 1.0k cached, 0 new");
+      expect(mirrored).toContain("Context: 1.0k/32k");
+      append({ role: "assistant", usage: { input: 2_000, output: 20, totalTokens: 2_000 } });
+      expect(normalizeTestText(await render(args))).toContain("Context: 2.0k/32k");
+    });
+  });
+
+  it.each([
+    {
+      name: "does not render stale context usage from transcript fallback",
+      transcript: usage(3_800_000, 20_000, 0, 3_820_000),
+      entry: {
+        inputTokens: 3_800_000,
+        outputTokens: 20_000,
+        totalTokens: 3_800_000,
+        totalTokensFresh: false,
+      },
+      present: ["Context: ?/1.0m"],
+      absent: ["Context: 3.8m/1.0m", "Context: 3.82m/1.0m"],
+    },
+    {
+      name: "does not let legacy cumulative session totals override fresh transcript context usage",
+      transcript: usage(10_000, 1_000, 26_000, 36_000),
+      entry: {
+        inputTokens: 16,
+        outputTokens: 5_100,
+        cacheRead: 2_300_000,
+        cacheWrite: 11_000,
+        totalTokens: 2_300_000,
+      },
+      present: ["Cache: 100% hit · 2.3m cached, 11k new", "Context: 37k/1.0m (4%)"],
+      absent: ["Context: 2.3m/1.0m"],
+    },
+  ])("$name", async ({ transcript, entry, present, absent }) => {
+    await withStatusHome(async () => {
+      const { render } = transcriptFixture({ usage: transcript });
+      const text = normalizeTestText(
+        await render({
+          sessionEntry: { contextTokens: 1_000_000, ...entry },
         }),
-      ].join("\n"),
-      "utf-8",
-    );
-  }
-
-  const baselineTranscriptUsage = {
-    input: 1,
-    output: 2,
-    cacheRead: 1000,
-    cacheWrite: 0,
-    totalTokens: 1003,
-  } as const;
-
-  function writeBaselineTranscriptUsageLog(params: {
-    dir: string;
-    agentId: string;
-    sessionId: string;
-  }) {
-    writeTranscriptUsageLog({
-      ...params,
-      usage: baselineTranscriptUsage,
+      );
+      present.forEach((snippet) => expect(text).toContain(snippet));
+      absent.forEach((snippet) => expect(text).not.toContain(snippet));
     });
-  }
+  });
 
-  function buildTranscriptStatusText(params: { sessionId: string; sessionKey: string }) {
-    return buildStatusMessage({
-      agent: {
-        model: "anthropic/claude-opus-4-5",
-        contextTokens: 32_000,
+  it.each([
+    ["slash", "google/gemini-2.5-pro", openrouterArgs, "999k", "2.0m"],
+    [
+      "bare",
+      "gemini-2.5-pro",
+      {
+        ...modelArgs("google-gemini-cli", "gemini-2.5-pro"),
+        thinkingCatalog: [
+          { provider: "google-gemini-cli", id: "gemini-2.5-pro", contextWindow: 1_000_000 },
+          { provider: "google", id: "gemini-2.5-pro", contextWindow: 128_000 },
+        ],
       },
+      "1.0m",
+      "128k",
+    ],
+  ] as const)(
+    "keeps transcript-derived %s model ids in their admitted provider catalog",
+    async (_kind, model, args, context, otherContext) => {
+      await withStatusHome(async () => {
+        const { render } = transcriptFixture({
+          model,
+          usage: usage(2, 3, 1200, 1205),
+        });
+        const normalized = normalizeTestText(
+          await render({
+            ...args,
+            thinkingCatalog: [...args.thinkingCatalog],
+            sessionEntry: { totalTokens: 5 },
+          }),
+        );
+        expect(normalized).toContain(`Context: 1.2k/${context}`);
+        expect(normalized).not.toContain(`Context: 1.2k/${otherContext}`);
+      });
+    },
+  );
+
+  it("keeps runtime slash model ids in their admitted provider catalog when modelProvider is missing", () => {
+    const text = buildStatusMessage({
+      ...openrouterArgs,
       sessionEntry: {
-        sessionId: params.sessionId,
-        updatedAt: 0,
-        totalTokens: 3,
-        contextTokens: 32_000,
+        ...freshUsage(1205),
+        model: "google/gemini-2.5-pro",
       },
-      sessionKey: params.sessionKey,
-      sessionScope: "per-sender",
-      queue: { mode: "collect", depth: 0 },
-      includeTranscriptUsage: true,
-      modelAuth: "api-key",
     });
-  }
 
-  it("prefers cached prompt tokens from the session log", async () => {
-    await withTempHome(
-      async (dir) => {
-        const sessionId = "sess-1";
-        writeBaselineTranscriptUsageLog({
-          dir,
-          agentId: "main",
-          sessionId,
-        });
-
-        const text = buildTranscriptStatusText({
-          sessionId,
-          sessionKey: "agent:main:main",
-        });
-
-        expect(normalizeTestText(text)).toContain("Context: 1.0k/32k");
-      },
-      { prefix: "openclaw-status-" },
-    );
+    const normalized = normalizeTestText(text);
+    expect(normalized).toContain("Context: 1.2k/999k");
+    expect(normalized).not.toContain("Context: 1.2k/2.0m");
   });
 
-  it("reads transcript usage for non-default agents", async () => {
-    await withTempHome(
-      async (dir) => {
-        const sessionId = "sess-worker1";
-        writeBaselineTranscriptUsageLog({
-          dir,
-          agentId: "worker1",
-          sessionId,
-        });
-
-        const text = buildTranscriptStatusText({
-          sessionId,
-          sessionKey: "agent:worker1:telegram:12345",
-        });
-
-        expect(normalizeTestText(text)).toContain("Context: 1.0k/32k");
-      },
-      { prefix: "openclaw-status-" },
-    );
-  });
-
-  it("reads transcript usage using explicit agentId when sessionKey is missing", async () => {
-    await withTempHome(
-      async (dir) => {
-        const sessionId = "sess-worker2";
-        writeTranscriptUsageLog({
-          dir,
-          agentId: "worker2",
-          sessionId,
-          usage: {
-            input: 2,
-            output: 3,
-            cacheRead: 1200,
-            cacheWrite: 0,
-            totalTokens: 1205,
-          },
-        });
-
-        const text = buildStatusMessage({
-          agent: {
-            model: "anthropic/claude-opus-4-5",
-            contextTokens: 32_000,
-          },
-          agentId: "worker2",
-          sessionEntry: {
-            sessionId,
-            updatedAt: 0,
-            totalTokens: 5,
-            contextTokens: 32_000,
-          },
-          // Intentionally omitted: sessionKey
-          sessionScope: "per-sender",
-          queue: { mode: "collect", depth: 0 },
-          includeTranscriptUsage: true,
-          modelAuth: "api-key",
-        });
-
-        expect(normalizeTestText(text)).toContain("Context: 1.2k/32k");
-      },
-      { prefix: "openclaw-status-" },
-    );
-  });
-});
-
-describe("buildCommandsMessage", () => {
-  it("lists commands with aliases and hints", () => {
-    const text = buildCommandsMessage({
-      commands: { config: false, debug: false },
-    } as unknown as OpenClawConfig);
-    expect(text).toContain("ℹ️ Slash commands");
-    expect(text).toContain("Status");
-    expect(text).toContain("/commands - List all slash commands.");
-    expect(text).toContain("/skill - Run a skill by name.");
-    expect(text).toContain("/think (/thinking, /t) - Set thinking level.");
-    expect(text).toContain("/compact - Compact the session context.");
-    expect(text).not.toContain("/config");
-    expect(text).not.toContain("/debug");
-  });
-
-  it("includes skill commands when provided", () => {
-    const text = buildCommandsMessage(
-      {
-        commands: { config: false, debug: false },
-      } as unknown as OpenClawConfig,
-      [
-        {
-          name: "demo_skill",
-          skillName: "demo-skill",
-          description: "Demo skill",
+  it.each([true, false])(
+    "keeps provider-aware runtime slash lookup with fallback=%s",
+    (fallback) => {
+      const route = fallbackRoute(selected, active);
+      const normalized = normalizedStatus({
+        ...(fallback ? route : modelArgs(active.provider, active.model)),
+        config: providerModels(
+          ["target", "small", { contextWindow: 777_000 }],
+          ["source", "large", { contextWindow: 1_048_576 }],
+        ),
+        sessionEntry: {
+          ...(fallback ? route.sessionEntry : {}),
+          modelProvider: undefined,
+          model: "target/small",
+          ...freshUsage(49_000),
         },
-      ],
-    );
-    expect(text).toContain("/demo_skill - Demo skill");
-  });
-});
-
-describe("buildHelpMessage", () => {
-  it("hides config/debug when disabled", () => {
-    const text = buildHelpMessage({
-      commands: { config: false, debug: false },
-    } as unknown as OpenClawConfig);
-    expect(text).toContain("Skills");
-    expect(text).toContain("/skill <name> [input]");
-    expect(text).not.toContain("/config");
-    expect(text).not.toContain("/debug");
-  });
-});
-
-describe("buildCommandsMessagePaginated", () => {
-  it("formats telegram output with pages", () => {
-    const result = buildCommandsMessagePaginated(
-      {
-        commands: { config: false, debug: false },
-      } as unknown as OpenClawConfig,
-      undefined,
-      { surface: "telegram", page: 1 },
-    );
-    expect(result.text).toContain("ℹ️ Commands (1/");
-    expect(result.text).toContain("Session");
-    expect(result.text).toContain("/stop - Stop the current run.");
-  });
-
-  it("includes plugin commands in the paginated list", () => {
-    listPluginCommands.mockReturnValue([
-      { name: "plugin_cmd", description: "Plugin command", pluginId: "demo-plugin" },
-    ]);
-    const result = buildCommandsMessagePaginated(
-      {
-        commands: { config: false, debug: false },
-      } as unknown as OpenClawConfig,
-      undefined,
-      { surface: "telegram", page: 99 },
-    );
-    expect(result.text).toContain("Plugins");
-    expect(result.text).toContain("/plugin_cmd (demo-plugin) - Plugin command");
-  });
+      });
+      if (fallback) {
+        expect(normalized).toContain("Fallback: target/small");
+      }
+      expect(normalized).toContain("Context: 49k/777k");
+      expect(normalized).not.toContain("Context: 49k/200k");
+    },
+  );
 });

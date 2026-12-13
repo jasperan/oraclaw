@@ -1,274 +1,396 @@
-/**
- * Twitch channel plugin for OpenClaw.
- *
- * Main plugin export combining all adapters (outbound, actions, status, gateway).
- * This is the primary entry point for the Twitch channel integration.
- */
-
-import type { OpenClawConfig } from "openclaw/plugin-sdk/twitch";
-import { buildChannelConfigSchema } from "openclaw/plugin-sdk/twitch";
-import { twitchMessageActions } from "./actions.js";
+import { StaticAuthProvider } from "@twurple/auth";
+import { ChatClient } from "@twurple/chat";
+import { describeAccountSnapshot } from "openclaw/plugin-sdk/account-helpers";
+import { buildChannelConfigSchema } from "openclaw/plugin-sdk/channel-config-schema";
+import type { ChannelStatusIssue } from "openclaw/plugin-sdk/channel-contract";
+import {
+  buildChannelOutboundSessionRoute,
+  createChatChannelPlugin,
+  type PluginRuntime,
+} from "openclaw/plugin-sdk/channel-core";
+import {
+  createAccountStatusSink,
+  runPassiveAccountLifecycle,
+} from "openclaw/plugin-sdk/channel-outbound";
+import {
+  createLoggedPairingApprovalNotifier,
+  createPairingPrefixStripper,
+} from "openclaw/plugin-sdk/channel-pairing";
+import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { buildPassiveProbedChannelStatusSummary } from "openclaw/plugin-sdk/extension-shared";
+import {
+  createComputedAccountStatusAdapter,
+  createDefaultChannelRuntimeState,
+} from "openclaw/plugin-sdk/status-helpers";
+import { runChannelProbe } from "openclaw/plugin-sdk/text-utility-runtime";
+import { raceWithTimeout } from "openclaw/plugin-sdk/time-runtime";
 import { removeClientManager } from "./client-manager-registry.js";
 import { TwitchConfigSchema } from "./config-schema.js";
-import { DEFAULT_ACCOUNT_ID, getAccountConfig, listAccountIds } from "./config.js";
-import { twitchOnboardingAdapter } from "./onboarding.js";
-import { twitchOutbound } from "./outbound.js";
-import { probeTwitch } from "./probe.js";
+import {
+  DEFAULT_ACCOUNT_ID,
+  getAccountConfig,
+  resolveDefaultTwitchAccountId,
+  resolveTwitchAccountContext,
+  twitchConfigAdapter,
+  type ResolvedTwitchAccount,
+} from "./config.js";
+import { twitchMessageAdapter, twitchOutbound } from "./outbound.js";
 import { resolveTwitchTargets } from "./resolver.js";
-import { collectTwitchStatusIssues } from "./status.js";
-import { resolveTwitchToken } from "./token.js";
-import type {
-  ChannelAccountSnapshot,
-  ChannelCapabilities,
-  ChannelLogSink,
-  ChannelMeta,
-  ChannelPlugin,
-  ChannelResolveKind,
-  ChannelResolveResult,
-  TwitchAccountConfig,
-} from "./types.js";
-import { isAccountConfigured } from "./utils/twitch.js";
+import { twitchSetupPlugin } from "./setup-surface.js";
+import { normalizeTwitchMessagingTarget } from "./target.js";
+import type { ChannelLogSink, ChannelPlugin, TwitchAccountConfig } from "./types.js";
+import { isAccountConfigured, normalizeToken } from "./utils/twitch.js";
 
-/**
- * Twitch channel plugin.
- *
- * Implements the ChannelPlugin interface to provide Twitch chat integration
- * for OpenClaw. Supports message sending, receiving, access control, and
- * status monitoring.
- */
-export const twitchPlugin: ChannelPlugin<TwitchAccountConfig> = {
-  /** Plugin identifier */
-  id: "twitch",
+function readSendValue(value: unknown): string | undefined {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+    ? String(value).trim()
+    : undefined;
+}
 
-  /** Plugin metadata */
-  meta: {
-    id: "twitch",
-    label: "Twitch",
-    selectionLabel: "Twitch (Chat)",
-    docsPath: "/channels/twitch",
-    blurb: "Twitch chat integration",
-    aliases: ["twitch-chat"],
-  } satisfies ChannelMeta,
-
-  /** Onboarding adapter */
-  onboarding: twitchOnboardingAdapter,
-
-  /** Pairing configuration */
-  pairing: {
-    idLabel: "twitchUserId",
-    normalizeAllowEntry: (entry) => entry.replace(/^(twitch:)?user:?/i, ""),
-    notifyApproval: async ({ id }) => {
-      // Note: Twitch doesn't support DMs from bots, so pairing approval is limited
-      // We'll log the approval instead
-      console.warn(`Pairing approved for user ${id} (notification sent via chat if possible)`);
+export const twitchPlugin: ChannelPlugin<ResolvedTwitchAccount> =
+  createChatChannelPlugin<ResolvedTwitchAccount>({
+    pairing: {
+      idLabel: "twitchUserId",
+      normalizeAllowEntry: createPairingPrefixStripper(/^(twitch:)?user:?/i),
+      notifyApproval: createLoggedPairingApprovalNotifier(
+        ({ id }) => `Pairing approved for user ${id} (notification sent via chat if possible)`,
+        console.warn,
+      ),
     },
-  },
-
-  /** Supported chat capabilities */
-  capabilities: {
-    chatTypes: ["group"],
-  } satisfies ChannelCapabilities,
-
-  /** Configuration schema for Twitch channel */
-  configSchema: buildChannelConfigSchema(TwitchConfigSchema),
-
-  /** Account configuration management */
-  config: {
-    /** List all configured account IDs */
-    listAccountIds: (cfg: OpenClawConfig): string[] => listAccountIds(cfg),
-
-    /** Resolve an account config by ID */
-    resolveAccount: (cfg: OpenClawConfig, accountId?: string | null): TwitchAccountConfig => {
-      const account = getAccountConfig(cfg, accountId ?? DEFAULT_ACCOUNT_ID);
-      if (!account) {
-        // Return a default/empty account if not configured
-        return {
-          username: "",
-          accessToken: "",
-          clientId: "",
-          enabled: false,
-        } as TwitchAccountConfig;
-      }
-      return account;
+    threading: {
+      matchesToolContextTarget: ({ target, toolContext }) => {
+        const channel = normalizeTwitchMessagingTarget(target);
+        return (
+          Boolean(channel) &&
+          [toolContext.currentChannelId, toolContext.currentMessagingTarget].some(
+            (current) => current != null && normalizeTwitchMessagingTarget(current) === channel,
+          )
+        );
+      },
     },
+    outbound: twitchOutbound,
+    base: {
+      id: "twitch",
+      meta: {
+        id: "twitch",
+        label: "Twitch",
+        selectionLabel: "Twitch (Chat)",
+        docsPath: "/channels/twitch",
+        blurb: "Twitch chat integration",
+        aliases: ["twitch-chat"],
+      },
+      setupContract: twitchSetupPlugin.setupContract,
+      setupWizard: twitchSetupPlugin.setupWizard,
+      reload: twitchSetupPlugin.reload,
+      capabilities: {
+        chatTypes: ["group"],
+      },
+      messaging: {
+        normalizeTarget: normalizeTwitchMessagingTarget,
+        targetResolver: {
+          looksLikeId: (input) => Boolean(normalizeTwitchMessagingTarget(input)),
+          hint: "<channel-name>",
+        },
+        inferTargetChatType: ({ to }) => (normalizeTwitchMessagingTarget(to) ? "group" : undefined),
+        resolveOutboundSessionRoute: ({ cfg, agentId, accountId, target }) => {
+          const channel = normalizeTwitchMessagingTarget(target);
+          if (!channel) {
+            return null;
+          }
+          return buildChannelOutboundSessionRoute({
+            cfg,
+            agentId,
+            channel: "twitch",
+            accountId,
+            recipientSessionExact: true,
+            peer: { kind: "group", id: channel },
+            chatType: "group",
+            from: `twitch:channel:${channel}`,
+            to: channel,
+          });
+        },
+      },
+      message: twitchMessageAdapter,
+      configSchema: buildChannelConfigSchema(TwitchConfigSchema),
+      config: {
+        ...twitchConfigAdapter,
+        describeAccount: (account: TwitchAccountConfig | undefined) =>
+          account
+            ? describeAccountSnapshot({
+                account,
+                configured: isAccountConfigured(account, account.accessToken),
+              })
+            : {
+                accountId: DEFAULT_ACCOUNT_ID,
+                enabled: false,
+                configured: false,
+              },
+      },
+      actions: {
+        describeMessageTool: () => ({ actions: ["send"] }),
+        supportsAction: ({ action }) => action === "send",
+        extractToolSend: ({ args }) => {
+          const to = readSendValue(args.to);
+          const message = readSendValue(args.message);
+          return to && message ? { to, message } : null;
+        },
+        // Core owns send execution so receipts, queue settlement, and mirrors agree.
+      },
+      resolver: {
+        resolveTargets: async ({ cfg, accountId, inputs, kind, runtime }) => {
+          const account = getAccountConfig(cfg, accountId ?? resolveDefaultTwitchAccountId(cfg));
+          if (!account) {
+            return inputs.map((input) => ({
+              input,
+              resolved: false,
+              note: "account not configured",
+            }));
+          }
 
-    /** Get the default account ID */
-    defaultAccountId: (): string => DEFAULT_ACCOUNT_ID,
+          const log: ChannelLogSink = {
+            info: (msg) => runtime.log(msg),
+            warn: (msg) => runtime.log(msg),
+            error: (msg) => runtime.error(msg),
+            debug: (msg) => runtime.log(msg),
+          };
+          return await resolveTwitchTargets(inputs, account, kind, log);
+        },
+      },
+      status: createComputedAccountStatusAdapter<ResolvedTwitchAccount>({
+        defaultRuntime: createDefaultChannelRuntimeState(DEFAULT_ACCOUNT_ID),
+        buildChannelSummary: ({ snapshot }) => buildPassiveProbedChannelStatusSummary(snapshot),
+        probeAccount: async ({ account, timeoutMs }) => {
+          let client: ChatClient | undefined;
+          try {
+            return await runChannelProbe(
+              undefined,
+              async () => {
+                if (!account.accessToken || !account.username) {
+                  return {
+                    ok: false,
+                    error: "missing credentials (accessToken, username)",
+                    username: account.username,
+                  };
+                }
 
-    /** Check if an account is configured */
-    isConfigured: (_account: unknown, cfg: OpenClawConfig): boolean => {
-      const account = getAccountConfig(cfg, DEFAULT_ACCOUNT_ID);
-      const tokenResolution = resolveTwitchToken(cfg, { accountId: DEFAULT_ACCOUNT_ID });
-      return account ? isAccountConfigured(account, tokenResolution.token) : false;
+                const rawToken = normalizeToken(account.accessToken.trim());
+                const authProvider = new StaticAuthProvider(account.clientId ?? "", rawToken);
+
+                const probeClient = new ChatClient({ authProvider });
+                client = probeClient;
+
+                const connectionPromise = new Promise<void>((resolve, reject) => {
+                  let settled = false;
+
+                  const cleanup = () => {
+                    if (settled) {
+                      return;
+                    }
+                    settled = true;
+                    authSuccessListener.unbind();
+                    disconnectListener.unbind();
+                    authFailListener.unbind();
+                  };
+
+                  const authSuccessListener = probeClient.onAuthenticationSuccess(() => {
+                    cleanup();
+                    resolve();
+                  });
+
+                  const disconnectListener = probeClient.onDisconnect((_manually, reason) => {
+                    cleanup();
+                    reject(reason || new Error("Disconnected"));
+                  });
+
+                  const authFailListener = probeClient.onAuthenticationFailure(() => {
+                    cleanup();
+                    reject(new Error("Authentication failed"));
+                  });
+                });
+
+                await raceWithTimeout(
+                  () => {
+                    probeClient.connect();
+                    return connectionPromise;
+                  },
+                  timeoutMs,
+                  () => {
+                    throw new Error(`timeout after ${timeoutMs}ms`);
+                  },
+                );
+
+                client.quit();
+                client = undefined;
+
+                return {
+                  ok: true,
+                  connected: true,
+                  username: account.username,
+                  channel: account.channel,
+                };
+              },
+              (error) => ({
+                ok: false,
+                error: formatErrorMessage(error),
+                username: account.username,
+                channel: account.channel,
+              }),
+            );
+          } finally {
+            if (client) {
+              try {
+                client.quit();
+              } catch {
+                // Ignore cleanup errors
+              }
+            }
+          }
+        },
+        collectStatusIssues: (accounts) => {
+          const issues: ChannelStatusIssue[] = [];
+
+          for (const entry of accounts) {
+            const accountId = entry.accountId;
+
+            if (!accountId) {
+              continue;
+            }
+
+            const addIssue = (kind: ChannelStatusIssue["kind"], message: string, fix: string) =>
+              issues.push({ channel: "twitch", accountId, kind, message, fix });
+
+            if (!entry.configured) {
+              addIssue(
+                "config",
+                "Twitch account is not properly configured",
+                "Add required fields: username, accessToken, and clientId to your account configuration",
+              );
+              continue;
+            }
+
+            if (entry.enabled === false) {
+              addIssue(
+                "config",
+                "Twitch account is disabled",
+                "Set enabled: true in your account configuration to enable this account",
+              );
+              continue;
+            }
+
+            if (entry.lastError) {
+              addIssue(
+                "runtime",
+                `Last error: ${entry.lastError}`,
+                "Check your token validity and network connection. Check that the bot has the required OAuth scopes.",
+              );
+            }
+
+            if (
+              !entry.running &&
+              !entry.lastStartAt &&
+              !entry.lastInboundAt &&
+              !entry.lastOutboundAt
+            ) {
+              addIssue(
+                "runtime",
+                "Account has never connected successfully",
+                "Start the Twitch gateway to begin receiving messages. Check logs for connection errors.",
+              );
+            }
+
+            if (entry.running && entry.lastStartAt) {
+              const uptime = Date.now() - entry.lastStartAt;
+              const daysSinceStart = uptime / (1000 * 60 * 60 * 24);
+              if (daysSinceStart > 7) {
+                addIssue(
+                  "runtime",
+                  `Connection has been running for ${Math.floor(daysSinceStart)} days`,
+                  "Consider restarting the connection periodically to refresh the connection. Twitch tokens may expire after long periods.",
+                );
+              }
+            }
+          }
+
+          return issues;
+        },
+        resolveAccountSnapshot: ({ account, cfg }) => {
+          const { configured } = resolveTwitchAccountContext(cfg, account.accountId);
+          return {
+            accountId: account.accountId,
+            enabled: account.enabled !== false,
+            configured,
+          };
+        },
+      }),
+      gateway: {
+        startAccount: async (ctx): Promise<void> => {
+          const account = ctx.account;
+          const accountId = ctx.accountId;
+          // SAFETY: Gateway startup supplies the full registered runtime behind its context-only public type.
+          const channelRuntime = ctx.channelRuntime as PluginRuntime["channel"] | undefined;
+          if (!channelRuntime?.inbound?.buildContext) {
+            throw new Error("Twitch requires its registered channel runtime context builder");
+          }
+          const statusSink = createAccountStatusSink({
+            accountId,
+            setStatus: ctx.setStatus,
+          });
+
+          statusSink({
+            running: true,
+            lastStartAt: Date.now(),
+            lastError: null,
+            lifecycle: "starting",
+          });
+
+          ctx.log?.info(`Starting Twitch connection for ${account.username}`);
+
+          // Keep startAccount pending until abort fires; otherwise the channel
+          // supervisor reads the settled task as `channel exited without an
+          // error` and triggers a restart loop.
+          try {
+            await runPassiveAccountLifecycle({
+              abortSignal: ctx.abortSignal,
+              start: async () => {
+                // Lazy import: the monitor pulls the reply pipeline; avoid ESM init cycles.
+                const { monitorTwitchProvider } = await import("./monitor.js");
+                return monitorTwitchProvider({
+                  account,
+                  accountId,
+                  channelRuntime,
+                  config: ctx.cfg,
+                  runtime: ctx.runtime,
+                  abortSignal: ctx.abortSignal,
+                  statusSink,
+                });
+              },
+              stop: async (monitor) => {
+                await monitor.stop();
+              },
+            });
+          } catch (error) {
+            ctx.setStatus?.({
+              accountId,
+              running: false,
+              lastStopAt: Date.now(),
+            });
+            throw error;
+          }
+        },
+        stopAccount: async (ctx): Promise<void> => {
+          const account = ctx.account;
+          const accountId = ctx.accountId;
+
+          await removeClientManager(accountId);
+
+          ctx.setStatus?.({
+            accountId,
+            running: false,
+            lastStopAt: Date.now(),
+          });
+
+          ctx.log?.info(`Stopped Twitch connection for ${account.username}`);
+        },
+      },
     },
-
-    /** Check if an account is enabled */
-    isEnabled: (account: TwitchAccountConfig | undefined): boolean => account?.enabled !== false,
-
-    /** Describe account status */
-    describeAccount: (account: TwitchAccountConfig | undefined) => {
-      return {
-        accountId: DEFAULT_ACCOUNT_ID,
-        enabled: account?.enabled !== false,
-        configured: account ? isAccountConfigured(account, account?.accessToken) : false,
-      };
-    },
-  },
-
-  /** Outbound message adapter */
-  outbound: twitchOutbound,
-
-  /** Message actions adapter */
-  actions: twitchMessageActions,
-
-  /** Resolver adapter for username -> user ID resolution */
-  resolver: {
-    resolveTargets: async ({
-      cfg,
-      accountId,
-      inputs,
-      kind,
-      runtime,
-    }: {
-      cfg: OpenClawConfig;
-      accountId?: string | null;
-      inputs: string[];
-      kind: ChannelResolveKind;
-      runtime: import("../../../src/runtime.js").RuntimeEnv;
-    }): Promise<ChannelResolveResult[]> => {
-      const account = getAccountConfig(cfg, accountId ?? DEFAULT_ACCOUNT_ID);
-
-      if (!account) {
-        return inputs.map((input) => ({
-          input,
-          resolved: false,
-          note: "account not configured",
-        }));
-      }
-
-      // Adapt RuntimeEnv.log to ChannelLogSink
-      const log: ChannelLogSink = {
-        info: (msg) => runtime.log(msg),
-        warn: (msg) => runtime.log(msg),
-        error: (msg) => runtime.error(msg),
-        debug: (msg) => runtime.log(msg),
-      };
-      return await resolveTwitchTargets(inputs, account, kind, log);
-    },
-  },
-
-  /** Status monitoring adapter */
-  status: {
-    /** Default runtime state */
-    defaultRuntime: {
-      accountId: DEFAULT_ACCOUNT_ID,
-      running: false,
-      lastStartAt: null,
-      lastStopAt: null,
-      lastError: null,
-    },
-
-    /** Build channel summary from snapshot */
-    buildChannelSummary: ({ snapshot }: { snapshot: ChannelAccountSnapshot }) => ({
-      configured: snapshot.configured ?? false,
-      running: snapshot.running ?? false,
-      lastStartAt: snapshot.lastStartAt ?? null,
-      lastStopAt: snapshot.lastStopAt ?? null,
-      lastError: snapshot.lastError ?? null,
-      probe: snapshot.probe,
-      lastProbeAt: snapshot.lastProbeAt ?? null,
-    }),
-
-    /** Probe account connection */
-    probeAccount: async ({
-      account,
-      timeoutMs,
-    }: {
-      account: TwitchAccountConfig;
-      timeoutMs: number;
-    }): Promise<unknown> => {
-      return await probeTwitch(account, timeoutMs);
-    },
-
-    /** Build account snapshot with current status */
-    buildAccountSnapshot: ({
-      account,
-      cfg,
-      runtime,
-      probe,
-    }: {
-      account: TwitchAccountConfig;
-      cfg: OpenClawConfig;
-      runtime?: ChannelAccountSnapshot;
-      probe?: unknown;
-    }): ChannelAccountSnapshot => {
-      const twitch = (cfg as Record<string, unknown>).channels as
-        | Record<string, unknown>
-        | undefined;
-      const twitchCfg = twitch?.twitch as Record<string, unknown> | undefined;
-      const accountMap = (twitchCfg?.accounts as Record<string, unknown> | undefined) ?? {};
-      const resolvedAccountId =
-        Object.entries(accountMap).find(([, value]) => value === account)?.[0] ??
-        DEFAULT_ACCOUNT_ID;
-      const tokenResolution = resolveTwitchToken(cfg, { accountId: resolvedAccountId });
-      return {
-        accountId: resolvedAccountId,
-        enabled: account?.enabled !== false,
-        configured: isAccountConfigured(account, tokenResolution.token),
-        running: runtime?.running ?? false,
-        lastStartAt: runtime?.lastStartAt ?? null,
-        lastStopAt: runtime?.lastStopAt ?? null,
-        lastError: runtime?.lastError ?? null,
-        probe,
-      };
-    },
-
-    /** Collect status issues for all accounts */
-    collectStatusIssues: collectTwitchStatusIssues,
-  },
-
-  /** Gateway adapter for connection lifecycle */
-  gateway: {
-    /** Start an account connection */
-    startAccount: async (ctx): Promise<void> => {
-      const account = ctx.account;
-      const accountId = ctx.accountId;
-
-      ctx.setStatus?.({
-        accountId,
-        running: true,
-        lastStartAt: Date.now(),
-        lastError: null,
-      });
-
-      ctx.log?.info(`Starting Twitch connection for ${account.username}`);
-
-      // Lazy import: the monitor pulls the reply pipeline; avoid ESM init cycles.
-      const { monitorTwitchProvider } = await import("./monitor.js");
-      await monitorTwitchProvider({
-        account,
-        accountId,
-        config: ctx.cfg,
-        runtime: ctx.runtime,
-        abortSignal: ctx.abortSignal,
-      });
-    },
-
-    /** Stop an account connection */
-    stopAccount: async (ctx): Promise<void> => {
-      const account = ctx.account;
-      const accountId = ctx.accountId;
-
-      // Disconnect and remove client manager from registry
-      await removeClientManager(accountId);
-
-      ctx.setStatus?.({
-        accountId,
-        running: false,
-        lastStopAt: Date.now(),
-      });
-
-      ctx.log?.info(`Stopped Twitch connection for ${account.username}`);
-    },
-  },
-};
+  });

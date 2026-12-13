@@ -1,14 +1,64 @@
-import process from "node:process";
+import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { installProcessFailureListener } from "../cli/failure-context.js";
+import { exitAfterSignalExitBarriers } from "../cli/signal-exit-barrier.js";
+import { restoreRuntimeTerminalState } from "../runtime.js";
+import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import { registerListener } from "../shared/listeners.js";
+import { isAbortError } from "./abort-signal.js";
+import { collectNestedErrorCandidates, extractErrorCodeOrErrno } from "./error-graph-internal.js";
 import {
-  collectErrorGraphCandidates,
   extractErrorCode,
+  formatErrorStackWithMessage,
   formatUncaughtError,
+  readErrorCause,
   readErrorName,
 } from "./errors.js";
+import { runFatalErrorHooks } from "./fatal-error-hooks.js";
+import { isTransientNetworkError } from "./retryable-network-errors.js";
 
-type UnhandledRejectionHandler = (reason: unknown) => boolean;
+export { isTransientNetworkError } from "./retryable-network-errors.js";
 
-const handlers = new Set<UnhandledRejectionHandler>();
+type ErrorHandler = (error: unknown) => boolean;
+
+// Plugins resolve `openclaw/plugin-sdk/runtime` through their own staged
+// `node_modules`, which loads a separate copy of this module. To keep registry
+// state shared across instances, anchor the handlers Set on globalThis.
+const HANDLERS_GLOBAL_KEY = Symbol.for("openclaw.unhandledRejection.handlers");
+const EXCEPTION_HANDLERS_GLOBAL_KEY = Symbol.for("openclaw.uncaughtException.handlers");
+function createErrorHandlerRegistry(globalKey: symbol, failureMessage: string) {
+  const handlers = resolveGlobalSingleton(globalKey, () => new Set<ErrorHandler>());
+  return {
+    register(handler: ErrorHandler): () => void {
+      return registerListener(handlers, handler);
+    },
+    isHandled(error: unknown): boolean {
+      for (const handler of handlers) {
+        try {
+          if (handler(error)) {
+            return true;
+          }
+        } catch (err) {
+          console.error(
+            failureMessage,
+            err instanceof Error ? formatErrorStackWithMessage(err) : err,
+          );
+        }
+      }
+      return false;
+    },
+  };
+}
+
+const rejectionRegistry = createErrorHandlerRegistry(
+  HANDLERS_GLOBAL_KEY,
+  "[openclaw] Unhandled rejection handler failed:",
+);
+const exceptionRegistry = createErrorHandlerRegistry(
+  EXCEPTION_HANDLERS_GLOBAL_KEY,
+  "[openclaw] Uncaught exception handler failed:",
+);
 
 const FATAL_ERROR_CODES = new Set([
   "ERR_OUT_OF_MEMORY",
@@ -18,238 +68,259 @@ const FATAL_ERROR_CODES = new Set([
   "ERR_WORKER_INITIALIZATION_FAILED",
 ]);
 
-const CONFIG_ERROR_CODES = new Set(["INVALID_CONFIG", "MISSING_API_KEY", "MISSING_CREDENTIALS"]);
+const INVALID_CONFIG_ERROR_CODE = "INVALID_CONFIG";
+const CONFIG_ERROR_CODES = new Set([
+  INVALID_CONFIG_ERROR_CODE,
+  "MISSING_API_KEY",
+  "MISSING_CREDENTIALS",
+]);
+const EXIT_CONFIG_ERROR = 78;
 
-// Network error codes that indicate transient failures (shouldn't crash the gateway)
-const TRANSIENT_NETWORK_CODES = new Set([
-  "ECONNRESET",
+const TRANSIENT_SQLITE_CODES = new Set([
+  "SQLITE_BUSY",
+  "SQLITE_CANTOPEN",
+  "SQLITE_IOERR",
+  "SQLITE_LOCKED",
+]);
+
+const TRANSIENT_SQLITE_ERRCODES = new Set([5, 6, 10, 14]);
+
+const BENIGN_UNCAUGHT_EXCEPTION_CODES = new Set(["EPIPE", "EIO"]);
+const BENIGN_UNCAUGHT_EXCEPTION_NETWORK_CODES = new Set([
   "ECONNREFUSED",
-  "ENOTFOUND",
-  "ETIMEDOUT",
-  "ESOCKETTIMEDOUT",
-  "ECONNABORTED",
-  "EPIPE",
+  "ENETDOWN",
   "EHOSTUNREACH",
   "ENETUNREACH",
+  "EADDRNOTAVAIL",
   "EAI_AGAIN",
+  "ENOTFOUND",
+  "ETIMEDOUT",
   "UND_ERR_CONNECT_TIMEOUT",
   "UND_ERR_DNS_RESOLVE_FAILED",
   "UND_ERR_CONNECT",
-  "UND_ERR_SOCKET",
-  "UND_ERR_HEADERS_TIMEOUT",
-  "UND_ERR_BODY_TIMEOUT",
-  "EPROTO",
-  "ERR_SSL_WRONG_VERSION_NUMBER",
-  "ERR_SSL_PROTOCOL_RETURNED_AN_ERROR",
+  "ERR_HTTP2_INVALID_SESSION",
 ]);
 
-const TRANSIENT_NETWORK_ERROR_NAMES = new Set([
-  "AbortError",
-  "ConnectTimeoutError",
-  "HeadersTimeoutError",
-  "BodyTimeoutError",
-  "TimeoutError",
-]);
+const BENIGN_UNCAUGHT_EXCEPTION_NETWORK_MESSAGE_CODE_RE =
+  /\b(ECONNREFUSED|ENETDOWN|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL|EAI_AGAIN|ENOTFOUND|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_DNS_RESOLVE_FAILED|UND_ERR_CONNECT|ERR_HTTP2_INVALID_SESSION)\b/i;
+const WS_PRE_HANDSHAKE_CLOSE_MESSAGE = "websocket was closed before the connection was established";
+const UNDICI_TERMINATED_TYPE_ERROR_MESSAGE = "terminated";
 
-const TRANSIENT_NETWORK_MESSAGE_CODE_RE =
-  /\b(ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNABORTED|EPIPE|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPROTO|UND_ERR_CONNECT_TIMEOUT|UND_ERR_DNS_RESOLVE_FAILED|UND_ERR_CONNECT|UND_ERR_SOCKET|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)\b/i;
+const TRANSIENT_SQLITE_MESSAGE_CODE_RE =
+  /\b(SQLITE_BUSY|SQLITE_CANTOPEN|SQLITE_IOERR|SQLITE_LOCKED)\b/i;
 
-const TRANSIENT_NETWORK_MESSAGE_SNIPPETS = [
-  "getaddrinfo",
-  "socket hang up",
-  "client network socket disconnected before secure tls connection was established",
-  "network error",
-  "network is unreachable",
-  "temporary failure in name resolution",
-  "tlsv1 alert",
-  "ssl routines",
-  "packet length too long",
-  "write eproto",
+const TRANSIENT_SQLITE_MESSAGE_SNIPPETS = [
+  "unable to open database file",
+  "database is locked",
+  "database table is locked",
+  "disk i/o error",
 ];
 
-function isWrappedFetchFailedMessage(message: string): boolean {
-  if (message === "fetch failed") {
-    return true;
+function hasSqliteSignal(err: unknown): err is Record<string, unknown> {
+  const record = asOptionalObjectRecord(err);
+  if (!record) {
+    return false;
   }
-
-  // Keep wrapped variants (for example "...: fetch failed") while avoiding broad
-  // matches like "Web fetch failed (404): ..." that are not transport failures.
-  return /:\s*fetch failed$/.test(message);
-}
-
-function getErrorCause(err: unknown): unknown {
-  if (!err || typeof err !== "object") {
-    return undefined;
-  }
-  return (err as { cause?: unknown }).cause;
-}
-
-function extractErrorCodeOrErrno(err: unknown): string | undefined {
-  const code = extractErrorCode(err);
-  if (code) {
-    return code.trim().toUpperCase();
-  }
-  if (!err || typeof err !== "object") {
-    return undefined;
-  }
-  const errno = (err as { errno?: unknown }).errno;
-  if (typeof errno === "string" && errno.trim()) {
-    return errno.trim().toUpperCase();
-  }
-  if (typeof errno === "number" && Number.isFinite(errno)) {
-    return String(errno);
-  }
-  return undefined;
+  const code = extractErrorCode(err)?.trim().toUpperCase();
+  return (
+    code === "ERR_SQLITE_ERROR" ||
+    code?.startsWith("SQLITE_") === true ||
+    normalizeLowercaseStringOrEmpty(readErrorName(err)).includes("sqlite") ||
+    normalizeLowercaseStringOrEmpty(record.message).includes("sqlite")
+  );
 }
 
 function extractErrorCodeWithCause(err: unknown): string | undefined {
-  const direct = extractErrorCode(err);
-  if (direct) {
-    return direct;
-  }
-  return extractErrorCode(getErrorCause(err));
+  return extractErrorCode(err) || extractErrorCode(readErrorCause(err));
 }
 
-/**
- * Checks if an error is an AbortError.
- * These are typically intentional cancellations (e.g., during shutdown) and shouldn't crash.
- */
-export function isAbortError(err: unknown): boolean {
-  if (!err || typeof err !== "object") {
-    return false;
-  }
-  const name = "name" in err ? String(err.name) : "";
-  if (name === "AbortError") {
-    return true;
-  }
-  // Check for "This operation was aborted" message from Node's undici
-  const message = "message" in err && typeof err.message === "string" ? err.message : "";
-  if (message === "This operation was aborted") {
-    return true;
-  }
-  return false;
-}
-
-function isFatalError(err: unknown): boolean {
-  const code = extractErrorCodeWithCause(err);
-  return code !== undefined && FATAL_ERROR_CODES.has(code);
-}
-
-function isConfigError(err: unknown): boolean {
-  const code = extractErrorCodeWithCause(err);
-  return code !== undefined && CONFIG_ERROR_CODES.has(code);
-}
-
-/**
- * Checks if an error is a transient network error that shouldn't crash the gateway.
- * These are typically temporary connectivity issues that will resolve on their own.
- */
-export function isTransientNetworkError(err: unknown): boolean {
+export function isTransientSqliteError(err: unknown): boolean {
   if (!err) {
     return false;
   }
-  for (const candidate of collectErrorGraphCandidates(err, (current) => {
-    const nested: Array<unknown> = [
-      current.cause,
-      current.reason,
-      current.original,
-      current.error,
-      current.data,
-    ];
-    if (Array.isArray(current.errors)) {
-      nested.push(...current.errors);
-    }
-    return nested;
-  })) {
+
+  for (const candidate of collectNestedErrorCandidates(err)) {
     const code = extractErrorCodeOrErrno(candidate);
-    if (code && TRANSIENT_NETWORK_CODES.has(code)) {
+    if (code && TRANSIENT_SQLITE_CODES.has(code)) {
       return true;
     }
 
-    const name = readErrorName(candidate);
-    if (name && TRANSIENT_NETWORK_ERROR_NAMES.has(name)) {
-      return true;
-    }
-
-    if (!candidate || typeof candidate !== "object") {
+    if (!hasSqliteSignal(candidate)) {
       continue;
     }
-    const rawMessage = (candidate as { message?: unknown }).message;
-    const message = typeof rawMessage === "string" ? rawMessage.toLowerCase().trim() : "";
-    if (!message) {
-      continue;
-    }
-    if (TRANSIENT_NETWORK_MESSAGE_CODE_RE.test(message)) {
+
+    const value = candidate.errcode;
+    const sqliteErrcode = asFiniteNumber(
+      typeof value === "string" && value.trim() ? Number(value) : value,
+    );
+    if (sqliteErrcode !== undefined && TRANSIENT_SQLITE_ERRCODES.has(sqliteErrcode)) {
       return true;
     }
-    if (isWrappedFetchFailedMessage(message)) {
-      return true;
-    }
-    if (TRANSIENT_NETWORK_MESSAGE_SNIPPETS.some((snippet) => message.includes(snippet))) {
-      return true;
-    }
-  }
 
-  return false;
-}
-
-export function registerUnhandledRejectionHandler(handler: UnhandledRejectionHandler): () => void {
-  handlers.add(handler);
-  return () => {
-    handlers.delete(handler);
-  };
-}
-
-export function isUnhandledRejectionHandled(reason: unknown): boolean {
-  for (const handler of handlers) {
-    try {
-      if (handler(reason)) {
+    const messageParts = [candidate.message, candidate.errstr];
+    for (const rawMessage of messageParts) {
+      const message = normalizeLowercaseStringOrEmpty(rawMessage);
+      if (TRANSIENT_SQLITE_MESSAGE_CODE_RE.test(message)) {
         return true;
       }
-    } catch (err) {
-      console.error(
-        "[openclaw] Unhandled rejection handler failed:",
-        err instanceof Error ? (err.stack ?? err.message) : err,
-      );
+      if (TRANSIENT_SQLITE_MESSAGE_SNIPPETS.some((snippet) => message.includes(snippet))) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/** Requires watcher evidence so ordinary ENOSPC storage failures remain fatal. */
+function isTransientFileWatchError(err: unknown): boolean {
+  if (!err) {
+    return false;
+  }
+
+  const hasFileWatchSignal = (message: string) =>
+    message.includes("inotify") ||
+    message.includes("watcher") ||
+    message.includes("watch limit") ||
+    message.includes("max watches");
+  const hasFileWatchExhaustionSignal = (message: string) =>
+    message.includes("inotify watches") ||
+    message.includes("inotify watch") ||
+    message.includes("system limit for number of file watchers") ||
+    message.includes("watch limit") ||
+    message.includes("max watches");
+
+  for (const candidate of collectNestedErrorCandidates(err)) {
+    const record = asOptionalObjectRecord(candidate);
+    if (!record) {
+      continue;
+    }
+
+    const code = extractErrorCodeOrErrno(candidate);
+    const message = normalizeLowercaseStringOrEmpty(record.message);
+
+    // ENOSPC requires both the code AND a watch/inotify message indicator
+    // to avoid misclassifying general disk-full errors as transient watcher errors.
+    if (code === "ENOSPC") {
+      if (hasFileWatchSignal(message)) {
+        return true;
+      }
+      continue;
+    }
+
+    // Without an ENOSPC code, only classify explicit watcher resource exhaustion.
+    // Generic "file watcher failed" labels can wrap permission/config/runtime failures.
+    if (
+      (message.includes("no space left on device") && hasFileWatchSignal(message)) ||
+      hasFileWatchExhaustionSignal(message)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function isTransientUnhandledRejectionError(err: unknown): boolean {
+  return (
+    isTransientNetworkError(err) || isTransientSqliteError(err) || isTransientFileWatchError(err)
+  );
+}
+
+export function isBenignUncaughtExceptionError(err: unknown): boolean {
+  for (const candidate of collectNestedErrorCandidates(err)) {
+    // Undici emits this bare TypeError when a response body aborts after request start.
+    // Keep the shape exact so unrelated "terminated" errors still take the fatal path.
+    if (
+      candidate instanceof TypeError &&
+      normalizeLowercaseStringOrEmpty(candidate.message) === UNDICI_TERMINATED_TYPE_ERROR_MESSAGE
+    ) {
+      return true;
+    }
+
+    const code = extractErrorCodeOrErrno(candidate);
+    if (
+      code &&
+      (BENIGN_UNCAUGHT_EXCEPTION_NETWORK_CODES.has(code) ||
+        BENIGN_UNCAUGHT_EXCEPTION_CODES.has(code))
+    ) {
+      return true;
+    }
+    const message = normalizeLowercaseStringOrEmpty(asOptionalObjectRecord(candidate)?.message);
+    // `ws` emits this exact Error when close()/terminate() aborts a CONNECTING socket.
+    // Keep exact matching so arbitrary WebSocket errors still take the fatal path.
+    if (
+      BENIGN_UNCAUGHT_EXCEPTION_NETWORK_MESSAGE_CODE_RE.test(message) ||
+      message === WS_PRE_HANDSHAKE_CLOSE_MESSAGE
+    ) {
+      return true;
     }
   }
   return false;
+}
+
+export function registerUnhandledRejectionHandler(handler: ErrorHandler): () => void {
+  return rejectionRegistry.register(handler);
+}
+
+export function registerUncaughtExceptionHandler(handler: ErrorHandler): () => void {
+  return exceptionRegistry.register(handler);
+}
+
+export function isUncaughtExceptionHandled(error: unknown): boolean {
+  return exceptionRegistry.isHandled(error);
+}
+
+const exitWithTerminalRestore = (
+  reason: string,
+  error: unknown,
+  hookReason: string,
+  exitCode = 1,
+) => {
+  for (const message of runFatalErrorHooks({ reason: hookReason, error })) {
+    console.error("[openclaw]", message);
+  }
+  restoreRuntimeTerminalState(reason, { resumeStdinIfPaused: false });
+  exitAfterSignalExitBarriers(exitCode, reason);
+};
+
+function handleUnhandledRejection(reason: unknown): void {
+  if (rejectionRegistry.isHandled(reason)) {
+    return;
+  }
+
+  // Cancellation during shutdown is expected.
+  if (isAbortError(reason)) {
+    console.warn("[openclaw] Suppressed AbortError:", formatUncaughtError(reason));
+    return;
+  }
+
+  const code = extractErrorCodeWithCause(reason);
+  if (code !== undefined && FATAL_ERROR_CODES.has(code)) {
+    console.error("[openclaw] FATAL unhandled rejection:", formatUncaughtError(reason));
+    exitWithTerminalRestore("fatal unhandled rejection", reason, "fatal_unhandled_rejection");
+    return;
+  }
+
+  if (code !== undefined && CONFIG_ERROR_CODES.has(code)) {
+    console.error("[openclaw] CONFIGURATION ERROR - requires fix:", formatUncaughtError(reason));
+    const exitCode = code === INVALID_CONFIG_ERROR_CODE ? EXIT_CONFIG_ERROR : 1;
+    exitWithTerminalRestore("configuration error", reason, "configuration_error", exitCode);
+    return;
+  }
+
+  if (isTransientUnhandledRejectionError(reason)) {
+    console.warn(
+      "[openclaw] Non-fatal unhandled rejection (continuing):",
+      formatUncaughtError(reason),
+    );
+    return;
+  }
+
+  console.error("[openclaw] Unhandled promise rejection:", formatUncaughtError(reason));
+  exitWithTerminalRestore("unhandled rejection", reason, "unhandled_rejection");
 }
 
 export function installUnhandledRejectionHandler(): void {
-  process.on("unhandledRejection", (reason, _promise) => {
-    if (isUnhandledRejectionHandled(reason)) {
-      return;
-    }
-
-    // AbortError is typically an intentional cancellation (e.g., during shutdown)
-    // Log it but don't crash - these are expected during graceful shutdown
-    if (isAbortError(reason)) {
-      console.warn("[openclaw] Suppressed AbortError:", formatUncaughtError(reason));
-      return;
-    }
-
-    if (isFatalError(reason)) {
-      console.error("[openclaw] FATAL unhandled rejection:", formatUncaughtError(reason));
-      process.exit(1);
-      return;
-    }
-
-    if (isConfigError(reason)) {
-      console.error("[openclaw] CONFIGURATION ERROR - requires fix:", formatUncaughtError(reason));
-      process.exit(1);
-      return;
-    }
-
-    if (isTransientNetworkError(reason)) {
-      console.warn(
-        "[openclaw] Non-fatal unhandled rejection (continuing):",
-        formatUncaughtError(reason),
-      );
-      return;
-    }
-
-    console.error("[openclaw] Unhandled promise rejection:", formatUncaughtError(reason));
-    process.exit(1);
-  });
+  installProcessFailureListener("unhandledRejection", handleUnhandledRejection);
 }

@@ -1,77 +1,142 @@
-import { filterToolsByPolicy } from "./pi-tools.policy.js";
-import type { AnyAgentTool } from "./pi-tools.types.js";
+import { rememberBoundedKey } from "../infra/dedupe.js";
+/**
+ * Applies layered tool policy in runtime resolution order. Policy diagnostics
+ * stay tied to the layer that introduced them, while plugin groups are
+ * expanded only after unknown core/plugin entries are classified.
+ */
+import { isFrozenTemplateToolAllowPolicy } from "../templates/tool-policy-runtime.js";
+import type { AnyAgentTool } from "./agent-tools.types.js";
+import { CORE_TOOL_GROUPS, isKnownCoreToolId, isRunGrantedCoreToolId } from "./core-tool-facts.js";
+import { filterToolsByPolicy } from "./tool-operation-policy.js";
+import { auditToolPolicyFilter } from "./tool-policy-audit.js";
 import {
+  analyzeAllowlistByToolType,
   buildPluginToolGroups,
   expandPolicyWithPluginGroups,
-  normalizeToolName,
-  stripPluginOnlyAllowlist,
+  normalizeToolPolicyName,
+  type DeclaredToolAllowlistContext,
   type ToolPolicyLike,
 } from "./tool-policy.js";
+
+const MAX_TOOL_POLICY_WARNING_CACHE = 256;
+const seenToolPolicyWarnings = new Set<string>();
+
+/** Provenance travels with the decision; consumers never infer it from log labels. */
+type ToolPolicySource = {
+  kind: "profile" | "config" | "session" | "runtime";
+  path?: string;
+  profile?: string;
+  alsoAllowPath?: string;
+};
+
+export type ConfiguredToolPolicySources = Partial<
+  Record<
+    "profile" | "providerProfile" | "global" | "globalProvider" | "agent" | "agentProvider",
+    ToolPolicySource
+  >
+>;
+
+// Built-in groups stay core entries even when the inspected subset lacks every
+// member, such as the bundle-tool pass that runs after core tools are validated.
+function isKnownCoreToolPolicyEntry(entry: string): boolean {
+  return isKnownCoreToolId(entry) || Object.hasOwn(CORE_TOOL_GROUPS, entry);
+}
 
 export type ToolPolicyPipelineStep = {
   policy: ToolPolicyLike | undefined;
   label: string;
+  source?: ToolPolicySource;
   stripPluginOnlyAllowlist?: boolean;
+  suppressUnavailableCoreToolWarning?: boolean;
+  suppressUnavailableCoreToolWarningAllowlist?: string[];
+  unavailableCoreToolReason?: string;
 };
 
+/** One policy application, exposed for diagnostics that need exclusion provenance. */
+export type ToolPolicyFilterEvent<TTool extends { name: string } = AnyAgentTool> = {
+  step: ToolPolicyPipelineStep;
+  policy: ToolPolicyLike;
+  before: readonly TTool[];
+  after: readonly TTool[];
+};
+
+/** Builds the default profile, provider, agent, group, and sender policy layers. */
 export function buildDefaultToolPolicyPipelineSteps(params: {
   profilePolicy?: ToolPolicyLike;
   profile?: string;
+  profileUnavailableCoreWarningAllowlist?: string[];
   providerProfilePolicy?: ToolPolicyLike;
   providerProfile?: string;
+  providerProfileUnavailableCoreWarningAllowlist?: string[];
   globalPolicy?: ToolPolicyLike;
   globalProviderPolicy?: ToolPolicyLike;
   agentPolicy?: ToolPolicyLike;
   agentProviderPolicy?: ToolPolicyLike;
   groupPolicy?: ToolPolicyLike;
+  senderPolicy?: ToolPolicyLike;
   agentId?: string;
+  sources?: ConfiguredToolPolicySources;
+  unavailableCoreToolReason?: string;
 }): ToolPolicyPipelineStep[] {
   const agentId = params.agentId?.trim();
   const profile = params.profile?.trim();
   const providerProfile = params.providerProfile?.trim();
-  return [
+  const unavailableCoreToolReason = params.unavailableCoreToolReason?.trim();
+  const steps: ToolPolicyPipelineStep[] = [
     {
       policy: params.profilePolicy,
+      source: params.sources?.profile,
       label: profile ? `tools.profile (${profile})` : "tools.profile",
-      stripPluginOnlyAllowlist: true,
+      suppressUnavailableCoreToolWarningAllowlist: params.profileUnavailableCoreWarningAllowlist,
     },
     {
       policy: params.providerProfilePolicy,
+      source: params.sources?.providerProfile,
       label: providerProfile
         ? `tools.byProvider.profile (${providerProfile})`
         : "tools.byProvider.profile",
-      stripPluginOnlyAllowlist: true,
+      suppressUnavailableCoreToolWarningAllowlist:
+        params.providerProfileUnavailableCoreWarningAllowlist,
     },
-    { policy: params.globalPolicy, label: "tools.allow", stripPluginOnlyAllowlist: true },
-    {
-      policy: params.globalProviderPolicy,
-      label: "tools.byProvider.allow",
-      stripPluginOnlyAllowlist: true,
-    },
-    {
-      policy: params.agentPolicy,
-      label: agentId ? `agents.${agentId}.tools.allow` : "agent tools.allow",
-      stripPluginOnlyAllowlist: true,
-    },
-    {
-      policy: params.agentProviderPolicy,
-      label: agentId ? `agents.${agentId}.tools.byProvider.allow` : "agent tools.byProvider.allow",
-      stripPluginOnlyAllowlist: true,
-    },
-    { policy: params.groupPolicy, label: "group tools.allow", stripPluginOnlyAllowlist: true },
+    ...(
+      [
+        [params.globalPolicy, params.sources?.global, "tools.allow"],
+        [params.globalProviderPolicy, params.sources?.globalProvider, "tools.byProvider.allow"],
+        [
+          params.agentPolicy,
+          params.sources?.agent,
+          agentId ? `agents.${agentId}.tools.allow` : "agent tools.allow",
+        ],
+        [
+          params.agentProviderPolicy,
+          params.sources?.agentProvider,
+          agentId ? `agents.${agentId}.tools.byProvider.allow` : "agent tools.byProvider.allow",
+        ],
+        [params.groupPolicy, { kind: "session" }, "group tools.allow"],
+        [params.senderPolicy, { kind: "session" }, "tools.toolsBySender"],
+      ] as const
+    ).map(([policy, source, label]) => ({ policy, source, label })),
   ];
+  for (const step of steps) {
+    step.stripPluginOnlyAllowlist = true;
+    step.unavailableCoreToolReason = unavailableCoreToolReason;
+  }
+  return steps;
 }
 
-export function applyToolPolicyPipeline(params: {
-  tools: AnyAgentTool[];
-  toolMeta: (tool: AnyAgentTool) => { pluginId: string } | undefined;
+/** Applies configured policy layers to a tool list and emits deduped warnings/audit events. */
+export function applyToolPolicyPipeline<TTool extends { name: string }>(params: {
+  tools: TTool[];
+  toolMeta: (tool: TTool) => { pluginId: string; ownerUnverified?: boolean } | undefined;
   warn: (message: string) => void;
   steps: ToolPolicyPipelineStep[];
-}): AnyAgentTool[] {
+  declaredToolAllowlist?: DeclaredToolAllowlistContext;
+  onFilter?: (event: ToolPolicyFilterEvent<TTool>) => void;
+}): TTool[] {
   const coreToolNames = new Set(
     params.tools
       .filter((tool) => !params.toolMeta(tool))
-      .map((tool) => normalizeToolName(tool.name))
+      .map((tool) => normalizeToolPolicyName(tool.name))
       .filter(Boolean),
   );
 
@@ -86,23 +151,77 @@ export function applyToolPolicyPipeline(params: {
       continue;
     }
 
-    let policy: ToolPolicyLike | undefined = step.policy;
+    const policy = step.policy;
+    const frozenAllow = isFrozenTemplateToolAllowPolicy(policy);
     if (step.stripPluginOnlyAllowlist) {
-      const resolved = stripPluginOnlyAllowlist(policy, pluginGroups, coreToolNames);
+      // Plugin-only allowlists are valid for deferred tools; warn only for entries that cannot match.
+      // Read declarations per layer because callbacks can update the next layer.
+      const resolved = analyzeAllowlistByToolType(
+        policy,
+        pluginGroups,
+        coreToolNames,
+        params.declaredToolAllowlist,
+      );
       if (resolved.unknownAllowlist.length > 0) {
-        const entries = resolved.unknownAllowlist.join(", ");
-        const suffix = resolved.strippedAllowlist
-          ? "Ignoring allowlist so core tools remain available. Use tools.alsoAllow for additive plugin tool enablement."
-          : "These entries won't match any tool unless the plugin is enabled.";
-        params.warn(
-          `tools: ${step.label} allowlist contains unknown entries (${entries}). ${suffix}`,
+        const unavailableCoreWarningAllowlist = new Set(
+          (step.suppressUnavailableCoreToolWarningAllowlist ?? []).map((entry) =>
+            normalizeToolPolicyName(entry),
+          ),
         );
+        const gatedCoreEntries = resolved.unknownAllowlist.filter(
+          (entry) => isKnownCoreToolPolicyEntry(entry) && !isRunGrantedCoreToolId(entry),
+        );
+        const warnableGatedCoreEntries = step.suppressUnavailableCoreToolWarning
+          ? []
+          : gatedCoreEntries.filter((entry) => !unavailableCoreWarningAllowlist.has(entry));
+        const otherEntries = resolved.unknownAllowlist.filter(
+          (entry) =>
+            !isKnownCoreToolPolicyEntry(entry) && !unavailableCoreWarningAllowlist.has(entry),
+        );
+        const warningEntries = [...warnableGatedCoreEntries, ...otherEntries];
+        if (warningEntries.length > 0) {
+          const entries = warningEntries.join(", ");
+          const hasGatedCoreEntries = warnableGatedCoreEntries.length > 0;
+          const hasOtherEntries = otherEntries.length > 0;
+          const unavailableCoreToolReason = step.unavailableCoreToolReason?.trim();
+          const unavailableCoreDetail = unavailableCoreToolReason
+            ? `These entries are shipped core tools but unavailable here: ${unavailableCoreToolReason}.`
+            : "These entries are shipped core tools but unavailable in the current runtime/provider/model/config.";
+          const mixedUnavailableCoreDetail = unavailableCoreToolReason
+            ? `Some entries are shipped core tools but unavailable here: ${unavailableCoreToolReason}; other entries won't match any tool unless the plugin is enabled.`
+            : "Some entries are shipped core tools but unavailable in the current runtime/provider/model/config; other entries won't match any tool unless the plugin is enabled.";
+          const suffix =
+            hasGatedCoreEntries && hasOtherEntries
+              ? mixedUnavailableCoreDetail
+              : hasGatedCoreEntries
+                ? unavailableCoreDetail
+                : "These entries won't match any tool unless the plugin is enabled.";
+          const warning = `tools: ${step.label} allowlist contains unknown entries (${entries}). ${suffix}`;
+          if (rememberBoundedKey(seenToolPolicyWarnings, warning, MAX_TOOL_POLICY_WARNING_CACHE)) {
+            params.warn(warning);
+          }
+        }
       }
-      policy = resolved.policy;
     }
 
-    const expanded = expandPolicyWithPluginGroups(policy, pluginGroups);
-    filtered = expanded ? filterToolsByPolicy(filtered, expanded) : filtered;
+    const expanded = frozenAllow
+      ? {
+          allow: policy.allow,
+          deny: expandPolicyWithPluginGroups({ deny: policy.deny }, pluginGroups)?.deny,
+        }
+      : expandPolicyWithPluginGroups(policy, pluginGroups);
+    if (!expanded) {
+      continue;
+    }
+    const before = filtered;
+    filtered = filterToolsByPolicy(before, expanded);
+    params.onFilter?.({ step, policy: expanded, before, after: filtered });
+    auditToolPolicyFilter({
+      stepLabel: step.label,
+      policy: expanded,
+      before,
+      after: filtered,
+    });
   }
   return filtered;
 }

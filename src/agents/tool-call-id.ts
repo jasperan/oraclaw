@@ -1,28 +1,31 @@
-import { createHash } from "node:crypto";
-import type { AgentMessage } from "@mariozechner/pi-agent-core";
+import type { AgentMessage } from "@openclaw/agent-core";
+import {
+  createToolCallOccurrenceQueue,
+  extractToolCallsFromAssistant,
+  extractToolResultId,
+} from "../../packages/agent-core/src/harness/session/tool-result-pairing.js";
+import { sha256HexPrefixCore } from "../infra/crypto-digest.js";
+import {
+  agentMessageToolReplayAdapter,
+  createCompletedToolCallPredicateWithAdapter,
+  hasReplayToolCallInput,
+  TOOL_RESULT_ID_FIELDS,
+  type ReplayToolResultUpdate,
+  type ToolReplayAdapter,
+  isAllowedToolCallName,
+  normalizeAllowedToolNames,
+} from "./tool-call-shared.js";
 
 export type ToolCallIdMode = "strict" | "strict9";
+const NATIVE_ANTHROPIC_TOOL_USE_ID_RE = /^toolu_[A-Za-z0-9_]+$/;
+const NATIVE_KIMI_TOOL_CALL_ID_RE = /^functions\.[A-Za-z0-9_-]+:\d+$/;
+const OPENAI_TOOL_CALL_ID_RE = /^call_[A-Za-z0-9_-]+$/;
 
 const STRICT9_LEN = 9;
-const TOOL_CALL_TYPES = new Set(["toolCall", "toolUse", "functionCall"]);
 
-export type ToolCallLike = {
-  id: string;
-  name?: string;
-};
-
-/**
- * Sanitize a tool call ID to be compatible with various providers.
- *
- * - "strict" mode: only [a-zA-Z0-9]
- * - "strict9" mode: only [a-zA-Z0-9], length 9 (Mistral tool call requirement)
- */
-export function sanitizeToolCallId(id: string, mode: ToolCallIdMode = "strict"): string {
-  if (!id || typeof id !== "string") {
-    if (mode === "strict9") {
-      return "defaultid";
-    }
-    return "defaulttoolid";
+function sanitizeToolCallId(id: string, mode: ToolCallIdMode = "strict"): string {
+  if (!id) {
+    return mode === "strict9" ? "defaultid" : "defaulttoolid";
   }
 
   if (mode === "strict9") {
@@ -30,89 +33,95 @@ export function sanitizeToolCallId(id: string, mode: ToolCallIdMode = "strict"):
     if (alphanumericOnly.length >= STRICT9_LEN) {
       return alphanumericOnly.slice(0, STRICT9_LEN);
     }
-    if (alphanumericOnly.length > 0) {
-      return shortHash(alphanumericOnly, STRICT9_LEN);
-    }
-    return shortHash("sanitized", STRICT9_LEN);
+    return sha256HexPrefixCore(alphanumericOnly || "sanitized", STRICT9_LEN);
   }
 
-  // Some providers require strictly alphanumeric tool call IDs.
+  if (NATIVE_KIMI_TOOL_CALL_ID_RE.test(id)) {
+    return id;
+  }
+
   const alphanumericOnly = id.replace(/[^a-zA-Z0-9]/g, "");
   return alphanumericOnly.length > 0 ? alphanumericOnly : "sanitizedtoolid";
 }
 
-export function extractToolCallsFromAssistant(
-  msg: Extract<AgentMessage, { role: "assistant" }>,
-): ToolCallLike[] {
-  const content = msg.content;
-  if (!Array.isArray(content)) {
-    return [];
-  }
+export { extractToolCallsFromAssistant, extractToolResultId };
 
-  const toolCalls: ToolCallLike[] = [];
-  for (const block of content) {
-    if (!block || typeof block !== "object") {
+export { hasReplayToolCallInput as hasToolCallInput };
+
+function collectReplaySafeThinkingToolIds<Message, Block>(
+  messages: Message[],
+  adapter: ToolReplayAdapter<Message, Block>,
+  allowedToolNames: Set<string> | null,
+): { reservedIds: Set<string>; preservedIndexes: Set<number> } {
+  const reserved = new Set<string>();
+  const preservedIndexes = new Set<number>();
+  const isCompleted = createCompletedToolCallPredicateWithAdapter(messages, adapter);
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    if (!adapter.valid(message) || adapter.role(message) !== "assistant") {
       continue;
     }
-    const rec = block as { type?: unknown; id?: unknown; name?: unknown };
-    if (typeof rec.id !== "string" || !rec.id) {
+    const content = adapter.content(message);
+    if (!content) {
       continue;
     }
-    if (typeof rec.type === "string" && TOOL_CALL_TYPES.has(rec.type)) {
-      toolCalls.push({
-        id: rec.id,
-        name: typeof rec.name === "string" ? rec.name : undefined,
-      });
+    let sawThinking = false;
+    let sawToolCall = false;
+    const seen = new Set<string>();
+    const safe = content.every((block) => {
+      const facts = adapter.block(message, block);
+      if (facts.thinking) {
+        sawThinking = true;
+        return true;
+      }
+      if (!facts.idToolCall) {
+        return true;
+      }
+      sawToolCall = true;
+      const id = facts.id?.trim();
+      if (
+        !facts.hasInput ||
+        !id ||
+        seen.has(id) ||
+        !isAllowedToolCallName(facts.name, isCompleted(block) ? null : allowedToolNames) ||
+        (Boolean(facts.name) && facts.name !== facts.name?.trim())
+      ) {
+        return false;
+      }
+      seen.add(id);
+      return true;
+    });
+    if (!safe || !sawThinking || !sawToolCall) {
+      continue;
+    }
+    const pairing = adapter.pairing(message);
+    const calls = pairing?.role === "assistant" ? pairing.calls : [];
+    if (calls.some((call) => reserved.has(call.id))) {
+      continue;
+    }
+    preservedIndexes.add(index);
+    for (const call of calls) {
+      reserved.add(call.id);
     }
   }
-  return toolCalls;
-}
-
-export function extractToolResultId(
-  msg: Extract<AgentMessage, { role: "toolResult" }>,
-): string | null {
-  const toolCallId = (msg as { toolCallId?: unknown }).toolCallId;
-  if (typeof toolCallId === "string" && toolCallId) {
-    return toolCallId;
-  }
-  const toolUseId = (msg as { toolUseId?: unknown }).toolUseId;
-  if (typeof toolUseId === "string" && toolUseId) {
-    return toolUseId;
-  }
-  return null;
-}
-
-export function isValidCloudCodeAssistToolId(id: string, mode: ToolCallIdMode = "strict"): boolean {
-  if (!id || typeof id !== "string") {
-    return false;
-  }
-  if (mode === "strict9") {
-    return /^[a-zA-Z0-9]{9}$/.test(id);
-  }
-  // Strictly alphanumeric for providers with tighter tool ID constraints
-  return /^[a-zA-Z0-9]+$/.test(id);
-}
-
-function shortHash(text: string, length = 8): string {
-  return createHash("sha256").update(text).digest("hex").slice(0, length);
+  return { reservedIds: reserved, preservedIndexes };
 }
 
 function makeUniqueToolId(params: { id: string; used: Set<string>; mode: ToolCallIdMode }): string {
   if (params.mode === "strict9") {
-    const base = sanitizeToolCallId(params.id, params.mode);
-    const candidate = base.length >= STRICT9_LEN ? base.slice(0, STRICT9_LEN) : "";
-    if (candidate && !params.used.has(candidate)) {
+    const candidate = sanitizeToolCallId(params.id, params.mode);
+    if (!params.used.has(candidate)) {
       return candidate;
     }
 
     for (let i = 0; i < 1000; i += 1) {
-      const hashed = shortHash(`${params.id}:${i}`, STRICT9_LEN);
+      const hashed = sha256HexPrefixCore(`${params.id}:${i}`, STRICT9_LEN);
       if (!params.used.has(hashed)) {
         return hashed;
       }
     }
 
-    return shortHash(`${params.id}:${Date.now()}`, STRICT9_LEN);
+    return sha256HexPrefixCore(`${params.id}:${Date.now()}`, STRICT9_LEN);
   }
 
   const MAX_LEN = 40;
@@ -122,147 +131,223 @@ function makeUniqueToolId(params: { id: string; used: Set<string>; mode: ToolCal
     return base;
   }
 
-  const hash = shortHash(params.id);
-  // Use separator based on mode: none for strict, underscore for non-strict variants
-  const separator = params.mode === "strict" ? "" : "_";
-  const maxBaseLen = MAX_LEN - separator.length - hash.length;
-  const clippedBase = base.length > maxBaseLen ? base.slice(0, maxBaseLen) : base;
-  const candidate = `${clippedBase}${separator}${hash}`;
+  const hash = sha256HexPrefixCore(params.id, 8);
+  const candidate = `${base.slice(0, MAX_LEN - hash.length)}${hash}`;
   if (!params.used.has(candidate)) {
     return candidate;
   }
 
   for (let i = 2; i < 1000; i += 1) {
-    const suffix = params.mode === "strict" ? `x${i}` : `_${i}`;
+    const suffix = `x${i}`;
     const next = `${candidate.slice(0, MAX_LEN - suffix.length)}${suffix}`;
     if (!params.used.has(next)) {
       return next;
     }
   }
 
-  const ts = params.mode === "strict" ? `t${Date.now()}` : `_${Date.now()}`;
+  const ts = `t${Date.now()}`;
   return `${candidate.slice(0, MAX_LEN - ts.length)}${ts}`;
 }
 
-function rewriteAssistantToolCallIds(params: {
-  message: Extract<AgentMessage, { role: "assistant" }>;
-  resolve: (id: string) => string;
-}): Extract<AgentMessage, { role: "assistant" }> {
-  const content = params.message.content;
-  if (!Array.isArray(content)) {
+function rewriteToolResultIdsWithAdapter<Message, Block>(params: {
+  message: Message;
+  adapter: ToolReplayAdapter<Message, Block>;
+  resolveId: (id: string) => string;
+}): Message {
+  const { ids } = params.adapter.result(params.message);
+  const primaryRawId =
+    ids.call_id ||
+    ids.callId ||
+    ids.tool_call_id ||
+    ids.tool_use_id ||
+    ids.toolCallId ||
+    ids.toolUseId;
+  if (!primaryRawId) {
     return params.message;
   }
-
-  let changed = false;
-  const next = content.map((block) => {
-    if (!block || typeof block !== "object") {
-      return block;
+  const resolvedId = params.resolveId(primaryRawId);
+  const updates: ReplayToolResultUpdate = {};
+  for (const field of TOOL_RESULT_ID_FIELDS) {
+    const rawId = ids[field];
+    if (rawId && resolvedId !== rawId) {
+      updates[field] = resolvedId;
     }
-    const rec = block as { type?: unknown; id?: unknown };
-    const type = rec.type;
-    const id = rec.id;
-    if (
-      (type !== "functionCall" && type !== "toolUse" && type !== "toolCall") ||
-      typeof id !== "string" ||
-      !id
-    ) {
-      return block;
-    }
-    const nextId = params.resolve(id);
-    if (nextId === id) {
-      return block;
-    }
-    changed = true;
-    return { ...(block as unknown as Record<string, unknown>), id: nextId };
-  });
-
-  if (!changed) {
-    return params.message;
   }
-  return { ...params.message, content: next as typeof params.message.content };
+  if (ids.toolCallId === undefined && resolvedId) {
+    updates.toolCallId = resolvedId;
+  }
+  return Object.keys(updates).length === 0
+    ? params.message
+    : params.adapter.withResult(params.message, updates);
 }
 
-function rewriteToolResultIds(params: {
+export function rewriteToolResultIds(params: {
   message: Extract<AgentMessage, { role: "toolResult" }>;
-  resolve: (id: string) => string;
+  resolveId: (id: string) => string;
 }): Extract<AgentMessage, { role: "toolResult" }> {
-  const toolCallId =
-    typeof params.message.toolCallId === "string" && params.message.toolCallId
-      ? params.message.toolCallId
-      : undefined;
-  const toolUseId = (params.message as { toolUseId?: unknown }).toolUseId;
-  const toolUseIdStr = typeof toolUseId === "string" && toolUseId ? toolUseId : undefined;
-
-  const nextToolCallId = toolCallId ? params.resolve(toolCallId) : undefined;
-  const nextToolUseId = toolUseIdStr ? params.resolve(toolUseIdStr) : undefined;
-
-  if (nextToolCallId === toolCallId && nextToolUseId === toolUseIdStr) {
-    return params.message;
-  }
-
-  return {
-    ...params.message,
-    ...(nextToolCallId && { toolCallId: nextToolCallId }),
-    ...(nextToolUseId && { toolUseId: nextToolUseId }),
-  } as Extract<AgentMessage, { role: "toolResult" }>;
+  return rewriteToolResultIdsWithAdapter({
+    ...params,
+    adapter: agentMessageToolReplayAdapter,
+  }) as Extract<AgentMessage, { role: "toolResult" }>;
 }
+
+export type ToolCallIdRepairOptions = {
+  preserveNativeAnthropicToolUseIds?: boolean;
+  duplicateToolCallIdStyle?: "openai";
+  preserveReplaySafeThinkingToolCallIds?: boolean;
+  allowedToolNames?: Iterable<string>;
+};
 
 /**
  * Sanitize tool call IDs for provider compatibility.
  *
  * @param messages - The messages to sanitize
  * @param mode - "strict" (alphanumeric only) or "strict9" (alphanumeric length 9)
+ * @param options.duplicateToolCallIdStyle - Optional provider-safe style for repeated IDs
  */
-export function sanitizeToolCallIdsForCloudCodeAssist(
-  messages: AgentMessage[],
+function sanitizeToolCallIdsForCloudCodeAssistWithAdapter<Message, Block>(
+  messages: Message[],
+  adapter: ToolReplayAdapter<Message, Block>,
   mode: ToolCallIdMode = "strict",
-): AgentMessage[] {
-  // Strict mode: only [a-zA-Z0-9]
-  // Strict9 mode: only [a-zA-Z0-9], length 9 (Mistral tool call requirement)
-  // Sanitization can introduce collisions (e.g. `a|b` and `a:b` -> `ab`).
-  // Fix by applying a stable, transcript-wide mapping and de-duping via suffix.
-  const map = new Map<string, string>();
-  const used = new Set<string>();
+  options?: ToolCallIdRepairOptions,
+): Message[] {
+  const allowedToolNames = normalizeAllowedToolNames(options?.allowedToolNames);
+  const preserveReplaySafeThinkingToolCallIds =
+    options?.preserveReplaySafeThinkingToolCallIds === true;
+  const replaySafeThinking = preserveReplaySafeThinkingToolCallIds
+    ? collectReplaySafeThinkingToolIds(messages, adapter, allowedToolNames)
+    : undefined;
+  const used = new Set<string>(replaySafeThinking?.reservedIds ?? []);
+  const assistantOccurrences = new Map<string, number>();
+  const orphanToolResultOccurrences = new Map<string, number>();
+  const pendingByRawId = createToolCallOccurrenceQueue<string>();
+  const preserveNativeAnthropicToolUseIds = options?.preserveNativeAnthropicToolUseIds === true;
+  const duplicateToolCallIdStyle = options?.duplicateToolCallIdStyle;
 
-  const resolve = (id: string) => {
-    const existing = map.get(id);
-    if (existing) {
-      return existing;
-    }
-    const next = makeUniqueToolId({ id, used, mode });
-    map.set(id, next);
+  const allocate = (seed: string): string => {
+    const next = makeUniqueToolId({ id: seed, used, mode });
     used.add(next);
     return next;
   };
 
-  let changed = false;
-  const out = messages.map((msg) => {
-    if (!msg || typeof msg !== "object") {
-      return msg;
-    }
-    const role = (msg as { role?: unknown }).role;
-    if (role === "assistant") {
-      const next = rewriteAssistantToolCallIds({
-        message: msg as Extract<AgentMessage, { role: "assistant" }>,
-        resolve,
-      });
-      if (next !== msg) {
-        changed = true;
+  const allocateOpenAIStyleId = (id: string, occurrence: number): string => {
+    for (let attempt = 0; ; attempt += 1) {
+      const candidate = `call_${sha256HexPrefixCore(`${id}:${occurrence}:${attempt}`, 24)}`;
+      if (!used.has(candidate)) {
+        used.add(candidate);
+        return candidate;
       }
-      return next;
     }
-    if (role === "toolResult") {
-      const next = rewriteToolResultIds({
-        message: msg as Extract<AgentMessage, { role: "toolResult" }>,
-        resolve,
-      });
-      if (next !== msg) {
-        changed = true;
-      }
-      return next;
-    }
-    return msg;
-  });
+  };
 
+  const allocatePreservingNativeAnthropicId = (id: string, occurrence: number): string => {
+    if (
+      occurrence === 1 &&
+      !used.has(id) &&
+      ((duplicateToolCallIdStyle === "openai" && OPENAI_TOOL_CALL_ID_RE.test(id)) ||
+        (preserveNativeAnthropicToolUseIds && NATIVE_ANTHROPIC_TOOL_USE_ID_RE.test(id)))
+    ) {
+      used.add(id);
+      return id;
+    }
+    return allocate(occurrence === 1 ? id : `${id}:${occurrence}`);
+  };
+
+  const resolveAssistantId = (id: string): string => {
+    const occurrence = (assistantOccurrences.get(id) ?? 0) + 1;
+    assistantOccurrences.set(id, occurrence);
+    const next =
+      duplicateToolCallIdStyle === "openai" && occurrence > 1
+        ? allocateOpenAIStyleId(id, occurrence)
+        : allocatePreservingNativeAnthropicId(id, occurrence);
+    pendingByRawId.add(id, next);
+    return next;
+  };
+
+  const resolveToolResultId = (id: string): string => {
+    const next = pendingByRawId.claim(id);
+    if (next !== undefined) {
+      return next;
+    }
+    const occurrence = (orphanToolResultOccurrences.get(id) ?? 0) + 1;
+    orphanToolResultOccurrences.set(id, occurrence);
+    if (
+      preserveNativeAnthropicToolUseIds &&
+      NATIVE_ANTHROPIC_TOOL_USE_ID_RE.test(id) &&
+      occurrence === 1 &&
+      !used.has(id)
+    ) {
+      used.add(id);
+      return id;
+    }
+    return allocate(`${id}:tool_result:${occurrence}`);
+  };
+
+  const preserveAssistantId = (id: string): string => {
+    used.add(id);
+    pendingByRawId.add(id, id);
+    return id;
+  };
+
+  let changed = false;
+  const out = messages.map((message, index) => {
+    if (!adapter.valid(message)) {
+      return message;
+    }
+    const role = adapter.role(message);
+    let next = message;
+    if (role === "assistant") {
+      if (replaySafeThinking?.preservedIndexes.has(index)) {
+        const pairing = adapter.pairing(message);
+        if (pairing?.role === "assistant") {
+          for (const call of pairing.calls) {
+            preserveAssistantId(call.id);
+          }
+        }
+        return message;
+      }
+      const content = adapter.content(message);
+      if (!content) {
+        return message;
+      }
+      let assistantChanged = false;
+      const nextContent = content.map((block) => {
+        const { idToolCall, id } = adapter.block(message, block);
+        if (!idToolCall || !id) {
+          return block;
+        }
+        const nextId = resolveAssistantId(id);
+        if (nextId === id) {
+          return block;
+        }
+        assistantChanged = true;
+        return adapter.withBlock(block, { id: nextId });
+      });
+      if (assistantChanged) {
+        next = adapter.withContent(message, nextContent);
+      }
+    } else if (role === "toolResult") {
+      next = rewriteToolResultIdsWithAdapter({
+        message,
+        adapter,
+        resolveId: resolveToolResultId,
+      });
+    }
+    changed ||= next !== message;
+    return next;
+  });
   return changed ? out : messages;
+}
+
+export function sanitizeToolCallIdsForCloudCodeAssist(
+  messages: AgentMessage[],
+  mode: ToolCallIdMode = "strict",
+  options?: ToolCallIdRepairOptions,
+): AgentMessage[] {
+  return sanitizeToolCallIdsForCloudCodeAssistWithAdapter(
+    messages,
+    agentMessageToolReplayAdapter,
+    mode,
+    options,
+  );
 }

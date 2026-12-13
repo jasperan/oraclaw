@@ -1,156 +1,220 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { RuntimeEnv } from "../runtime.js";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { AgentSelectionRequiredError } from "../agents/agent-scope-config.js";
+import { ExpectedCliError } from "../cli/expected-cli-error.js";
+import { createTestRuntime } from "./test-runtime-config-helpers.js";
 
-const loadConfigMock = vi.hoisted(() =>
-  vi.fn(() => ({
-    agents: {
-      defaults: {
-        model: { primary: "pi:opus" },
-        models: { "pi:opus": {} },
-        contextTokens: 32000,
-      },
-      list: [
-        { id: "main", default: false },
-        { id: "voice", default: true },
-      ],
-    },
-    session: {
-      store: "/tmp/sessions-{agentId}.json",
-    },
-  })),
-);
+const loadConfigMock = vi.hoisted(() => vi.fn());
 
-const resolveStorePathMock = vi.hoisted(() =>
-  vi.fn((_store: string | undefined, opts?: { agentId?: string }) => {
-    return `/tmp/sessions-${opts?.agentId ?? "missing"}.json`;
-  }),
+const listSessionEntriesMock = vi.hoisted(() =>
+  vi.fn<() => Array<{ sessionKey: string; entry: Record<string, unknown> }>>(() => []),
 );
-const loadSessionStoreMock = vi.hoisted(() => vi.fn(() => ({})));
 
 vi.mock("../config/config.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../config/config.js")>();
   return {
-    ...actual,
+    ...(await importOriginal<typeof import("../config/config.js")>()),
+    getRuntimeConfig: loadConfigMock,
     loadConfig: loadConfigMock,
+    captureRuntimeConfigAsyncReader:
+      (...args: Parameters<typeof loadConfigMock>) =>
+      async () =>
+        loadConfigMock(...args),
   };
 });
 
-vi.mock("../config/sessions.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../config/sessions.js")>();
-  return {
-    ...actual,
-    resolveStorePath: resolveStorePathMock,
-    loadSessionStore: loadSessionStoreMock,
-  };
-});
+vi.mock("../config/sessions/session-accessor.js", () => ({
+  listSessionEntriesCore: listSessionEntriesMock,
+  listSessionEntriesReadOnly: listSessionEntriesMock,
+}));
 
 import { sessionsCommand } from "./sessions.js";
 
-function createRuntime(): { runtime: RuntimeEnv; logs: string[] } {
-  const logs: string[] = [];
+function sessionRows(rows: Array<[string, string, number]>, model?: string) {
+  return rows.map(([sessionKey, sessionId, updatedAt]) => ({
+    sessionKey,
+    entry: { sessionId, updatedAt, ...(model ? { model } : {}) },
+  }));
+}
+
+function mockStores(...stores: ReturnType<typeof sessionRows>[]) {
+  for (const rows of stores) {
+    listSessionEntriesMock.mockReturnValueOnce(rows);
+  }
+}
+
+function createDatabase(pathname: string, table: string): void {
+  const database = new DatabaseSync(pathname);
+  if (table === "schema_meta") {
+    database.exec(`
+      CREATE TABLE schema_meta (
+        meta_key TEXT PRIMARY KEY,
+        role TEXT NOT NULL,
+        schema_version INTEGER NOT NULL,
+        agent_id TEXT
+      );
+      INSERT INTO schema_meta (meta_key, role, schema_version, agent_id)
+      VALUES ('primary', 'agent', 0, 'main');
+    `);
+  } else {
+    database.exec(`CREATE TABLE ${table} (meta_key TEXT PRIMARY KEY)`);
+  }
+  database.close();
+}
+
+function createSessionsConfig(store = "/tmp/sessions-{agentId}.json") {
   return {
-    runtime: {
-      log: (msg: unknown) => logs.push(String(msg)),
-      error: vi.fn(),
-      exit: vi.fn(),
+    agents: {
+      ownership: "explicit" as const,
+      defaults: {
+        systemAgent: { agentId: "voice" },
+        model: { primary: "test:opus" },
+        models: { "test:opus": {} },
+      },
+      entries: { main: {}, voice: {} },
     },
-    logs,
+    session: { store },
   };
 }
 
 describe("sessionsCommand default store agent selection", () => {
+  const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+  let runtime: ReturnType<typeof createTestRuntime>;
+  function readJsonOutput() {
+    const output = runtime.log.mock.calls[0]?.[0];
+    if (typeof output !== "string") {
+      throw new Error("Expected session JSON output to be a string");
+    }
+    return JSON.parse(output);
+  }
   beforeEach(() => {
     vi.clearAllMocks();
-    resolveStorePathMock.mockImplementation(
-      (_store: string | undefined, opts?: { agentId?: string }) => {
-        return `/tmp/sessions-${opts?.agentId ?? "missing"}.json`;
-      },
-    );
-    loadSessionStoreMock.mockImplementation(() => ({}));
+    runtime = createTestRuntime();
+    loadConfigMock.mockImplementation(() => createSessionsConfig());
+    listSessionEntriesMock.mockImplementation(() => []);
   });
 
-  it("includes agentId on sessions rows for --all-agents JSON output", async () => {
-    resolveStorePathMock.mockClear();
-    loadSessionStoreMock.mockReset();
-    loadSessionStoreMock
-      .mockReturnValueOnce({
-        main_row: { sessionId: "s1", updatedAt: Date.now() - 60_000, model: "pi:opus" },
-      })
-      .mockReturnValueOnce({
-        voice_row: { sessionId: "s2", updatedAt: Date.now() - 120_000, model: "pi:opus" },
-      });
-    const { runtime, logs } = createRuntime();
+  it("lists each SQLite owner in JSON and human output for a shared store path", async () => {
+    loadConfigMock.mockImplementation(() => createSessionsConfig("/tmp/shared-sessions.json"));
+    const stores = [
+      sessionRows([["agent:main:room", "s1", Date.now() - 60_000]], "test:opus"),
+      sessionRows([["agent:voice:room", "s2", Date.now() - 30_000]], "test:opus"),
+    ];
+    listSessionEntriesMock.mockReset();
+    mockStores(...stores);
 
     await sessionsCommand({ allAgents: true, json: true }, runtime);
 
-    const payload = JSON.parse(logs[0] ?? "{}") as {
-      allAgents?: boolean;
-      sessions?: Array<{ key: string; agentId?: string }>;
-    };
-    expect(payload.allAgents).toBe(true);
-    expect(payload.sessions?.map((session) => session.agentId)).toContain("main");
-    expect(payload.sessions?.map((session) => session.agentId)).toContain("voice");
-  });
-
-  it("avoids duplicate rows when --all-agents resolves to a shared store path", async () => {
-    resolveStorePathMock.mockReset();
-    resolveStorePathMock.mockReturnValue("/tmp/shared-sessions.json");
-    loadSessionStoreMock.mockReset();
-    loadSessionStoreMock.mockReturnValue({
-      "agent:main:room": { sessionId: "s1", updatedAt: Date.now() - 60_000, model: "pi:opus" },
-      "agent:voice:room": { sessionId: "s2", updatedAt: Date.now() - 30_000, model: "pi:opus" },
-    });
-    const { runtime, logs } = createRuntime();
-
-    await sessionsCommand({ allAgents: true, json: true }, runtime);
-
-    const payload = JSON.parse(logs[0] ?? "{}") as {
-      count?: number;
-      stores?: Array<{ agentId: string; path: string }>;
-      allAgents?: boolean;
-      sessions?: Array<{ key: string; agentId?: string }>;
-    };
-    expect(payload.count).toBe(2);
-    expect(payload.allAgents).toBe(true);
-    expect(payload.stores).toEqual([{ agentId: "main", path: "/tmp/shared-sessions.json" }]);
-    expect(payload.sessions?.map((session) => session.agentId).toSorted()).toEqual([
-      "main",
-      "voice",
+    const payload = readJsonOutput();
+    expect(payload).toMatchObject({ count: 2, allAgents: true });
+    expect(payload.stores).toEqual([
+      { agentId: "main", path: "/tmp/shared-sessions.sqlite" },
+      { agentId: "voice", path: "/tmp/shared-sessions.voice.sqlite" },
     ]);
-    expect(loadSessionStoreMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("uses configured default agent id when resolving implicit session store path", async () => {
-    resolveStorePathMock.mockClear();
-    const { runtime, logs } = createRuntime();
-
-    await sessionsCommand({}, runtime);
-
-    expect(resolveStorePathMock).toHaveBeenCalledWith("/tmp/sessions-{agentId}.json", {
-      agentId: "voice",
-    });
-    expect(logs[0]).toContain("Session store: /tmp/sessions-voice.json");
-  });
-
-  it("uses all configured agent stores with --all-agents", async () => {
-    resolveStorePathMock.mockClear();
-    loadSessionStoreMock.mockReset();
-    loadSessionStoreMock
-      .mockReturnValueOnce({
-        main_row: { sessionId: "s1", updatedAt: Date.now() - 60_000, model: "pi:opus" },
-      })
-      .mockReturnValueOnce({});
-    const { runtime, logs } = createRuntime();
-
+    expect(
+      payload.sessions.map((session: { agentId: string }) => session.agentId).toSorted(),
+    ).toEqual(["main", "voice"]);
+    runtime.log.mockClear();
+    listSessionEntriesMock.mockReset();
+    mockStores(...stores);
     await sessionsCommand({ allAgents: true }, runtime);
+    expect(runtime.log.mock.calls[0]?.[0]).toContain("Session stores: 2 (main, voice)");
+    expect(runtime.log.mock.calls[2]?.[0]).toContain("Agent");
+  });
 
-    expect(resolveStorePathMock).toHaveBeenCalledWith("/tmp/sessions-{agentId}.json", {
-      agentId: "main",
+  it("applies a global active limit while preserving store order for tied timestamps", async () => {
+    const now = Date.now();
+    mockStores(
+      sessionRows([
+        ["agent:main:tie", "main-tie", now - 60_000],
+        ["agent:main:old", "main-old", now - 180_000],
+      ]),
+      sessionRows([
+        ["agent:voice:tie", "voice-tie", now - 60_000],
+        ["agent:voice:newest", "voice-newest", now - 30_000],
+      ]),
+    );
+
+    await sessionsCommand({ allAgents: true, json: true, active: "2", limit: 2 }, runtime);
+
+    expect(readJsonOutput()).toMatchObject({
+      count: 2,
+      totalCount: 3,
+      hasMore: true,
+      limitApplied: 2,
+      activeMinutes: 2,
+      sessions: [
+        { key: "agent:voice:newest", agentId: "voice" },
+        { key: "agent:main:tie", agentId: "main" },
+      ],
     });
-    expect(resolveStorePathMock).toHaveBeenCalledWith("/tmp/sessions-{agentId}.json", {
-      agentId: "voice",
+  });
+
+  it.each([undefined, "ghost"])("rejects an absent or unknown selection (%s)", async (agent) => {
+    loadConfigMock.mockReturnValue({
+      agents: { ownership: "explicit", entries: { main: {}, helper: {} } },
     });
-    expect(logs[0]).toContain("Session stores: 2 (main, voice)");
-    expect(logs[2]).toContain("Agent");
+
+    const result = sessionsCommand({ agent }, runtime);
+    await expect(result).rejects.toBeInstanceOf(
+      agent ? ExpectedCliError : AgentSelectionRequiredError,
+    );
+    if (!agent) {
+      await expect(result).rejects.toMatchObject({
+        agentIds: ["main", "helper"],
+        message: expect.stringContaining(
+          "session-store selection has no explicit owner. Pass --agent <id> to select one agent, or --all-agents",
+        ),
+      });
+    }
+    expect(runtime.log).not.toHaveBeenCalled();
+    expect(runtime.error).not.toHaveBeenCalled();
+    expect(runtime.exit).not.toHaveBeenCalled();
+    expect(listSessionEntriesMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["missing", "does not exist"],
+    ["suffixless", "does not exist"],
+    ["directory", "not a regular file"],
+    ["non-database", "not a session store"],
+    ["foreign-database", "not a session store"],
+  ])("rejects a %s explicit store before reading sessions", async (storeKind, reason) => {
+    const store = path.join(
+      tempDirs.make("session-target-"),
+      storeKind === "suffixless" ? "requested-store" : `${storeKind}.sqlite`,
+    );
+    const resolvedPath = storeKind === "suffixless" ? `${store}.sqlite` : store;
+    if (storeKind === "suffixless" || storeKind === "directory") {
+      fs.mkdirSync(store);
+    } else if (storeKind === "non-database") {
+      fs.writeFileSync(store, "not a db");
+    } else if (storeKind === "foreign-database") {
+      createDatabase(store, "unrelated");
+    }
+    await expect(sessionsCommand({ store, agent: "main" }, runtime)).rejects.toMatchObject({
+      name: "ExpectedCliError",
+      message: expect.stringContaining(reason),
+      humanOutput: expect.stringContaining(resolvedPath),
+      machineOutput: expect.stringContaining(resolvedPath),
+    });
+    expect(listSessionEntriesMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["legacy JSON locator", "sessions.json", "openclaw-agent.main.sqlite"],
+    ["suffixless locator", "offline-store", "offline-store.main.sqlite"],
+  ])("lists the existing SQLite target of a %s", async (_name, locator, target) => {
+    const dir = tempDirs.make("session-target-");
+    const databasePath = path.join(dir, target);
+    createDatabase(databasePath, "schema_meta");
+
+    await sessionsCommand({ store: path.join(dir, locator), agent: "main", json: true }, runtime);
+
+    expect(readJsonOutput()).toMatchObject({ path: databasePath, count: 0, sessions: [] });
+    expect(runtime.error).not.toHaveBeenCalled();
+    expect(runtime.exit).not.toHaveBeenCalled();
   });
 });

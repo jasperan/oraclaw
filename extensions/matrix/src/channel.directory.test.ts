@@ -1,72 +1,69 @@
-import type { PluginRuntime, RuntimeEnv } from "openclaw/plugin-sdk/matrix";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createRuntimeEnv } from "openclaw/plugin-sdk/plugin-test-runtime";
+import { withEnv } from "openclaw/plugin-sdk/test-env";
+import { beforeEach, describe, expect, it } from "vitest";
 import { matrixPlugin } from "./channel.js";
-import { setMatrixRuntime } from "./runtime.js";
+import { resolveMatrixAccount } from "./matrix/accounts.js";
+import { resolveMatrixAuthContext } from "./matrix/client/config.js";
+import type { MatrixSetupInput } from "./setup-config.js";
+import { installMatrixTestRuntime } from "./test-runtime.js";
 import type { CoreConfig } from "./types.js";
 
-vi.mock("@vector-im/matrix-bot-sdk", () => ({
-  ConsoleLogger: class {
-    trace = vi.fn();
-    debug = vi.fn();
-    info = vi.fn();
-    warn = vi.fn();
-    error = vi.fn();
-  },
-  MatrixClient: class {},
-  LogService: {
-    setLogger: vi.fn(),
-    warn: vi.fn(),
-    info: vi.fn(),
-    debug: vi.fn(),
-  },
-  SimpleFsStorageProvider: class {},
-  RustSdkCryptoStorageProvider: class {},
-}));
+function config(matrix: NonNullable<CoreConfig["channels"]>["matrix"]): CoreConfig {
+  return { channels: { matrix } };
+}
+function applyAccount(cfg: CoreConfig, accountId: string, input: MatrixSetupInput) {
+  return matrixPlugin.setupContract!.applyAccountConfig({ cfg, accountId, input }) as CoreConfig;
+}
+function warnings(cfg: CoreConfig, accountId = "default") {
+  return matrixPlugin.security?.collectWarnings?.({
+    cfg,
+    account: resolveMatrixAccount({ cfg, accountId }),
+  });
+}
+const auth = {
+  homeserver: "https://matrix.example.org",
+  userId: "@ops:example.org",
+  accessToken: "ops-token",
+};
+function validateEnv() {
+  return matrixPlugin.setupContract!.validateInput?.({
+    cfg: {},
+    accountId: "ops",
+    input: { useEnv: true },
+  });
+}
+const directory = matrixPlugin.directory!;
+const threading = matrixPlugin.threading!;
+const requireMention = matrixPlugin.groups!.resolveRequireMention!;
+const inferType = matrixPlugin.messaging!.inferTargetChatType!;
+const resolveAuth = (cfg: CoreConfig, env = {}) =>
+  resolveMatrixAuthContext({ cfg, accountId: "ops", env }).resolved;
+const accountConfig = (
+  account: NonNullable<NonNullable<CoreConfig["channels"]>["matrix"]>["accounts"],
+) => config({ accounts: account });
+
+describe("matrix target classification", () => {
+  it("distinguishes users from rooms", () => {
+    expect(inferType({ to: "@owner:example.org" })).toBe("direct");
+    expect(inferType({ to: "!room:example.org" })).toBe("channel");
+  });
+});
 
 describe("matrix directory", () => {
-  const runtimeEnv: RuntimeEnv = {
-    log: vi.fn(),
-    error: vi.fn(),
-    exit: vi.fn((code: number): never => {
-      throw new Error(`exit ${code}`);
-    }),
-  };
-
-  beforeEach(() => {
-    setMatrixRuntime({
-      state: {
-        resolveStateDir: (_env, homeDir) => (homeDir ?? (() => "/tmp"))(),
-      },
-    } as PluginRuntime);
-  });
+  const runtime = createRuntimeEnv();
+  beforeEach(() => installMatrixTestRuntime());
 
   it("lists peers and groups from config", async () => {
-    const cfg = {
-      channels: {
-        matrix: {
-          dm: { allowFrom: ["matrix:@alice:example.org", "bob"] },
-          groupAllowFrom: ["@dana:example.org"],
-          groups: {
-            "!room1:example.org": { users: ["@carol:example.org"] },
-            "#alias:example.org": { users: [] },
-          },
-        },
+    const cfg = config({
+      dm: { allowFrom: ["matrix:@alice:example.org", "bob"] },
+      groupAllowFrom: ["@dana:example.org"],
+      groups: {
+        "!room1:example.org": { users: ["@carol:example.org"] },
+        "#alias:example.org": { users: [] },
       },
-    } as unknown as CoreConfig;
+    });
 
-    expect(matrixPlugin.directory).toBeTruthy();
-    expect(matrixPlugin.directory?.listPeers).toBeTruthy();
-    expect(matrixPlugin.directory?.listGroups).toBeTruthy();
-
-    await expect(
-      matrixPlugin.directory!.listPeers!({
-        cfg,
-        accountId: undefined,
-        query: undefined,
-        limit: undefined,
-        runtime: runtimeEnv,
-      }),
-    ).resolves.toEqual(
+    expect(await directory.listPeers!({ cfg, runtime })).toEqual(
       expect.arrayContaining([
         { kind: "user", id: "user:@alice:example.org" },
         { kind: "user", id: "bob", name: "incomplete id; expected @user:server" },
@@ -74,16 +71,7 @@ describe("matrix directory", () => {
         { kind: "user", id: "user:@dana:example.org" },
       ]),
     );
-
-    await expect(
-      matrixPlugin.directory!.listGroups!({
-        cfg,
-        accountId: undefined,
-        query: undefined,
-        limit: undefined,
-        runtime: runtimeEnv,
-      }),
-    ).resolves.toEqual(
+    expect(await directory.listGroups!({ cfg, runtime })).toEqual(
       expect.arrayContaining([
         { kind: "group", id: "room:!room1:example.org" },
         { kind: "group", id: "#alias:example.org" },
@@ -92,63 +80,207 @@ describe("matrix directory", () => {
   });
 
   it("resolves replyToMode from account config", () => {
-    const cfg = {
-      channels: {
-        matrix: {
-          replyToMode: "off",
-          accounts: {
-            Assistant: {
-              replyToMode: "all",
-            },
-          },
-        },
-      },
-    } as unknown as CoreConfig;
+    const cfg = config({
+      replyToMode: "off",
+      accounts: { Assistant: { replyToMode: "all" } },
+    });
 
-    expect(matrixPlugin.threading?.resolveReplyToMode).toBeTruthy();
+    const resolveReplyToMode = threading.resolveReplyToMode!;
+    expect(resolveReplyToMode({ cfg, accountId: "assistant", chatType: "direct" })).toBe("all");
+    expect(resolveReplyToMode({ cfg, accountId: "default", chatType: "direct" })).toBe("off");
+  });
+
+  it.each([
+    [{ ReplyToId: "$reply" }, false, undefined, undefined],
+    [{ ReplyToId: "$reply", MessageThreadId: "$thread" }, true, "$thread", undefined],
+    [
+      { From: "matrix:@alice:example.org", ChatType: "direct", MessageThreadId: "$thread" },
+      false,
+      "$thread",
+      "@alice:example.org",
+    ],
+  ] as const)("builds tool context from %j", (context, value, thread, user) => {
     expect(
-      matrixPlugin.threading?.resolveReplyToMode?.({
-        cfg,
-        accountId: "assistant",
-        chatType: "direct",
+      threading.buildToolContext?.({
+        cfg: {},
+        context: { To: "room:!room:example.org", ...context },
+        hasRepliedRef: { value },
       }),
-    ).toBe("all");
-    expect(
-      matrixPlugin.threading?.resolveReplyToMode?.({
-        cfg,
-        accountId: "default",
-        chatType: "direct",
-      }),
-    ).toBe("off");
+    ).toEqual({
+      currentChannelId: "room:!room:example.org",
+      currentThreadTs: thread,
+      currentDirectUserId: user,
+      hasRepliedRef: { value },
+    });
   });
 
   it("resolves group mention policy from account config", () => {
-    const cfg = {
-      channels: {
-        matrix: {
-          groups: {
-            "!room:example.org": { requireMention: true },
-          },
-          accounts: {
-            Assistant: {
-              groups: {
-                "!room:example.org": { requireMention: false },
-              },
-            },
-          },
-        },
+    const cfg = config({
+      groups: {
+        "!room:example.org": { requireMention: true },
+        "#ops:example.org": { requireMention: false },
       },
-    } as unknown as CoreConfig;
+      accounts: { Assistant: { groups: { "!room:example.org": { requireMention: false } } } },
+    });
 
-    expect(matrixPlugin.groups!.resolveRequireMention!({ cfg, groupId: "!room:example.org" })).toBe(
-      true,
-    );
+    expect(requireMention({ cfg, groupId: "!room:example.org" })).toBe(true);
+    for (const groupId of ["!room:example.org", "matrix:room:!room:example.org"]) {
+      expect(requireMention({ cfg, accountId: "assistant", groupId })).toBe(false);
+    }
     expect(
-      matrixPlugin.groups!.resolveRequireMention!({
+      requireMention({
         cfg,
-        accountId: "assistant",
-        groupId: "!room:example.org",
+        groupId: "matrix:room:!room:example.org",
+        groupChannel: "matrix:channel:#ops:example.org",
       }),
-    ).toBe(false);
+    ).toBe(true);
+  });
+
+  it.each(["default", "assistant"])("reports room warnings against account %s", (accountId) => {
+    const cfg = config(
+      accountId === "default"
+        ? { groupPolicy: "open" }
+        : {
+            defaultAccount: "assistant",
+            accounts: { assistant: { groupPolicy: "open" } },
+          },
+    );
+    const prefix =
+      accountId === "default" ? "channels.matrix" : "channels.matrix.accounts.assistant";
+    expect(warnings(cfg, accountId)).toEqual([
+      {
+        checkId: "channels.matrix.groups.open",
+        severity: "warn",
+        title: "Matrix security warning",
+        detail: `Matrix rooms: groupPolicy="open" allows any room to trigger (mention-gated). Set ${prefix}.groupPolicy="allowlist" + ${prefix}.groups (and optionally ${prefix}.groupAllowFrom) to restrict rooms.`,
+      },
+    ]);
+  });
+
+  it("reports invite auto-join warnings only when explicitly enabled", () => {
+    expect(warnings(config({ groupPolicy: "allowlist", autoJoin: "always" }), "default")).toEqual([
+      '- Matrix invites: autoJoin="always" joins any invited room before message policy applies. Set channels.matrix.autoJoin="allowlist" + channels.matrix.autoJoinAllowlist (or channels.matrix.autoJoin="off") to restrict joins.',
+    ]);
+  });
+
+  it("writes matrix non-default account credentials under channels.matrix.accounts", () => {
+    const cfg = config({
+      homeserver: "https://default.example.org",
+      accessToken: "default-token",
+      deviceId: "DEFAULTDEVICE",
+      avatarUrl: "mxc://server/avatar",
+      encryption: true,
+      threadReplies: "inbound",
+      groups: { "!room:example.org": { requireMention: true } },
+    });
+
+    const updated = applyAccount(cfg, "ops", auth);
+
+    const matrix = updated.channels?.matrix;
+    expect([matrix?.accessToken, matrix?.deviceId, matrix?.avatarUrl]).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    const defaultAccount = matrix?.accounts?.default;
+    expect(defaultAccount).toMatchObject({
+      accessToken: "default-token",
+      homeserver: "https://default.example.org",
+      deviceId: "DEFAULTDEVICE",
+      avatarUrl: "mxc://server/avatar",
+      encryption: true,
+      threadReplies: "inbound",
+    });
+    expect(defaultAccount?.groups).toEqual({ "!room:example.org": { requireMention: true } });
+    const opsAccount = matrix?.accounts?.ops;
+    expect(opsAccount).toMatchObject({ enabled: true, ...auth });
+    const resolvedOps = resolveAuth(updated);
+    expect(resolvedOps).toMatchObject(auth);
+    expect(resolvedOps.deviceId).toBeUndefined();
+  });
+
+  it("writes default matrix account credentials under channels.matrix.accounts.default", () => {
+    const cfg = config({
+      homeserver: "https://legacy.example.org",
+      accessToken: "legacy-token",
+    });
+
+    const updated = applyAccount(cfg, "default", auth);
+
+    const matrixConfig = updated.channels?.matrix;
+    expect(matrixConfig).toMatchObject({ enabled: true, ...auth });
+    expect(matrixConfig?.accounts).toBeUndefined();
+  });
+
+  it.each([false, true])("validates account-scoped env readiness: %s", (ready) => {
+    withEnv(
+      {
+        MATRIX_OPS_HOMESERVER: ready ? "https://ops.example.org" : undefined,
+        MATRIX_OPS_USER_ID: undefined,
+        MATRIX_OPS_ACCESS_TOKEN: ready ? "ops-token" : undefined,
+        MATRIX_OPS_PASSWORD: undefined,
+      },
+      () => {
+        expect(validateEnv()).toBe(
+          ready
+            ? null
+            : 'Set per-account env vars for "ops" (for example MATRIX_OPS_HOMESERVER + MATRIX_OPS_ACCESS_TOKEN or MATRIX_OPS_USER_ID + MATRIX_OPS_PASSWORD).',
+        );
+      },
+    );
+  });
+
+  it("clears stored auth fields when switching a Matrix account to env-backed auth", () => {
+    withEnv(
+      {
+        MATRIX_OPS_HOMESERVER: "https://ops.env.example.org",
+        MATRIX_OPS_ACCESS_TOKEN: "ops-env-token",
+        MATRIX_OPS_DEVICE_ID: "OPSENVDEVICE",
+        MATRIX_OPS_DEVICE_NAME: "Ops Env Device",
+      },
+      () => {
+        const cfg = accountConfig({
+          ops: {
+            homeserver: "https://ops.inline.example.org",
+            proxy: "http://127.0.0.1:7890",
+            userId: "@ops:inline.example.org",
+            accessToken: "ops-inline-token",
+            password: "ops-inline-password", // pragma: allowlist secret
+            deviceId: "OPSINLINEDEVICE",
+            deviceName: "Ops Inline Device",
+            encryption: true,
+          },
+        });
+
+        const updated = applyAccount(cfg, "ops", { useEnv: true, name: "Ops" });
+        expect(updated.channels?.matrix?.accounts?.ops).toEqual({
+          name: "Ops",
+          enabled: true,
+          encryption: true,
+        });
+        expect(resolveAuth(updated, process.env)).toMatchObject({
+          homeserver: "https://ops.env.example.org",
+          accessToken: "ops-env-token",
+          deviceId: "OPSENVDEVICE",
+          deviceName: "Ops Env Device",
+        });
+      },
+    );
+  });
+
+  it("clears stale access token when switching an account to password auth", () => {
+    const cfg = accountConfig({
+      default: { homeserver: auth.homeserver, accessToken: "old-token" },
+    });
+
+    const updated = applyAccount(cfg, "default", {
+      homeserver: "https://matrix.example.org",
+      userId: "@bot:example.org",
+      password: "new-password", // pragma: allowlist secret
+    });
+
+    const account = updated.channels?.matrix?.accounts?.default;
+    expect(account?.password).toBe("new-password");
+    expect(account?.accessToken).toBeUndefined();
   });
 });

@@ -1,205 +1,192 @@
 import { describe, expect, it } from "vitest";
-import type { OpenClawConfig } from "../config/config.js";
+import { pickSandboxToolPolicy } from "./sandbox-tool-policy.js";
 import { isToolAllowed, resolveSandboxToolPolicyForAgent } from "./sandbox/tool-policy.js";
 import type { SandboxToolPolicy } from "./sandbox/types.js";
-import { TOOL_POLICY_CONFORMANCE } from "./tool-policy.conformance.js";
+import { buildDeclaredToolAllowlistContext } from "./tool-policy-declared-context.js";
 import {
-  applyOwnerOnlyToolPolicy,
-  expandToolGroups,
-  isOwnerOnlyToolName,
-  normalizeToolName,
+  isRuntimeToolAllowed,
+  createRuntimeToolMatcher,
+  createToolPolicyMatcher,
+  isToolAllowedByPolicyName,
+} from "./tool-policy-match.js";
+import {
+  attachToolAllowlistIntersection,
+  attachToolExecutionAllowlist,
+  buildPluginToolGroups,
+  expandPolicyWithPluginGroups,
+  collectExplicitAllowlist,
+  couldNormalizeToolNamePrefixToAllowedTool,
+  DEFAULT_PLUGIN_TOOLS_ALLOWLIST_ENTRY,
+  hasRestrictiveAllowPolicy,
+  mergeAlsoAllowPolicy,
   resolveToolProfilePolicy,
-  TOOL_GROUPS,
 } from "./tool-policy.js";
-import type { AnyAgentTool } from "./tools/common.js";
-
-function createOwnerPolicyTools() {
-  return [
-    {
-      name: "read",
-      // oxlint-disable-next-line typescript/no-explicit-any
-      execute: async () => ({ content: [], details: {} }) as any,
-    },
-    {
-      name: "cron",
-      ownerOnly: true,
-      // oxlint-disable-next-line typescript/no-explicit-any
-      execute: async () => ({ content: [], details: {} }) as any,
-    },
-    {
-      name: "gateway",
-      ownerOnly: true,
-      // oxlint-disable-next-line typescript/no-explicit-any
-      execute: async () => ({ content: [], details: {} }) as any,
-    },
-    {
-      name: "whatsapp_login",
-      // oxlint-disable-next-line typescript/no-explicit-any
-      execute: async () => ({ content: [], details: {} }) as any,
-    },
-  ] as unknown as AnyAgentTool[];
-}
 
 describe("tool-policy", () => {
-  it("expands groups and normalizes aliases", () => {
-    const expanded = expandToolGroups(["group:runtime", "BASH", "apply-patch", "group:fs"]);
-    const set = new Set(expanded);
-    expect(set.has("exec")).toBe(true);
-    expect(set.has("process")).toBe(true);
-    expect(set.has("bash")).toBe(false);
-    expect(set.has("apply_patch")).toBe(true);
-    expect(set.has("read")).toBe(true);
-    expect(set.has("write")).toBe(true);
-    expect(set.has("edit")).toBe(true);
+  it("preserves exact operation snapshots through configured policy expansion", () => {
+    const names = ["write", "apply_patch", "read", "skills_read", "exec", "show_widget", "other"];
+    const exact = attachToolExecutionAllowlist([
+      "write",
+      "read",
+      "group:runtime",
+      "canvas",
+      "other*",
+    ]);
+    const policy = expandPolicyWithPluginGroups(
+      mergeAlsoAllowPolicy(
+        { allow: attachToolAllowlistIntersection([...exact], [["*"], exact]), deny: ["read"] },
+        ["apply_patch", "skills_read"],
+      ),
+      buildPluginToolGroups({ tools: names.map((name) => ({ name })), toolMeta: () => undefined }),
+    );
+    expect(names.filter(createToolPolicyMatcher(policy))).toEqual(["write"]);
+    expect(names.filter(createRuntimeToolMatcher(exact))).toEqual(["write", "read"]);
+    const empty = { allow: attachToolExecutionAllowlist([]) };
+    expect(hasRestrictiveAllowPolicy(empty)).toBe(true);
+    expect(names.filter(createToolPolicyMatcher(mergeAlsoAllowPolicy(empty, ["write"])))).toEqual(
+      [],
+    );
+  });
+  it.each(
+    [
+      { allow: undefined, permitted: ["read", "exec", "tool_search", "dispatch_action"] },
+      { allow: [], permitted: ["read", "exec", "tool_search", "dispatch_action"] },
+      { allow: ["read"], permitted: ["read"] },
+      { allow: ["read", "exec"], permitted: ["read", "exec"] },
+    ].flatMap(({ allow, permitted }) =>
+      [[], ["tool_search"], ["dispatch_action"], ["tool_search", "dispatch_action"]].flatMap(
+        (extras) =>
+          [
+            { deny: undefined, forbidden: [] },
+            { deny: ["exec"], forbidden: ["exec"] },
+            { deny: ["tool_search"], forbidden: ["tool_search"] },
+            { deny: ["*"], forbidden: ["read", "exec", "tool_search", "dispatch_action"] },
+          ].map(({ deny, forbidden }) => ({ allow, permitted, extras, deny, forbidden })),
+      ),
+    ),
+  )(
+    "preserves configured grants with allow=$allow, extras=$extras, deny=$deny",
+    ({ allow, permitted, extras, deny, forbidden }) => {
+      const names = ["read", "exec", "tool_search", "dispatch_action"];
+      const denied = new Set<string>(forbidden);
+      const expected = names.filter(
+        (name) => (permitted.includes(name) || extras.includes(name)) && !denied.has(name),
+      );
+      const merged = mergeAlsoAllowPolicy({ allow, deny }, extras);
+      expect(names.filter((name) => isToolAllowedByPolicyName(name, merged))).toEqual(expected);
+    },
+  );
+
+  it("keeps shipped dispatcher policies effective in runtime and sandbox matching", () => {
+    expect(isToolAllowedByPolicyName("dispatch_action", { deny: ["tool_call"] })).toBe(false);
+    expect(isToolAllowedByPolicyName("dispatch_action", { allow: ["tool_call"] })).toBe(true);
+    expect(isRuntimeToolAllowed("dispatch_action", ["tool_call"])).toBe(true);
+    expect(isRuntimeToolAllowed("exec", ["tool_call"])).toBe(false);
+    expect(isToolAllowedByPolicyName("dispatch_action", { deny: ["tool_*"] })).toBe(false);
+    expect(isToolAllowedByPolicyName("dispatch_action", { allow: ["tool_*"] })).toBe(true);
+  });
+  it.each([
+    { deny: "*", expected: [] },
+    { deny: "a*__*", expected: ["beta"] },
+  ])("preserves discoverable MCP namespaces for deny=$deny", ({ deny, expected }) => {
+    const declared = buildDeclaredToolAllowlistContext({
+      config: {
+        plugins: { enabled: false },
+        mcp: { servers: { alpha: { command: "alpha" }, beta: { command: "beta" } } },
+      },
+      toolDenylist: [deny],
+    });
+    expect([...(declared?.mcpServerNames ?? [])]).toEqual(expected);
   });
 
-  it("resolves known profiles and ignores unknown ones", () => {
-    const coding = resolveToolProfilePolicy("coding");
-    expect(coding?.allow).toContain("read");
-    expect(coding?.allow).toContain("cron");
-    expect(coding?.allow).not.toContain("gateway");
+  it("ignores unknown profiles", () => {
     expect(resolveToolProfilePolicy("nope")).toBeUndefined();
   });
 
-  it("includes core tool groups in group:openclaw", () => {
-    const group = TOOL_GROUPS["group:openclaw"];
-    expect(group).toContain("browser");
-    expect(group).toContain("message");
-    expect(group).toContain("subagents");
-    expect(group).toContain("session_status");
-    expect(group).toContain("tts");
+  it("matches literal constructor prefixes only when allowed", () => {
+    const name = "constructor";
+    expect(couldNormalizeToolNamePrefixToAllowedTool(name.slice(0, 3), new Set([name]))).toBe(true);
+    expect(couldNormalizeToolNamePrefixToAllowedTool("other", new Set([name]))).toBe(false);
+    expect(couldNormalizeToolNamePrefixToAllowedTool(name, new Set(["other"]))).toBe(false);
   });
 
-  it("normalizes tool names and aliases", () => {
-    expect(normalizeToolName(" BASH ")).toBe("exec");
-    expect(normalizeToolName("apply-patch")).toBe("apply_patch");
-    expect(normalizeToolName("READ")).toBe("read");
+  it.each(["ba", "cron"])("retains declared alias prefix %s", (prefix) => {
+    const allowed = new Set(["exec", "apply_patch", "automations"]);
+    expect(couldNormalizeToolNamePrefixToAllowedTool(prefix, allowed)).toBe(true);
   });
 
-  it("identifies owner-only tools", () => {
-    expect(isOwnerOnlyToolName("whatsapp_login")).toBe(true);
-    expect(isOwnerOnlyToolName("cron")).toBe(true);
-    expect(isOwnerOnlyToolName("gateway")).toBe(true);
-    expect(isOwnerOnlyToolName("read")).toBe(false);
+  it.each<[string[] | undefined, string[]]>([
+    [undefined, ["lobster", DEFAULT_PLUGIN_TOOLS_ALLOWLIST_ENTRY]],
+    [[], ["*", "lobster"]],
+  ])("preserves additive allowlist provenance with allow=%j", (allow, expected) => {
+    const policy = pickSandboxToolPolicy({ allow, alsoAllow: ["lobster"] });
+    expect(collectExplicitAllowlist([policy])).toEqual(expected);
+    expect(hasRestrictiveAllowPolicy(policy)).toBe(false);
   });
 
-  it("strips owner-only tools for non-owner senders", async () => {
-    const tools = createOwnerPolicyTools();
-    const filtered = applyOwnerOnlyToolPolicy(tools, false);
-    expect(filtered.map((t) => t.name)).toEqual(["read"]);
+  it("still treats explicit bounded allowlists as restrictive", () => {
+    expect(hasRestrictiveAllowPolicy(pickSandboxToolPolicy({ allow: ["read"] }))).toBe(true);
   });
-
-  it("keeps owner-only tools for the owner sender", async () => {
-    const tools = createOwnerPolicyTools();
-    const filtered = applyOwnerOnlyToolPolicy(tools, true);
-    expect(filtered.map((t) => t.name)).toEqual(["read", "cron", "gateway", "whatsapp_login"]);
+  it("applies allow and deny to literal constructor", () => {
+    const name = "constructor";
+    const allow = { allow: [` ${name.toUpperCase()} `] };
+    const deny = { allow: ["*"], deny: [` ${name.toUpperCase()} `] };
+    for (const matches of [
+      (policy: SandboxToolPolicy, tool: string) => isToolAllowed(policy, tool),
+      (policy: SandboxToolPolicy, tool: string) => isToolAllowedByPolicyName(tool, policy),
+    ]) {
+      expect(matches(allow, name)).toBe(true);
+      expect(matches(allow, "other")).toBe(false);
+      expect(matches(deny, name)).toBe(false);
+      expect(matches(deny, "other")).toBe(true);
+    }
   });
-
-  it("honors ownerOnly metadata for custom tool names", async () => {
-    const tools = [
-      {
-        name: "custom_admin_tool",
-        ownerOnly: true,
-        // oxlint-disable-next-line typescript/no-explicit-any
-        execute: async () => ({ content: [], details: {} }) as any,
-      },
-    ] as unknown as AnyAgentTool[];
-    expect(applyOwnerOnlyToolPolicy(tools, false)).toEqual([]);
-    expect(applyOwnerOnlyToolPolicy(tools, true)).toHaveLength(1);
-  });
-});
-
-describe("TOOL_POLICY_CONFORMANCE", () => {
-  it("matches exported TOOL_GROUPS exactly", () => {
-    expect(TOOL_POLICY_CONFORMANCE.toolGroups).toEqual(TOOL_GROUPS);
-  });
-
-  it("is JSON-serializable", () => {
-    expect(() => JSON.stringify(TOOL_POLICY_CONFORMANCE)).not.toThrow();
-  });
-});
-
-describe("sandbox tool policy", () => {
-  it("allows all tools with * allow", () => {
-    const policy: SandboxToolPolicy = { allow: ["*"], deny: [] };
-    expect(isToolAllowed(policy, "browser")).toBe(true);
-  });
-
-  it("denies all tools with * deny", () => {
-    const policy: SandboxToolPolicy = { allow: [], deny: ["*"] };
-    expect(isToolAllowed(policy, "read")).toBe(false);
-  });
-
-  it("supports wildcard patterns", () => {
-    const policy: SandboxToolPolicy = { allow: ["web_*"] };
-    expect(isToolAllowed(policy, "web_fetch")).toBe(true);
-    expect(isToolAllowed(policy, "read")).toBe(false);
-  });
-
-  it("applies deny before allow", () => {
-    const policy: SandboxToolPolicy = { allow: ["*"], deny: ["web_*"] };
-    expect(isToolAllowed(policy, "web_fetch")).toBe(false);
-    expect(isToolAllowed(policy, "read")).toBe(true);
-  });
-
-  it("treats empty allowlist as allow-all (with deny exceptions)", () => {
-    const policy: SandboxToolPolicy = { allow: [], deny: ["web_*"] };
-    expect(isToolAllowed(policy, "web_fetch")).toBe(false);
-    expect(isToolAllowed(policy, "read")).toBe(true);
-  });
-
-  it("expands tool groups + aliases in patterns", () => {
-    const policy: SandboxToolPolicy = {
-      allow: ["group:fs", "BASH"],
-      deny: ["apply_*"],
-    };
-    expect(isToolAllowed(policy, "read")).toBe(true);
-    expect(isToolAllowed(policy, "exec")).toBe(true);
-    expect(isToolAllowed(policy, "apply_patch")).toBe(false);
-  });
-
-  it("normalizes whitespace + case", () => {
-    const policy: SandboxToolPolicy = { allow: [" WEB_* "] };
-    expect(isToolAllowed(policy, "WEB_FETCH")).toBe(true);
-  });
-});
-
-describe("resolveSandboxToolPolicyForAgent", () => {
-  it("keeps allow-all semantics when allow is []", () => {
-    const cfg = {
-      tools: { sandbox: { tools: { allow: [], deny: ["browser"] } } },
-    } as unknown as OpenClawConfig;
-
-    const resolved = resolveSandboxToolPolicyForAgent(cfg, undefined);
-    expect(resolved.sources.allow).toEqual({
-      source: "global",
-      key: "tools.sandbox.tools.allow",
+  const resolve = (allow: string[], deny: string[]) =>
+    resolveSandboxToolPolicyForAgent({ tools: { sandbox: { tools: { allow, deny } } } }, undefined);
+  it.each([
+    { allow: [], deny: ["browser"], expected: [] },
+    { allow: ["read"], deny: ["browser"], expected: ["read", "view_image"] },
+    { allow: ["read"], deny: ["view_image"], expected: ["read"] },
+  ])("resolves sandbox allow=$allow deny=$deny", ({ allow, deny, expected }) => {
+    const resolved = resolve(allow, deny);
+    expect(resolved).toMatchObject({
+      allow: expected,
+      deny,
+      sources: { allow: { source: "global", key: "tools.sandbox.tools.allow" } },
     });
-    expect(resolved.allow).toEqual([]);
-    expect(resolved.deny).toEqual(["browser"]);
-
-    const policy: SandboxToolPolicy = { allow: resolved.allow, deny: resolved.deny };
-    expect(isToolAllowed(policy, "read")).toBe(true);
-    expect(isToolAllowed(policy, "browser")).toBe(false);
+    if (allow.length === 0) {
+      expect(resolved.allow).toStrictEqual([]);
+      expect(isToolAllowed(resolved, "read")).toBe(true);
+      expect(isToolAllowed(resolved, "browser")).toBe(false);
+    }
+  });
+  it("denies the renamed tool through persisted legacy deny lists", () => {
+    expect(isToolAllowedByPolicyName("automations", { deny: ["cron"] })).toBe(false);
+  });
+  it("does not deny apply_patch when write is denied", () => {
+    expect(isToolAllowedByPolicyName("apply_patch", { deny: ["write"] })).toBe(true);
+  });
+  it("does not implicitly allow apply_patch via a denied write entry", () => {
+    expect(
+      isToolAllowedByPolicyName("apply_patch", { allow: ["read", "write"], deny: ["write"] }),
+    ).toBe(false);
+    expect(
+      isToolAllowedByPolicyName("apply_patch", { allow: ["read", "write"], deny: ["write*"] }),
+    ).toBe(false);
+    expect(
+      isToolAllowedByPolicyName("apply_patch", {
+        allow: ["read", "apply_patch", "write"],
+        deny: ["write"],
+      }),
+    ).toBe(true);
+    expect(isToolAllowedByPolicyName("apply_patch", { allow: ["read", "write"] })).toBe(true);
   });
 
-  it("auto-adds image to explicit allowlists unless denied", () => {
-    const cfg = {
-      tools: { sandbox: { tools: { allow: ["read"], deny: ["browser"] } } },
-    } as unknown as OpenClawConfig;
-
-    const resolved = resolveSandboxToolPolicyForAgent(cfg, undefined);
-    expect(resolved.allow).toEqual(["read", "image"]);
-    expect(resolved.deny).toEqual(["browser"]);
-  });
-
-  it("does not auto-add image when explicitly denied", () => {
-    const cfg = {
-      tools: { sandbox: { tools: { allow: ["read"], deny: ["image"] } } },
-    } as unknown as OpenClawConfig;
-
-    const resolved = resolveSandboxToolPolicyForAgent(cfg, undefined);
-    expect(resolved.allow).toEqual(["read"]);
-    expect(resolved.deny).toEqual(["image"]);
+  it("keeps runtime write compatibility out of construction planning", () => {
+    expect(isRuntimeToolAllowed("apply_patch", ["write"])).toBe(true);
+    expect(createRuntimeToolMatcher(["write"], false)("apply_patch")).toBe(false);
+    expect(isRuntimeToolAllowed("apply_patch", ["apply-patch"])).toBe(true);
+    expect(isRuntimeToolAllowed("apply_patch", ["apply_*"])).toBe(true);
+    expect(isRuntimeToolAllowed("apply_patch", ["group:fs"])).toBe(true);
   });
 });

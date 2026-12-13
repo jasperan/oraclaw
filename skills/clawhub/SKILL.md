@@ -1,77 +1,158 @@
 ---
 name: clawhub
-description: Use the ClawHub CLI to search, install, update, and publish agent skills from clawhub.com. Use when you need to fetch new skills on the fly, sync installed skills to latest or a specific version, or publish new/updated skill folders with the npm-installed clawhub CLI.
-metadata:
-  {
-    "openclaw":
-      {
-        "requires": { "bins": ["clawhub"] },
-        "install":
-          [
-            {
-              "id": "node",
-              "kind": "node",
-              "package": "clawhub",
-              "bins": ["clawhub"],
-              "label": "Install ClawHub CLI (npm)",
-            },
-          ],
-      },
-  }
+description: "Find an integration when asked to install, connect, or set up an app. Search ClawHub for plugins by default, or skills and agent Templates when requested; add Templates; install, verify, update, uninstall, publish, or sync skills."
 ---
 
-# ClawHub CLI
+# ClawHub
 
-Install
+Prefer searching ClawHub for plugins unless the user asks for a skill or agent
+Template. Templates create new agents; skills extend the current agent.
+Search before claiming that a requested capability is unavailable.
+
+Use `openclaw skills` for explicitly requested skill discovery and for managing
+skills for the current OpenClaw agent. Use the standalone `clawhub` CLI to uninstall
+installed ClawHub skills and for publishing, syncing, and publisher account
+workflows. Use the ClawHub registry for Template discovery and the Control UI
+for adding published Templates.
+
+## Discover plugins (default)
+
+Use the `plugins` tool when available, with `action: "search"` and `query` set to
+the requested capability, to return native plugin search results. If the tool is
+unavailable, use the CLI:
+
+```bash
+openclaw plugins search "notion"
+```
+
+For a named app in Control UI chat, ask ClawHub for its app recommendation.
+For example, for “install Gmail” use
+`message(action: "send", clawhub: {query: "Gmail", kind: "app"})`. Pass the app
+name, not the whole request; omit channel and target. Use
+`kind: "plugin"` for broad capabilities like “email automation”, even if the
+user says “install”. The card and verified outcome go to the chat. Omit `message` unless
+you have other information to share; don't guess or repeat the lookup result.
+
+An official plugin is offered only when its **title** names the requested
+app: “Gmail for OpenClaw” qualifies, but a different plugin that mentions
+Gmail only in its description doesn't. Don't substitute a broad search hit
+or guess a package name.
+
+If an installed plugin needs its own sign-in, use the existing plugin card in this chat.
+If there is no card, show that plugin's exact package card once. Do not ask for app
+consent before provider sign-in succeeds.
+
+A discovery request does not authorize installation. Install only when the user
+asks.
+
+## Discover skills (explicit requests)
+
+When the user explicitly asks for a skill, search skills instead of plugins:
+
+```bash
+openclaw skills search "postgres backups"
+```
+
+Install when the user asks. Verify the selected skill first and report the result.
+
+```bash
+openclaw skills verify my-skill
+openclaw skills install my-skill
+openclaw skills install my-skill --version 1.2.3
+```
+
+## Discover and add Templates
+
+Use **Customize → Templates** (find **Customize** in **Pages** if unpinned),
+or fetch the public ClawHub registry:
+
+```text
+GET https://clawhub.ai/api/v1/packages?family=template&limit=100
+GET https://clawhub.ai/api/v1/packages/search?family=template&q=<URL-encoded-query>&limit=20
+```
+
+List responses have `items` and `nextCursor`; follow `cursor=<URL-encoded-cursor>`
+before claiming a complete inventory. Search responses have `results`.
+Use `category=<slug>` to filter. For broad availability questions, include current
+categories and representative entries with package names and short descriptions;
+distinguish category filters from categories with published entries. Discovery
+is read-only; the `plugins` tool searches plugins, not Templates.
+
+When asked to install a Template, select its published release in **Customize →
+Templates → Add**. Templates are available by default, without a Labs switch.
+An explicit `gateway.controlUi.experimental.templates: false` remains an advanced
+opt-out; ask the administrator to enable it if disabled. Public registry reads
+are independent of that setting. Review workspace
+files, skills/plugins, MCP servers, and automations, and complete required
+trust/capability consent. Verify the new agent and report any remaining setup.
+
+For a reviewed local package, use `openclaw templates inspect <path>`, then
+`openclaw templates add <path> --dry-run --json` to preview and
+`openclaw templates add <path>` to apply. The CLI accepts a local package directory
+or `CLAW.md` path, or a ClawHub Template reference (`@publisher/slug`). See
+[Template review and Add details](https://docs.openclaw.ai/cli/templates).
+
+## Manage installed skills
+
+```bash
+openclaw skills list
+openclaw skills check
+openclaw skills update my-skill
+openclaw skills update --all
+```
+
+Use `--global` with `install` or `update` to manage skills shared by all local
+agents.
+
+## Remove an installed skill
+
+Uninstall when the user asks. If the standalone ClawHub CLI is not
+installed, install it explicitly:
 
 ```bash
 npm i -g clawhub
+clawhub uninstall @owner/my-skill
 ```
 
-Auth (publish)
+The CLI asks for confirmation before removing the skill and its lockfile entry.
+Use the original agent workspace for agent-specific skills or the OpenClaw
+state directory for skills installed with `--global`:
 
 ```bash
+clawhub --workdir /path/to/agent-workspace uninstall @owner/my-skill
+clawhub --workdir ~/.openclaw uninstall @owner/my-skill
+```
+
+If `OPENCLAW_STATE_DIR` is set, use its value instead of `~/.openclaw`:
+
+```bash
+clawhub --workdir "$OPENCLAW_STATE_DIR" uninstall @owner/my-skill
+```
+
+The default skills watcher refreshes the available skills on the next agent
+turn. If watching is disabled, start a new session.
+
+## Publish skills
+
+Install the standalone ClawHub CLI for publisher workflows:
+
+```bash
+npm i -g clawhub
 clawhub login
 clawhub whoami
 ```
 
-Search
+Publish or sync skills:
 
 ```bash
-clawhub search "postgres backups"
+clawhub skill publish ./my-skill
+clawhub skill publish ./my-skill --version 1.2.3
+clawhub sync --all
 ```
 
-Install
+## Notes
 
-```bash
-clawhub install my-skill
-clawhub install my-skill --version 1.2.3
-```
-
-Update (hash-based match + upgrade)
-
-```bash
-clawhub update my-skill
-clawhub update my-skill --version 1.2.3
-clawhub update --all
-clawhub update my-skill --force
-clawhub update --all --no-input --force
-```
-
-List
-
-```bash
-clawhub list
-```
-
-Publish
-
-```bash
-clawhub publish ./my-skill --slug my-skill --name "My Skill" --version 1.2.0 --changelog "Fixes + docs"
-```
-
-Notes
-
-- Default registry: https://clawhub.com (override with CLAWHUB_REGISTRY or --registry)
-- Default workdir: cwd (falls back to OpenClaw workspace); install dir: ./skills (override with --workdir / --dir / CLAWHUB_WORKDIR)
-- Update command hashes local files, resolves matching version, and upgrades to latest unless --version is set
+- Public registry: https://clawhub.ai
+- `openclaw skills install` installs into the active workspace by default.
+- Shared installs use `--global` and are visible to all local agents unless
+  agent allowlists narrow them.

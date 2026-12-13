@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Request
 
-from ..db.schema import check_tables_exist, get_schema_version
+from ..db.schema import ALL_TABLES, check_tables_exist, get_schema_version
 
 router = APIRouter()
 
@@ -26,11 +26,7 @@ async def health(request: Request):
         try:
             tables = await check_tables_exist(pool)
         except Exception:
-            tables = {t: False for t in [
-                "ORACLAW_META", "ORACLAW_FILES", "ORACLAW_CHUNKS",
-                "ORACLAW_MEMORIES", "ORACLAW_EMBEDDING_CACHE",
-                "ORACLAW_SESSIONS", "ORACLAW_TRANSCRIPTS", "ORACLAW_CONFIG",
-            ]}
+            tables = {t: False for t in ALL_TABLES}
         try:
             schema_version = await get_schema_version(pool)
         except Exception:

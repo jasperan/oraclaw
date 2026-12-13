@@ -1,56 +1,97 @@
-import OpenClawKit
 import CoreLocation
 import Foundation
+import OpenClawKit
+import UIKit
 
 @MainActor
-final class LocationService: NSObject, CLLocationManagerDelegate, LocationServiceCommon {
+final class LocationService: NSObject, CLLocationManagerDelegate, ConcurrentLocationServiceCommon, LocationServicing {
     enum Error: Swift.Error {
         case timeout
         case unavailable
     }
 
     private let manager = CLLocationManager()
-    private var authContinuation: CheckedContinuation<CLAuthorizationStatus, Never>?
-    private var locationContinuation: CheckedContinuation<CLLocation, Swift.Error>?
-    private var updatesContinuation: AsyncStream<CLLocation>.Continuation?
-    private var isStreaming = false
+    private let applicationNotifications: NotificationCenter
+    private let applicationIsActive: @MainActor () -> Bool
+    private let authorizationSleep: @MainActor (Duration) async throws -> Void
+    private struct AuthorizationWait {
+        let requiresDeterminedStatus: Bool
+        let continuation: CheckedContinuation<CLAuthorizationStatus, Never>
+        var fallback: Task<Void, Never>?
+    }
+
+    private var authorizationWaits: [UUID: AuthorizationWait] = [:]
+    var locationRequestContinuations: [UUID: CheckedContinuation<CLLocation, Swift.Error>] = [:]
+    private var cachedAuthorizationSnapshot = LocationAuthorizationSnapshot.undetermined
+    private var authorizationChangeHandler: (@MainActor @Sendable (LocationAuthorizationSnapshot) -> Void)?
     private var significantLocationCallback: (@Sendable (CLLocation) -> Void)?
-    private var isMonitoringSignificantChanges = false
 
     var locationManager: CLLocationManager {
         self.manager
     }
 
-    var locationRequestContinuation: CheckedContinuation<CLLocation, Swift.Error>? {
-        get { self.locationContinuation }
-        set { self.locationContinuation = newValue }
+    override convenience init() {
+        self.init(applicationIsActive: { UIApplication.shared.applicationState == .active })
     }
 
-    override init() {
+    init(
+        applicationNotifications: NotificationCenter = .default,
+        applicationIsActive: @escaping @MainActor () -> Bool,
+        authorizationSleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) })
+    {
+        self.applicationNotifications = applicationNotifications
+        self.applicationIsActive = applicationIsActive
+        self.authorizationSleep = authorizationSleep
         super.init()
         self.configureLocationManager()
     }
 
-    func ensureAuthorization(mode: OpenClawLocationMode) async -> CLAuthorizationStatus {
-        guard CLLocationManager.locationServicesEnabled() else { return .denied }
+    static func servicesEnabled() async -> Bool {
+        await Task.detached(priority: .utility) {
+            CLLocationManager.locationServicesEnabled()
+        }.value
+    }
 
-        let status = self.manager.authorizationStatus
+    func authorizationStatus() -> CLAuthorizationStatus {
+        self.cachedAuthorizationSnapshot.authorizationStatus
+    }
+
+    func accuracyAuthorization() -> CLAccuracyAuthorization {
+        self.cachedAuthorizationSnapshot.accuracyAuthorization
+    }
+
+    func authorizationSnapshot() -> LocationAuthorizationSnapshot {
+        self.cachedAuthorizationSnapshot
+    }
+
+    func ensureAuthorization(
+        mode: OpenClawLocationMode,
+        isCurrent: @MainActor () -> Bool) async -> CLAuthorizationStatus
+    {
+        guard !Task.isCancelled, isCurrent() else { return self.authorizationStatus() }
+        let servicesEnabled = await Self.servicesEnabled()
+        guard !Task.isCancelled, isCurrent() else { return self.authorizationStatus() }
+        guard servicesEnabled else { return .denied }
+
+        let status = self.authorizationStatus()
         if status == .notDetermined {
-            self.manager.requestWhenInUseAuthorization()
-            let updated = await self.awaitAuthorizationChange()
+            let updated = await self.requestAuthorization(requiresDeterminedStatus: true, isCurrent: isCurrent) {
+                self.manager.requestWhenInUseAuthorization()
+            }
             if mode != .always { return updated }
         }
 
         if mode == .always {
-            let current = self.manager.authorizationStatus
+            let current = self.authorizationStatus()
             if current == .authorizedWhenInUse {
-                self.manager.requestAlwaysAuthorization()
-                return await self.awaitAuthorizationChange()
+                return await self.requestAuthorization(requiresDeterminedStatus: false, isCurrent: isCurrent) {
+                    self.manager.requestAlwaysAuthorization()
+                }
             }
             return current
         }
 
-        return self.manager.authorizationStatus
+        return self.authorizationStatus()
     }
 
     func currentLocation(
@@ -67,112 +108,169 @@ final class LocationService: NSObject, CLLocationManagerDelegate, LocationServic
             timeoutMs: timeoutMs,
             request: { try await self.requestLocationOnce() },
             withTimeout: { timeoutMs, operation in
-                try await self.withTimeout(timeoutMs: timeoutMs, operation: operation)
+                try await AsyncTimeout.withTimeoutMs(
+                    timeoutMs: timeoutMs,
+                    onTimeout: { Error.timeout },
+                    operation: operation)
             })
     }
 
-    private func awaitAuthorizationChange() async -> CLAuthorizationStatus {
-        await withCheckedContinuation { cont in
-            self.authContinuation = cont
-        }
-    }
-
-    private func withTimeout<T: Sendable>(
-        timeoutMs: Int,
-        operation: @escaping @Sendable () async throws -> T) async throws -> T
+    func requestAuthorization(
+        requiresDeterminedStatus: Bool,
+        isCurrent: @MainActor () -> Bool,
+        request: () -> Void) async -> CLAuthorizationStatus
     {
-        try await AsyncTimeout.withTimeoutMs(timeoutMs: timeoutMs, onTimeout: { Error.timeout }, operation: operation)
-    }
-
-    func startLocationUpdates(
-        desiredAccuracy: OpenClawLocationAccuracy,
-        significantChangesOnly: Bool) -> AsyncStream<CLLocation>
-    {
-        self.stopLocationUpdates()
-
-        self.manager.desiredAccuracy = LocationCurrentRequest.accuracyValue(desiredAccuracy)
-        self.manager.pausesLocationUpdatesAutomatically = true
-        self.manager.allowsBackgroundLocationUpdates = true
-
-        self.isStreaming = true
-        if significantChangesOnly {
-            self.manager.startMonitoringSignificantLocationChanges()
-        } else {
-            self.manager.startUpdatingLocation()
-        }
-
-        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            self.updatesContinuation = continuation
-            continuation.onTermination = { @Sendable _ in
-                Task { @MainActor in
-                    self.stopLocationUpdates()
+        let waitID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, isCurrent() else {
+                    continuation.resume(returning: self.authorizationStatus())
+                    return
                 }
+                if self.authorizationWaits.isEmpty {
+                    self.observeAuthorizationActivity()
+                }
+                self.authorizationWaits[waitID] = AuthorizationWait(
+                    requiresDeterminedStatus: requiresDeterminedStatus,
+                    continuation: continuation)
+                if self.applicationIsActive() {
+                    self.armAuthorizationFallback(waitID: waitID, delay: .milliseconds(1500))
+                }
+                request()
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.finishAuthorizationWait(waitID: waitID, status: self.authorizationStatus())
             }
         }
     }
 
-    func stopLocationUpdates() {
-        guard self.isStreaming else { return }
-        self.isStreaming = false
-        self.manager.stopUpdatingLocation()
-        self.manager.stopMonitoringSignificantLocationChanges()
-        self.updatesContinuation?.finish()
-        self.updatesContinuation = nil
+    private func observeAuthorizationActivity() {
+        self.applicationNotifications.addObserver(
+            self,
+            selector: #selector(self.authorizationApplicationWillResignActive(_:)),
+            name: UIApplication.willResignActiveNotification,
+            object: nil)
+        self.applicationNotifications.addObserver(
+            self,
+            selector: #selector(self.authorizationApplicationDidBecomeActive(_:)),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil)
+    }
+
+    @objc private func authorizationApplicationWillResignActive(_: Notification) {
+        for waitID in Array(self.authorizationWaits.keys) {
+            self.authorizationWaits[waitID]?.fallback?.cancel()
+            self.authorizationWaits[waitID]?.fallback = nil
+        }
+    }
+
+    @objc private func authorizationApplicationDidBecomeActive(_: Notification) {
+        let status = self.authorizationStatus()
+        for (waitID, wait) in self.authorizationWaits {
+            let delay: Duration = Self.shouldCompleteAuthorizationWait(
+                status: status, requiresDeterminedStatus: wait.requiresDeterminedStatus)
+                ? .milliseconds(100) : .milliseconds(1500)
+            self.armAuthorizationFallback(waitID: waitID, delay: delay)
+        }
+    }
+
+    private func armAuthorizationFallback(waitID: UUID, delay: Duration) {
+        guard let wait = self.authorizationWaits[waitID], wait.fallback == nil else { return }
+        let sleep = self.authorizationSleep
+        let fallback = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            do {
+                try await sleep(delay)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.authorizationWaits[waitID]?.fallback = nil
+            guard self.applicationIsActive() else { return }
+            self.finishAuthorizationWait(waitID: waitID, status: self.authorizationStatus())
+        }
+        self.authorizationWaits[waitID]?.fallback = fallback
+    }
+
+    nonisolated static func shouldCompleteAuthorizationWait(
+        status: CLAuthorizationStatus,
+        requiresDeterminedStatus: Bool,
+        allowUndeterminedFallback: Bool = false) -> Bool
+    {
+        allowUndeterminedFallback || !requiresDeterminedStatus || status != .notDetermined
+    }
+
+    private func finishAuthorizationWait(waitID: UUID, status: CLAuthorizationStatus) {
+        guard let wait = self.authorizationWaits.removeValue(forKey: waitID) else { return }
+        wait.fallback?.cancel()
+        if self.authorizationWaits.isEmpty {
+            self.applicationNotifications.removeObserver(
+                self, name: UIApplication.willResignActiveNotification, object: nil)
+            self.applicationNotifications.removeObserver(
+                self, name: UIApplication.didBecomeActiveNotification, object: nil)
+        }
+        wait.continuation.resume(returning: status)
     }
 
     func startMonitoringSignificantLocationChanges(onUpdate: @escaping @Sendable (CLLocation) -> Void) {
+        let wasMonitoring = self.significantLocationCallback != nil
         self.significantLocationCallback = onUpdate
-        guard !self.isMonitoringSignificantChanges else { return }
-        self.isMonitoringSignificantChanges = true
+        guard !wasMonitoring else { return }
         self.manager.startMonitoringSignificantLocationChanges()
     }
 
+    func setBackgroundLocationUpdatesEnabled(_ enabled: Bool) {
+        self.manager.allowsBackgroundLocationUpdates = enabled
+    }
+
+    func setAuthorizationChangeHandler(
+        _ handler: @escaping @MainActor @Sendable (LocationAuthorizationSnapshot) -> Void)
+    {
+        self.authorizationChangeHandler = handler
+    }
+
     func stopMonitoringSignificantLocationChanges() {
-        guard self.isMonitoringSignificantChanges else { return }
-        self.isMonitoringSignificantChanges = false
         self.significantLocationCallback = nil
         self.manager.stopMonitoringSignificantLocationChanges()
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        let status = manager.authorizationStatus
+        let snapshot = LocationAuthorizationSnapshot(
+            authorizationStatus: manager.authorizationStatus,
+            accuracyAuthorization: manager.accuracyAuthorization)
         Task { @MainActor in
-            if let cont = self.authContinuation {
-                self.authContinuation = nil
-                cont.resume(returning: status)
-            }
+            self.applyAuthorizationSnapshot(snapshot)
+        }
+    }
+
+    func applyAuthorizationSnapshot(_ snapshot: LocationAuthorizationSnapshot) {
+        self.cachedAuthorizationSnapshot = snapshot
+        self.authorizationChangeHandler?(snapshot)
+        for (waitID, wait) in self.authorizationWaits {
+            guard Self.shouldCompleteAuthorizationWait(
+                status: snapshot.authorizationStatus, requiresDeterminedStatus: wait.requiresDeterminedStatus)
+            else { continue }
+            self.finishAuthorizationWait(waitID: waitID, status: snapshot.authorizationStatus)
         }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        let locs = locations
         Task { @MainActor in
-            // Resolve the one-shot continuation first (if any).
-            if let cont = self.locationContinuation {
-                self.locationContinuation = nil
-                if let latest = locs.last {
-                    cont.resume(returning: latest)
-                } else {
-                    cont.resume(throwing: Error.unavailable)
-                }
-                // Don't return — also forward to significant-change callback below
-                // so both consumers receive updates when both are active.
+            if let latest = locations.last {
+                self.completeLocationRequests(with: .success(latest))
+            } else {
+                self.completeLocationRequests(with: .failure(Error.unavailable))
             }
-            if let callback = self.significantLocationCallback, let latest = locs.last {
+            if let callback = self.significantLocationCallback, let latest = locations.last {
                 callback(latest)
-            }
-            if let latest = locs.last, let updates = self.updatesContinuation {
-                updates.yield(latest)
             }
         }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Swift.Error) {
-        let err = error
         Task { @MainActor in
-            guard let cont = self.locationContinuation else { return }
-            self.locationContinuation = nil
-            cont.resume(throwing: err)
+            self.completeLocationRequests(with: .failure(error))
         }
     }
 }

@@ -1,789 +1,570 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
-import { createToolSummaryPreviewTranscriptLines } from "./session-preview.test-helpers.js";
 import {
-  archiveSessionTranscripts,
-  readFirstUserMessageFromTranscript,
-  readLastMessagePreviewFromTranscript,
-  readSessionMessages,
-  readSessionTitleFieldsFromTranscript,
-  readSessionPreviewItemsFromTranscript,
+  estimateStringChars,
+  estimateTokensFromChars,
+} from "@openclaw/normalization-core/cjk-chars";
+import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { createNoisyPngBuffer } from "../../test/helpers/image-fixtures.js";
+import { observeMainThreadFs } from "../test-utils/main-thread-fs-spies.test-support.js";
+import { projectChatDisplayMessages } from "./chat-display-projection.js";
+import { buildSessionPreviewItems } from "./session-display-projection.js";
+import { ArchivedTranscriptReader } from "./session-transcript-archive-reader.js";
+import {
+  createArchiveSourceSnapshotFixture,
+  createResetKeptTailTranscriptFixture,
+} from "./session-transcript-archive.test-support.js";
+import { resolveSessionTranscriptCandidatesAsync } from "./session-transcript-files.fs.js";
+import { collectSessionTranscriptMessages } from "./session-transcript-source-pages.js";
+import {
+  readLatestSessionUsageFromTranscriptFileAsync,
   resolveSessionTranscriptCandidates,
 } from "./session-utils.fs.js";
 
-function registerTempSessionStore(
-  prefix: string,
-  assignPaths: (tmpDir: string, storePath: string) => void,
+let tmpDir: string;
+let id: string;
+let nextId = 0;
+beforeEach(() => {
+  id = `transcript-${++nextId}`;
+});
+let storePath: string;
+let imageData: string;
+let imageBytes: number;
+const requireRecord = createRequireRecord("object", "expected-label");
+const textBlock = (text: string) => ({ type: "text", text });
+const messageRow = (role: string, content: unknown, extra = {}) => ({ role, content, ...extra });
+const assistant = (extra: Record<string, unknown>) => ({ role: "assistant", ...extra });
+const artifact = (role: string, content: unknown) => ({ message: messageRow(role, content) });
+const imageSource = (data: string, media_type = "image/png") => ({
+  type: "base64",
+  media_type,
+  data,
+});
+const nativeImage = (data: string) => ({ type: "image", data });
+const omittedImage = (bytes = imageBytes) => ({ type: "image", omitted: true, bytes });
+const archiveTimestamp = "2026-08-28T00-00-00.000Z";
+const signedText = (text: string, phase: string, signatureId?: string) => ({
+  type: "text",
+  text,
+  textSignature: JSON.stringify({ v: 1, ...(signatureId ? { id: signatureId } : {}), phase }),
+});
+
+beforeAll(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-session-fs-test-"));
+  storePath = path.join(tmpDir, "sessions.json");
+  const image = createNoisyPngBuffer(320, 320);
+  imageData = image.toString("base64");
+  imageBytes = image.length;
+});
+afterEach(() => vi.restoreAllMocks());
+afterAll(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+function writeRecords(file: string, records: unknown[]) {
+  fs.writeFileSync(file, records.map((record) => JSON.stringify(record)).join("\n"));
+  return file;
+}
+
+function archive(
+  records: unknown[],
+  { stem = id, timestamp = archiveTimestamp, header = id } = {},
 ) {
-  let dir = "";
-  beforeAll(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-    assignPaths(dir, path.join(dir, "sessions.json"));
-  });
-  afterAll(() => {
-    if (dir) {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  return writeRecords(path.join(tmpDir, `${stem}.jsonl.reset.${timestamp}`), [
+    { type: "session", version: 3, id: header },
+    ...records,
+  ]);
 }
 
-function writeTranscript(tmpDir: string, sessionId: string, lines: unknown[]): string {
-  const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-  fs.writeFileSync(transcriptPath, lines.map((line) => JSON.stringify(line)).join("\n"), "utf-8");
-  return transcriptPath;
+function message(
+  entryId: string,
+  parentId: string | null | undefined,
+  role: "user" | "assistant" | "toolResult",
+  content: unknown,
+  fields: Record<string, unknown> = {},
+) {
+  return {
+    type: "message",
+    id: entryId,
+    ...(parentId === undefined ? {} : { parentId }),
+    message: { role, content, ...fields },
+  };
 }
 
-function buildBasicSessionTranscript(
-  sessionId: string,
-  userText = "Hello world",
-  assistantText = "Hi there",
-): unknown[] {
-  return [
-    { type: "session", version: 1, id: sessionId },
-    { message: { role: "user", content: userText } },
-    { message: { role: "assistant", content: assistantText } },
-  ];
+function reader(sessionFile?: string) {
+  return new ArchivedTranscriptReader({ sessionId: id, storePath, sessionFile });
 }
 
-describe("readFirstUserMessageFromTranscript", () => {
-  let tmpDir: string;
-  let storePath: string;
+async function full(sessionFile?: string) {
+  const archiveReader = reader(sessionFile);
+  return collectSessionTranscriptMessages(
+    (_scope, options) =>
+      archiveReader.readSourcePage(options, createArchiveSourceSnapshotFixture()),
+    { sessionId: id },
+    { mode: "full", reason: "archive selection" },
+  );
+}
 
-  registerTempSessionStore("openclaw-session-fs-test-", (nextTmpDir, nextStorePath) => {
-    tmpDir = nextTmpDir;
-    storePath = nextStorePath;
-  });
+function contents(messages: unknown[]) {
+  return messages.map((row) => requireRecord(row, "message").content);
+}
 
-  test("extracts first user text across supported content formats", () => {
-    const cases = [
-      {
-        sessionId: "test-session-1",
-        lines: [
-          JSON.stringify({ type: "session", version: 1, id: "test-session-1" }),
-          JSON.stringify({ message: { role: "user", content: "Hello world" } }),
-          JSON.stringify({ message: { role: "assistant", content: "Hi there" } }),
-        ],
-        expected: "Hello world",
+function installShortReads(maxPerCall: number) {
+  const realOpen = fs.promises.open.bind(fs.promises);
+  let calls = 0;
+  vi.spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+    const handle = await realOpen(...args);
+    const read = handle.read.bind(handle);
+    return new Proxy(handle, {
+      get(target, property, receiver) {
+        if (property !== "read") {
+          return Reflect.get(target, property, receiver);
+        }
+        return (buffer: Buffer, offset: number, length: number, position: number | null) => {
+          const capped = position === null ? length : Math.min(length, maxPerCall);
+          calls += Number(capped < length);
+          return read(buffer, offset, capped, position);
+        };
       },
-      {
-        sessionId: "test-session-2",
-        lines: [
-          JSON.stringify({ type: "session", version: 1, id: "test-session-2" }),
-          JSON.stringify({
-            message: {
-              role: "user",
-              content: [{ type: "text", text: "Array message content" }],
-            },
-          }),
-        ],
-        expected: "Array message content",
-      },
-      {
-        sessionId: "test-session-2b",
-        lines: [
-          JSON.stringify({ type: "session", version: 1, id: "test-session-2b" }),
-          JSON.stringify({
-            message: {
-              role: "user",
-              content: [{ type: "input_text", text: "Input text content" }],
-            },
-          }),
-        ],
-        expected: "Input text content",
-      },
-    ] as const;
-
-    for (const testCase of cases) {
-      const transcriptPath = path.join(tmpDir, `${testCase.sessionId}.jsonl`);
-      fs.writeFileSync(transcriptPath, testCase.lines.join("\n"), "utf-8");
-      const result = readFirstUserMessageFromTranscript(testCase.sessionId, storePath);
-      expect(result, testCase.sessionId).toBe(testCase.expected);
-    }
-  });
-  test("skips non-user messages to find first user message", () => {
-    const sessionId = "test-session-3";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({ type: "session", version: 1, id: sessionId }),
-      JSON.stringify({ message: { role: "system", content: "System prompt" } }),
-      JSON.stringify({ message: { role: "assistant", content: "Greeting" } }),
-      JSON.stringify({ message: { role: "user", content: "First user question" } }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readFirstUserMessageFromTranscript(sessionId, storePath);
-    expect(result).toBe("First user question");
-  });
-
-  test("skips inter-session user messages by default", () => {
-    const sessionId = "test-session-inter-session";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({
-        message: {
-          role: "user",
-          content: "Forwarded by session tool",
-          provenance: { kind: "inter_session", sourceTool: "sessions_send" },
-        },
-      }),
-      JSON.stringify({
-        message: { role: "user", content: "Real user message" },
-      }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readFirstUserMessageFromTranscript(sessionId, storePath);
-    expect(result).toBe("Real user message");
-  });
-
-  test("returns null when no user messages exist", () => {
-    const sessionId = "test-session-4";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({ type: "session", version: 1, id: sessionId }),
-      JSON.stringify({ message: { role: "system", content: "System prompt" } }),
-      JSON.stringify({ message: { role: "assistant", content: "Greeting" } }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readFirstUserMessageFromTranscript(sessionId, storePath);
-    expect(result).toBeNull();
-  });
-
-  test("handles malformed JSON lines gracefully", () => {
-    const sessionId = "test-session-5";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      "not valid json",
-      JSON.stringify({ message: { role: "user", content: "Valid message" } }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readFirstUserMessageFromTranscript(sessionId, storePath);
-    expect(result).toBe("Valid message");
-  });
-
-  test("returns null for empty content", () => {
-    const sessionId = "test-session-8";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({ message: { role: "user", content: "" } }),
-      JSON.stringify({ message: { role: "user", content: "Second message" } }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readFirstUserMessageFromTranscript(sessionId, storePath);
-    expect(result).toBe("Second message");
-  });
-});
-
-describe("readLastMessagePreviewFromTranscript", () => {
-  let tmpDir: string;
-  let storePath: string;
-
-  registerTempSessionStore("openclaw-session-fs-test-", (nextTmpDir, nextStorePath) => {
-    tmpDir = nextTmpDir;
-    storePath = nextStorePath;
-  });
-
-  test("returns null for empty file", () => {
-    const sessionId = "test-last-empty";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    fs.writeFileSync(transcriptPath, "", "utf-8");
-
-    const result = readLastMessagePreviewFromTranscript(sessionId, storePath);
-    expect(result).toBeNull();
-  });
-
-  test("returns the last user or assistant message from transcript", () => {
-    const cases = [
-      {
-        sessionId: "test-last-user",
-        lines: [
-          JSON.stringify({ message: { role: "user", content: "First user" } }),
-          JSON.stringify({ message: { role: "assistant", content: "First assistant" } }),
-          JSON.stringify({ message: { role: "user", content: "Last user message" } }),
-        ],
-        expected: "Last user message",
-      },
-      {
-        sessionId: "test-last-assistant",
-        lines: [
-          JSON.stringify({ message: { role: "user", content: "User question" } }),
-          JSON.stringify({ message: { role: "assistant", content: "Final assistant reply" } }),
-        ],
-        expected: "Final assistant reply",
-      },
-    ] as const;
-
-    for (const testCase of cases) {
-      const transcriptPath = path.join(tmpDir, `${testCase.sessionId}.jsonl`);
-      fs.writeFileSync(transcriptPath, testCase.lines.join("\n"), "utf-8");
-      const result = readLastMessagePreviewFromTranscript(testCase.sessionId, storePath);
-      expect(result).toBe(testCase.expected);
-    }
-  });
-
-  test("skips system messages to find last user/assistant", () => {
-    const sessionId = "test-last-skip-system";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({ message: { role: "user", content: "Real last" } }),
-      JSON.stringify({ message: { role: "system", content: "System at end" } }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readLastMessagePreviewFromTranscript(sessionId, storePath);
-    expect(result).toBe("Real last");
-  });
-
-  test("returns null when no user/assistant messages exist", () => {
-    const sessionId = "test-last-no-match";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({ type: "session", version: 1, id: sessionId }),
-      JSON.stringify({ message: { role: "system", content: "Only system" } }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readLastMessagePreviewFromTranscript(sessionId, storePath);
-    expect(result).toBeNull();
-  });
-
-  test("handles malformed JSON lines gracefully (last preview)", () => {
-    const sessionId = "test-last-malformed";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({ message: { role: "user", content: "Valid first" } }),
-      "not valid json at end",
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readLastMessagePreviewFromTranscript(sessionId, storePath);
-    expect(result).toBe("Valid first");
-  });
-
-  test("handles array/output_text content formats", () => {
-    const cases = [
-      {
-        sessionId: "test-last-array",
-        message: {
-          role: "assistant",
-          content: [{ type: "text", text: "Array content response" }],
-        },
-        expected: "Array content response",
-      },
-      {
-        sessionId: "test-last-output-text",
-        message: {
-          role: "assistant",
-          content: [{ type: "output_text", text: "Output text response" }],
-        },
-        expected: "Output text response",
-      },
-    ] as const;
-    for (const testCase of cases) {
-      const transcriptPath = path.join(tmpDir, `${testCase.sessionId}.jsonl`);
-      fs.writeFileSync(transcriptPath, JSON.stringify({ message: testCase.message }), "utf-8");
-      const result = readLastMessagePreviewFromTranscript(testCase.sessionId, storePath);
-      expect(result, testCase.sessionId).toBe(testCase.expected);
-    }
-  });
-
-  test("skips empty content to find previous message", () => {
-    const sessionId = "test-last-skip-empty";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({ message: { role: "assistant", content: "Has content" } }),
-      JSON.stringify({ message: { role: "user", content: "" } }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readLastMessagePreviewFromTranscript(sessionId, storePath);
-    expect(result).toBe("Has content");
-  });
-
-  test("reads from end of large file (16KB window)", () => {
-    const sessionId = "test-last-large";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const padding = JSON.stringify({ message: { role: "user", content: "x".repeat(500) } });
-    const lines: string[] = [];
-    for (let i = 0; i < 30; i++) {
-      lines.push(padding);
-    }
-    lines.push(JSON.stringify({ message: { role: "assistant", content: "Last in large file" } }));
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readLastMessagePreviewFromTranscript(sessionId, storePath);
-    expect(result).toBe("Last in large file");
-  });
-
-  test("handles valid UTF-8 content", () => {
-    const sessionId = "test-last-utf8";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const validLine = JSON.stringify({
-      message: { role: "user", content: "Valid UTF-8: 你好世界 🌍" },
     });
-    fs.writeFileSync(transcriptPath, validLine, "utf-8");
+  });
+  return () => calls;
+}
 
-    const result = readLastMessagePreviewFromTranscript(sessionId, storePath);
-    expect(result).toBe("Valid UTF-8: 你好世界 🌍");
+describe("archive selection", () => {
+  test("places the reset marker between retained and new turns", async () => {
+    archive([
+      { type: "metadata", padding: "x".repeat(20 * 1024) },
+      ...createResetKeptTailTranscriptFixture(),
+    ]);
+    const shortReads = installShortReads(16);
+    const recent = await reader().readRecentWithStats({ maxMessages: 10, maxBytes: 16_384 });
+    for (const rows of [await full(), recent.messages]) {
+      expect(contents(rows)).toEqual([
+        "kept question",
+        "kept answer",
+        [textBlock("Reset")],
+        "new turn",
+      ]);
+    }
+    expect(shortReads()).toBeGreaterThan(1);
   });
 
-  test("strips inline directives from last preview text", () => {
-    const sessionId = "test-last-strip-inline-directives";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({
-        message: {
-          role: "assistant",
-          content: "Hello [[reply_to_current]] world [[audio_as_voice]]",
-        },
-      }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const result = readLastMessagePreviewFromTranscript(sessionId, storePath);
-    expect(result).toBe("Hello  world");
-  });
-});
-
-describe("shared transcript read behaviors", () => {
-  let tmpDir: string;
-  let storePath: string;
-
-  registerTempSessionStore("openclaw-session-fs-test-", (nextTmpDir, nextStorePath) => {
-    tmpDir = nextTmpDir;
-    storePath = nextStorePath;
-  });
-
-  test("returns null for missing transcript files", () => {
-    expect(readFirstUserMessageFromTranscript("missing-session", storePath)).toBeNull();
-    expect(readLastMessagePreviewFromTranscript("missing-session", storePath)).toBeNull();
-  });
-
-  test("uses sessionFile overrides when provided", () => {
-    const sessionId = "test-shared-custom";
-    const firstPath = path.join(tmpDir, "custom-first.jsonl");
-    const lastPath = path.join(tmpDir, "custom-last.jsonl");
-
-    fs.writeFileSync(
-      firstPath,
-      [
-        JSON.stringify({ type: "session", version: 1, id: sessionId }),
-        JSON.stringify({ message: { role: "user", content: "Custom file message" } }),
-      ].join("\n"),
-      "utf-8",
-    );
-    fs.writeFileSync(
-      lastPath,
-      JSON.stringify({ message: { role: "assistant", content: "Custom file last" } }),
-      "utf-8",
-    );
-
-    expect(readFirstUserMessageFromTranscript(sessionId, storePath, firstPath)).toBe(
-      "Custom file message",
-    );
-    expect(readLastMessagePreviewFromTranscript(sessionId, storePath, lastPath)).toBe(
-      "Custom file last",
-    );
-  });
-
-  test("trims whitespace in extracted previews", () => {
-    const firstSessionId = "test-shared-first-trim";
-    const lastSessionId = "test-shared-last-trim";
-
-    fs.writeFileSync(
-      path.join(tmpDir, `${firstSessionId}.jsonl`),
-      JSON.stringify({ message: { role: "user", content: "  Padded message  " } }),
-      "utf-8",
-    );
-    fs.writeFileSync(
-      path.join(tmpDir, `${lastSessionId}.jsonl`),
-      JSON.stringify({ message: { role: "assistant", content: "  Padded response  " } }),
-      "utf-8",
-    );
-
-    expect(readFirstUserMessageFromTranscript(firstSessionId, storePath)).toBe("Padded message");
-    expect(readLastMessagePreviewFromTranscript(lastSessionId, storePath)).toBe("Padded response");
-  });
-});
-
-describe("readSessionTitleFieldsFromTranscript cache", () => {
-  let tmpDir: string;
-  let storePath: string;
-
-  registerTempSessionStore("openclaw-session-fs-test-", (nextTmpDir, nextStorePath) => {
-    tmpDir = nextTmpDir;
-    storePath = nextStorePath;
-  });
-
-  test("returns cached values without re-reading when unchanged", () => {
-    const sessionId = "test-cache-1";
-    writeTranscript(tmpDir, sessionId, buildBasicSessionTranscript(sessionId));
-
-    const readSpy = vi.spyOn(fs, "readSync");
-
-    const first = readSessionTitleFieldsFromTranscript(sessionId, storePath);
-    const readsAfterFirst = readSpy.mock.calls.length;
-    expect(readsAfterFirst).toBeGreaterThan(0);
-
-    const second = readSessionTitleFieldsFromTranscript(sessionId, storePath);
-    expect(second).toEqual(first);
-    expect(readSpy.mock.calls.length).toBe(readsAfterFirst);
-    readSpy.mockRestore();
-  });
-
-  test("invalidates cache when transcript changes", () => {
-    const sessionId = "test-cache-2";
-    const transcriptPath = writeTranscript(
-      tmpDir,
-      sessionId,
-      buildBasicSessionTranscript(sessionId, "First", "Old"),
-    );
-
-    const readSpy = vi.spyOn(fs, "readSync");
-
-    const first = readSessionTitleFieldsFromTranscript(sessionId, storePath);
-    const readsAfterFirst = readSpy.mock.calls.length;
-    expect(first.lastMessagePreview).toBe("Old");
-
-    fs.appendFileSync(
-      transcriptPath,
-      `\n${JSON.stringify({ message: { role: "assistant", content: "New" } })}`,
-      "utf-8",
-    );
-
-    const second = readSessionTitleFieldsFromTranscript(sessionId, storePath);
-    expect(second.lastMessagePreview).toBe("New");
-    expect(readSpy.mock.calls.length).toBeGreaterThan(readsAfterFirst);
-    readSpy.mockRestore();
-  });
-});
-
-describe("readSessionMessages", () => {
-  let tmpDir: string;
-  let storePath: string;
-
-  registerTempSessionStore("openclaw-session-fs-test-", (nextTmpDir, nextStorePath) => {
-    tmpDir = nextTmpDir;
-    storePath = nextStorePath;
-  });
-
-  test("includes synthetic compaction markers for compaction entries", () => {
-    const sessionId = "test-session-compaction";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    const lines = [
-      JSON.stringify({ type: "session", version: 1, id: sessionId }),
-      JSON.stringify({ message: { role: "user", content: "Hello" } }),
-      JSON.stringify({
+  test("keeps active-branch compaction markers reachable through pagination", async () => {
+    archive([
+      message("old-user", null, "user", "old prompt"),
+      message("old-assistant", "old-user", "assistant", "old answer"),
+      {
         type: "compaction",
         id: "comp-1",
         timestamp: "2026-02-07T00:00:00.000Z",
-        summary: "Compacted history",
-        firstKeptEntryId: "x",
-        tokensBefore: 123,
-      }),
-      JSON.stringify({ message: { role: "assistant", content: "World" } }),
-    ];
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-
-    const out = readSessionMessages(sessionId, storePath);
-    expect(out).toHaveLength(3);
-    const marker = out[1] as {
-      role: string;
-      content?: Array<{ text?: string }>;
-      __openclaw?: { kind?: string; id?: string };
-      timestamp?: number;
-    };
-    expect(marker.role).toBe("system");
-    expect(marker.content?.[0]?.text).toBe("Compaction");
-    expect(marker.__openclaw?.kind).toBe("compaction");
-    expect(marker.__openclaw?.id).toBe("comp-1");
-    expect(typeof marker.timestamp).toBe("number");
+      },
+      message("active-user", null, "user", "active prompt"),
+      message("active-assistant", "active-user", "assistant", "active answer"),
+      message("side-branch", "active-assistant", "assistant", "side branch"),
+      { type: "leaf", id: "active-leaf", parentId: "side-branch", targetId: "active-assistant" },
+    ]);
+    const newest = await reader().readPage({ offset: 0, maxMessages: 2 });
+    const oldest = await reader().readPage({ offset: 2, maxMessages: 1 });
+    expect(newest.totalMessages).toBe(3);
+    expect(contents(newest.messages)).toEqual(["active prompt", "active answer"]);
+    expect(oldest.totalMessages).toBe(3);
+    expect(contents(oldest.messages)).toEqual([[textBlock("Compaction")]]);
   });
 
-  test("reads cross-agent absolute sessionFile across store-root layouts", () => {
-    const cases = [
-      {
-        sessionId: "cross-agent-default-root",
-        sessionFile: path.join(
-          tmpDir,
-          "agents",
-          "ops",
-          "sessions",
-          "cross-agent-default-root.jsonl",
-        ),
-        wrongStorePath: path.join(tmpDir, "agents", "main", "sessions", "sessions.json"),
-        message: { role: "user", content: "from-ops" },
-      },
-      {
-        sessionId: "cross-agent-custom-root",
-        sessionFile: path.join(
-          tmpDir,
-          "custom",
-          "agents",
-          "ops",
-          "sessions",
-          "cross-agent-custom-root.jsonl",
-        ),
-        wrongStorePath: path.join(tmpDir, "custom", "agents", "main", "sessions", "sessions.json"),
-        message: { role: "assistant", content: "from-custom-ops" },
-      },
-    ] as const;
+  test("accepts stale generated session archives when the header matches the current session", async () => {
+    id = "00000000-0000-4000-8000-000000000006";
+    const stale = "00000000-0000-4000-8000-000000000007";
+    archive([artifact("assistant", "valid stale-name archive")], { stem: stale });
+    expect(contents(await full(`${stale}.jsonl`))).toEqual(["valid stale-name archive"]);
+  });
 
-    for (const testCase of cases) {
-      fs.mkdirSync(path.dirname(testCase.sessionFile), { recursive: true });
-      fs.writeFileSync(
-        testCase.sessionFile,
+  test("revalidates a custom archive header after same-path replacement", async () => {
+    id = "00000000-0000-4000-8000-00000000000a";
+    const file = archive([artifact("assistant", "matching archive")], {
+      stem: "shared-topic-replaced",
+    });
+    const read = () => full("shared-topic-replaced.jsonl");
+    expect(contents(await read())).toEqual(["matching archive"]);
+    writeRecords(file, [
+      { type: "session", version: 3, id: "00000000-0000-4000-8000-00000000000b" },
+      artifact("assistant", "replaced archive"),
+    ]);
+    await expect(read()).resolves.toEqual([]);
+    await expect(
+      reader("shared-topic-replaced.jsonl").readRecentWithStats({ maxMessages: 1 }),
+    ).resolves.toEqual({ messages: [], totalMessages: 0 });
+  });
+
+  test("uses the newest custom reset archive whose header matches the session", async () => {
+    id = "00000000-0000-4000-8000-000000000008";
+    const stem = "shared-topic-valid-latest";
+    archive([artifact("assistant", "newer canonical archive")]);
+    archive([artifact("assistant", "older valid archive")], {
+      stem,
+      timestamp: "2026-02-16T22-26-35.000Z",
+    });
+    archive([artifact("assistant", "newer invalid archive")], {
+      stem,
+      header: "00000000-0000-4000-8000-000000000009",
+    });
+    const calls = installShortReads(16);
+    expect(contents(await full(`${stem}.jsonl`))).toEqual(["older valid archive"]);
+    expect(calls()).toBeGreaterThan(1);
+  });
+});
+
+describe("artifact usage", () => {
+  function writeUsage(messages: unknown[]) {
+    writeRecords(path.join(tmpDir, `${id}.jsonl`), [
+      { type: "session", version: 1, id },
+      ...messages.map((row) => ({ message: row })),
+    ]);
+  }
+  const usage = () => readLatestSessionUsageFromTranscriptFileAsync(id, storePath);
+
+  test.for(["generated", "relative", "absolute", "indirect-link"])(
+    "aggregates assistant usage without synchronous filesystem calls (%s)",
+    async (mode, context) => {
+      writeUsage([
+        assistant({
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          usage: { input: 1800, output: 400, cacheRead: 600, cost: { total: 0.0055 } },
+        }),
+        assistant({ usage: { input: 2400, output: 250, cacheRead: 900, cost: { total: 0.006 } } }),
+        assistant({ provider: "openclaw", model: "command" }),
+      ]);
+      let selectedStorePath = storePath;
+      let alias: string | undefined;
+      if (mode === "indirect-link") {
+        if (process.platform === "win32") {
+          context.skip();
+        }
+        const main = path.join(tmpDir, id, "agents", "main", "sessions");
+        const worker = path.join(tmpDir, id, "agents", "worker", "sessions");
+        fs.mkdirSync(main, { recursive: true });
+        fs.mkdirSync(path.join(worker, "child"), { recursive: true });
+        fs.copyFileSync(path.join(tmpDir, `${id}.jsonl`), path.join(main, `${id}.jsonl`));
+        writeRecords(path.join(worker, `${id}.jsonl`), [
+          { message: assistant({ usage: { input: 999, output: 999 } }) },
+        ]);
+        fs.symlinkSync(path.join(worker, "child"), path.join(main, "link"), "dir");
+        alias = path.join(main, "alias.jsonl");
+        fs.symlinkSync(`link/../${id}.jsonl`, alias);
+        selectedStorePath = path.join(main, "sessions.json");
+      }
+      using measured = observeMainThreadFs();
+      const sessionFile =
+        mode === "generated"
+          ? undefined
+          : mode === "relative"
+            ? `${id}.jsonl`
+            : (alias ?? path.join(tmpDir, `${id}.jsonl`));
+      const snapshot = await readLatestSessionUsageFromTranscriptFileAsync(
+        id,
+        selectedStorePath,
+        sessionFile,
+      );
+      expect(snapshot).toMatchObject({
+        modelProvider: "anthropic",
+        model: "claude-sonnet-4-6",
+        inputTokens: 4200,
+        outputTokens: 650,
+        cacheRead: 1500,
+        totalTokens: 3550,
+        totalTokensFresh: true,
+      });
+      expect(snapshot?.costUsd).toBeCloseTo(0.0115, 8);
+      expect(measured.stacks()).toEqual([]);
+    },
+  );
+
+  test.each(["command", "delivery-mirror", "gateway-injected", "automation-result"])(
+    "retains a meaningful zero-cost artifact snapshot without a %s model identity",
+    async (model) => {
+      writeUsage([assistant({ provider: "openclaw", model, usage: { cost: { total: 0 } } })]);
+      await expect(usage()).resolves.toEqual({ costUsd: 0 });
+    },
+  );
+
+  test("treats unavailable JSONL context as terminal until a later valid snapshot", async () => {
+    const cliUsage = (tokens: Record<string, unknown>, extra = {}) =>
+      assistant({ provider: "claude-cli", model: "claude-opus-4-7", usage: tokens, ...extra });
+    const old = cliUsage(
+      { input: 128_814, output: 3000, cacheRead: 992_953, totalTokens: 1_124_767 },
+      { api: "cli" },
+    );
+    const unavailable = cliUsage({
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      contextUsage: { state: "unavailable" },
+    });
+    writeUsage([old]);
+    const legacy = await usage();
+    expect(legacy?.contextUsage).toEqual({ state: "unavailable" });
+    expect(legacy?.totalTokens).toBeUndefined();
+    writeUsage([old, unavailable]);
+    const absent = await usage();
+    expect(absent?.contextUsage).toEqual({ state: "unavailable" });
+    expect(absent?.totalTokens).toBeUndefined();
+    expect(absent?.totalTokensFresh).toBeUndefined();
+    writeUsage([
+      old,
+      unavailable,
+      cliUsage({ input: 67_932, output: 2000, cacheRead: 18_944, totalTokens: 88_876 }),
+    ]);
+    expect(await usage()).toMatchObject({ totalTokens: 88_876, totalTokensFresh: true });
+  });
+
+  test("estimates transcript context when local model telemetry is missing", async () => {
+    const prompt = "local prompt ".repeat(200);
+    const answer = "local response ".repeat(120);
+    writeUsage([
+      { role: "user", content: prompt },
+      assistant({
+        provider: "openai-completions",
+        model: "local-llama",
+        content: [{ type: "text", text: answer }],
+      }),
+    ]);
+    expect(await usage()).toMatchObject({
+      modelProvider: "openai-completions",
+      model: "local-llama",
+      totalTokens: estimateTokensFromChars(
+        estimateStringChars(prompt) + estimateStringChars(answer),
+      ),
+      totalTokensFresh: true,
+    });
+  });
+});
+
+describe("transcript path safety", () => {
+  test("drops unsafe session IDs instead of producing traversal paths", async () => {
+    expect(resolveSessionTranscriptCandidates("../etc/passwd", storePath)).toStrictEqual([]);
+    await expect(
+      resolveSessionTranscriptCandidatesAsync("../etc/passwd", storePath),
+    ).resolves.toStrictEqual([]);
+  });
+
+  test("drops unsafe sessionFile candidates and keeps safe fallbacks", async () => {
+    const candidates = resolveSessionTranscriptCandidates("safe", storePath, "../../etc/passwd");
+    await expect(
+      resolveSessionTranscriptCandidatesAsync("safe", storePath, "../../etc/passwd"),
+    ).resolves.toStrictEqual(candidates);
+    expect(candidates.every((candidate) => !candidate.includes("etc/passwd"))).toBe(true);
+    expect(candidates.map((candidate) => path.resolve(candidate))).toContain(
+      path.join(tmpDir, "safe.jsonl"),
+    );
+  });
+});
+
+describe("oversized transcript records", () => {
+  const prefix = textBlock("keep prefix text");
+  const suffix = textBlock("keep suffix text");
+  const document = {
+    type: "document",
+    source: imageSource(Buffer.from("%PDF-1.4\nexample").toString("base64"), "application/pdf"),
+  };
+
+  async function recent() {
+    return (await reader().readRecentWithStats({ maxMessages: 10 })).messages;
+  }
+  function archiveUser(content: unknown, fields: Record<string, unknown> = {}) {
+    return archive([message(id, null, "user", content, fields)]);
+  }
+  function rewrite(file: string, from: string, to: string) {
+    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(from, to));
+  }
+
+  async function expectOversized() {
+    const rows = await recent();
+    expect(rows).toMatchObject([
+      {
+        role: "user",
+        content: [textBlock("[chat.history omitted: message too large]")],
+        __openclaw: { id, truncated: true, reason: "oversized" },
+      },
+    ]);
+    expect(JSON.stringify(rows)).not.toContain(imageData);
+    expect(await reader().readById(id)).toMatchObject({ found: true, oversized: true });
+  }
+
+  test.each([
+    {
+      name: "Anthropic source before type",
+      image: (data: string) => ({
+        source: imageSource(data),
+        cache_control: { type: "ephemeral" },
+        type: "image",
+      }),
+    },
+    {
+      name: "native and Anthropic payloads together",
+      image: (data: string) => ({
+        type: "image",
+        data,
+        source: imageSource(data),
+      }),
+    },
+  ])("preserves recoverable reset-archive text around oversized $name", async ({ name, image }) => {
+    archiveUser([document, prefix, image(imageData), suffix]);
+    const expected = { role: "user", content: [document, prefix, omittedImage(), suffix] };
+    const rows = projectChatDisplayMessages(await recent());
+    expect(rows).toMatchObject([{ ...expected, __openclaw: { id } }]);
+    expect(JSON.stringify(rows)).not.toContain(imageData);
+    if (name === "Anthropic source before type") {
+      expect(JSON.stringify(rows)).toContain('"cache_control":{"type":"ephemeral"}');
+    }
+    expect(await reader().readById(id)).toMatchObject({
+      found: true,
+      oversized: false,
+      message: expected,
+    });
+  });
+
+  test("omits every image even when its data is distant from its type", async () => {
+    const privateImage = Buffer.from("private-image-payload");
+    const privateData = privateImage.toString("base64");
+    const metadata = { data: Buffer.from("notes").toString("base64") };
+    archiveUser([
+      prefix,
+      { type: "image", metadata: { caption: "x".repeat(70 * 1024) }, data: privateData },
+      { type: "image", metadata, data: imageData },
+      suffix,
+    ]);
+    const single = await reader().readById(id);
+    for (const row of [(await recent())[0], single.message]) {
+      expect(row).toMatchObject({
+        content: [
+          prefix,
+          omittedImage(privateImage.length),
+          { type: "image", metadata, omitted: true, bytes: imageBytes },
+          suffix,
+        ],
+      });
+      expect(JSON.stringify(row)).not.toContain(privateData);
+      expect(JSON.stringify(row)).not.toContain(imageData);
+    }
+    expect(single).toMatchObject({ found: true, oversized: false });
+  });
+
+  test("keeps oversized fallback when recovered JSON numbers expand after parsing", async () => {
+    const file = archiveUser([prefix, nativeImage(imageData)], {
+      compactNumbers: "__COMPACT_NUMBERS__",
+    });
+    const numbers = Array.from({ length: 13_000 }, () => "1e20").join(",");
+    rewrite(file, '"__COMPACT_NUMBERS__"', `[${numbers}]`);
+    await expectOversized();
+  });
+
+  test("rejects JSON-escaped transcript recovery marker collisions", async () => {
+    const file = archiveUser([textBlock("__MARKER_SPOOF__"), nativeImage(imageData)]);
+    rewrite(file, '"__MARKER_SPOOF__"', '"\\u005f_openclaw_omitted_image_0__"');
+    await expectOversized();
+  });
+
+  test.each([
+    [
+      "unrelated oversized data",
+      (data: string) => [{ type: "document", source: { type: "base64", data } }],
+    ],
+    ["malformed image base64", (data: string) => [nativeImage(`${data.slice(0, -1)}!`)]],
+    [
+      "oversized non-image residual",
+      (data: string) => [nativeImage(data), textBlock("x".repeat(300 * 1024))],
+    ],
+    [
+      "oversized unrelated data after a small image",
+      (data: string) => [nativeImage("aGVsbG8="), { type: "document", data }],
+    ],
+    [
+      "too many image candidates",
+      (data: string) => [
+        ...Array.from({ length: 33 }, () => nativeImage("aGVsbG8=")),
+        nativeImage(data),
+      ],
+    ],
+  ] as const)("keeps the existing oversized fallback for %s", async (_name, content) => {
+    archiveUser(content(imageData));
+    await expectOversized();
+  });
+
+  test("bounded recent reads do not expose a compact inactive side message", async () => {
+    archive([
+      message("active-root", null, "user", "active root"),
+      {
+        type: "metadata",
+        id: "large-padding",
+        parentId: "active-root",
+        payload: { padding: "x".repeat(16 * 1024) },
+      },
+      message("side-delivery", "active-root", "assistant", "compact side delivery"),
+      { type: "leaf", id: "active-leaf", parentId: "side-delivery", targetId: "active-root" },
+    ]);
+    const readFile = vi.spyOn(fs, "readFileSync");
+    expect(
+      (await reader().readRecentWithStats({ maxMessages: 10, maxBytes: 1024, maxLines: 10 }))
+        .messages,
+    ).toEqual([]);
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  test("readSessionMessagesAsync keeps id-less oversized message placeholders", async () => {
+    const oversized = "w".repeat(300 * 1024);
+    archive([artifact("assistant", oversized)]);
+    const rows = await full();
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows)).toContain("[chat.history omitted: message too large]");
+    expect(JSON.stringify(rows)).not.toContain(oversized);
+  });
+});
+
+describe("buildSessionPreviewItems bounded projection", () => {
+  test("parses only 12 visible signatures from the recovery 1024-row tail", () => {
+    const visible = 704;
+    const hidden = 320;
+    const sourceMessages = Array.from({ length: visible + hidden }, (_, index) => ({
+      role: index < visible ? "assistant" : "toolResult",
+      content: [signedText(`message ${index}`, "final_answer", `preview-${index}`)],
+    }));
+    const sourceText = JSON.stringify(sourceMessages);
+    const messages = sourceMessages;
+    const signatureTexts = new Set(sourceMessages.map((row) => row.content[0]!.textSignature));
+    const parse = vi.spyOn(JSON, "parse");
+    const result = buildSessionPreviewItems(messages, 12, 120);
+    const parsedSignatures = parse.mock.calls.filter(([value]) => signatureTexts.has(value)).length;
+    parse.mockRestore();
+
+    expect(result).toEqual(
+      Array.from({ length: 12 }, (_, index) => ({
+        role: "assistant",
+        text: `message ${visible - 12 + index}`,
+      })),
+    );
+    expect(JSON.stringify(messages)).toBe(sourceText);
+    expect(parsedSignatures).toBe(12);
+  });
+
+  test("returns fewer previews when the input is exhausted", () => {
+    expect(
+      buildSessionPreviewItems(
         [
-          JSON.stringify({ type: "session", version: 1, id: testCase.sessionId }),
-          JSON.stringify({ message: testCase.message }),
-        ].join("\n"),
-        "utf-8",
-      );
-
-      const out = readSessionMessages(
-        testCase.sessionId,
-        testCase.wrongStorePath,
-        testCase.sessionFile,
-      );
-      expect(out).toEqual([testCase.message]);
-    }
-  });
-});
-
-describe("readSessionPreviewItemsFromTranscript", () => {
-  let tmpDir: string;
-  let storePath: string;
-
-  registerTempSessionStore("openclaw-session-preview-test-", (nextTmpDir, nextStorePath) => {
-    tmpDir = nextTmpDir;
-    storePath = nextStorePath;
-  });
-
-  function writeTranscriptLines(sessionId: string, lines: string[]) {
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    fs.writeFileSync(transcriptPath, lines.join("\n"), "utf-8");
-  }
-
-  function readPreview(sessionId: string, maxItems = 3, maxChars = 120) {
-    return readSessionPreviewItemsFromTranscript(
-      sessionId,
-      storePath,
-      undefined,
-      undefined,
-      maxItems,
-      maxChars,
-    );
-  }
-
-  test("returns recent preview items with tool summary", () => {
-    const sessionId = "preview-session";
-    const lines = createToolSummaryPreviewTranscriptLines(sessionId);
-    writeTranscriptLines(sessionId, lines);
-    const result = readPreview(sessionId);
-
-    expect(result.map((item) => item.role)).toEqual(["assistant", "tool", "assistant"]);
-    expect(result[1]?.text).toContain("call weather");
-  });
-
-  test("detects tool calls from tool_use/tool_call blocks and toolName field", () => {
-    const sessionId = "preview-session-tools";
-    const lines = [
-      JSON.stringify({ type: "session", version: 1, id: sessionId }),
-      JSON.stringify({ message: { role: "assistant", content: "Hi" } }),
-      JSON.stringify({
-        message: {
-          role: "assistant",
-          toolName: "camera",
-          content: [
-            { type: "tool_use", name: "read" },
-            { type: "tool_call", name: "write" },
-          ],
-        },
-      }),
-      JSON.stringify({ message: { role: "assistant", content: "Done" } }),
-    ];
-    writeTranscriptLines(sessionId, lines);
-    const result = readPreview(sessionId);
-
-    expect(result.map((item) => item.role)).toEqual(["assistant", "tool", "assistant"]);
-    expect(result[1]?.text).toContain("call");
-    expect(result[1]?.text).toContain("camera");
-    expect(result[1]?.text).toContain("read");
-    // Preview text may not list every tool name; it should at least hint there were multiple calls.
-    expect(result[1]?.text).toMatch(/\+\d+/);
-  });
-
-  test("truncates preview text to max chars", () => {
-    const sessionId = "preview-truncate";
-    const longText = "a".repeat(60);
-    const lines = [JSON.stringify({ message: { role: "assistant", content: longText } })];
-    writeTranscriptLines(sessionId, lines);
-    const result = readPreview(sessionId, 1, 24);
-
-    expect(result).toHaveLength(1);
-    expect(result[0]?.text.length).toBe(24);
-    expect(result[0]?.text.endsWith("...")).toBe(true);
-  });
-
-  test("strips inline directives from preview items", () => {
-    const sessionId = "preview-strip-inline-directives";
-    const lines = [
-      JSON.stringify({
-        message: {
-          role: "assistant",
-          content: "A [[reply_to:abc-123]] B [[audio_as_voice]]",
-        },
-      }),
-    ];
-    writeTranscriptLines(sessionId, lines);
-    const result = readPreview(sessionId, 1, 120);
-
-    expect(result).toHaveLength(1);
-    expect(result[0]?.text).toBe("A  B");
-  });
-});
-
-describe("resolveSessionTranscriptCandidates", () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-  });
-
-  test("fallback candidate uses OPENCLAW_HOME instead of os.homedir()", () => {
-    vi.stubEnv("OPENCLAW_HOME", "/srv/openclaw-home");
-    vi.stubEnv("HOME", "/home/other");
-
-    const candidates = resolveSessionTranscriptCandidates("sess-1", undefined);
-    const fallback = candidates[candidates.length - 1];
-    expect(fallback).toBe(
-      path.join(path.resolve("/srv/openclaw-home"), ".openclaw", "sessions", "sess-1.jsonl"),
-    );
-  });
-});
-
-describe("resolveSessionTranscriptCandidates safety", () => {
-  test("keeps cross-agent absolute sessionFile for standard and custom store roots", () => {
-    const cases = [
-      {
-        storePath: "/tmp/openclaw/agents/main/sessions/sessions.json",
-        sessionFile: "/tmp/openclaw/agents/ops/sessions/sess-safe.jsonl",
-      },
-      {
-        storePath: "/srv/custom/agents/main/sessions/sessions.json",
-        sessionFile: "/srv/custom/agents/ops/sessions/sess-safe.jsonl",
-      },
-    ] as const;
-
-    for (const testCase of cases) {
-      const candidates = resolveSessionTranscriptCandidates(
-        "sess-safe",
-        testCase.storePath,
-        testCase.sessionFile,
-      );
-      expect(candidates.map((value) => path.resolve(value))).toContain(
-        path.resolve(testCase.sessionFile),
-      );
-    }
-  });
-
-  test("drops unsafe session IDs instead of producing traversal paths", () => {
-    const candidates = resolveSessionTranscriptCandidates(
-      "../etc/passwd",
-      "/tmp/openclaw/agents/main/sessions/sessions.json",
-    );
-
-    expect(candidates).toEqual([]);
-  });
-
-  test("drops unsafe sessionFile candidates and keeps safe fallbacks", () => {
-    const storePath = "/tmp/openclaw/agents/main/sessions/sessions.json";
-    const candidates = resolveSessionTranscriptCandidates(
-      "sess-safe",
-      storePath,
-      "../../etc/passwd",
-    );
-    const normalizedCandidates = candidates.map((value) => path.resolve(value));
-    const expectedFallback = path.resolve(path.dirname(storePath), "sess-safe.jsonl");
-
-    expect(candidates.some((value) => value.includes("etc/passwd"))).toBe(false);
-    expect(normalizedCandidates).toContain(expectedFallback);
-  });
-});
-
-describe("archiveSessionTranscripts", () => {
-  let tmpDir: string;
-  let storePath: string;
-
-  registerTempSessionStore("openclaw-archive-test-", (nextTmpDir, nextStorePath) => {
-    tmpDir = nextTmpDir;
-    storePath = nextStorePath;
-  });
-
-  beforeAll(() => {
-    vi.stubEnv("OPENCLAW_HOME", tmpDir);
-  });
-
-  afterAll(() => {
-    vi.unstubAllEnvs();
-  });
-
-  test("archives transcript from default and explicit sessionFile paths", () => {
-    const cases = [
-      {
-        sessionId: "sess-archive-1",
-        transcriptPath: path.join(tmpDir, "sess-archive-1.jsonl"),
-        args: { sessionId: "sess-archive-1", storePath, reason: "reset" as const },
-      },
-      {
-        sessionId: "sess-archive-2",
-        transcriptPath: path.join(tmpDir, "custom-transcript.jsonl"),
-        args: {
-          sessionId: "sess-archive-2",
-          storePath: undefined,
-          sessionFile: path.join(tmpDir, "custom-transcript.jsonl"),
-          reason: "reset" as const,
-        },
-      },
-    ] as const;
-
-    for (const testCase of cases) {
-      fs.writeFileSync(testCase.transcriptPath, '{"type":"session"}\n', "utf-8");
-      const archived = archiveSessionTranscripts(testCase.args);
-      expect(archived).toHaveLength(1);
-      expect(archived[0]).toContain(".reset.");
-      expect(fs.existsSync(testCase.transcriptPath)).toBe(false);
-      expect(fs.existsSync(archived[0])).toBe(true);
-    }
-  });
-
-  test("returns empty array when no transcript files exist", () => {
-    const archived = archiveSessionTranscripts({
-      sessionId: "nonexistent-session",
-      storePath,
-      reason: "reset",
-    });
-
-    expect(archived).toEqual([]);
-  });
-
-  test("skips files that do not exist and archives only existing ones", () => {
-    const sessionId = "sess-archive-3";
-    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`);
-    fs.writeFileSync(transcriptPath, '{"type":"session"}\n', "utf-8");
-
-    const archived = archiveSessionTranscripts({
-      sessionId,
-      storePath,
-      sessionFile: "/nonexistent/path/file.jsonl",
-      reason: "deleted",
-    });
-
-    expect(archived).toHaveLength(1);
-    expect(archived[0]).toContain(".deleted.");
-    expect(fs.existsSync(transcriptPath)).toBe(false);
+          null,
+          {},
+          messageRow("user", "first"),
+          messageRow("toolResult", "hidden"),
+          messageRow("assistant", "last"),
+        ],
+        12,
+        120,
+      ),
+    ).toEqual([
+      { role: "user", text: "first" },
+      { role: "assistant", text: "last" },
+    ]);
   });
 });

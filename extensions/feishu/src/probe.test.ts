@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { probeFeishu, registerFeishuAiAgent } from "./probe.js";
 
 const createFeishuClientMock = vi.hoisted(() => vi.fn());
 
@@ -6,266 +7,119 @@ vi.mock("./client.js", () => ({
   createFeishuClient: createFeishuClientMock,
 }));
 
-import { FEISHU_PROBE_REQUEST_TIMEOUT_MS, probeFeishu, clearProbeCache } from "./probe.js";
+const FEISHU_PROBE_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_CREDS = { accountId: "probe-0", appId: "cli_123", appSecret: "secret" }; // pragma: allowlist secret
+let defaultAccountSequence = 0;
+afterAll(() => {
+  vi.doUnmock("./client.js");
+  vi.resetModules();
+});
 
-function makeRequestFn(response: Record<string, unknown>) {
-  return vi.fn().mockResolvedValue(response);
-}
-
-function setupClient(response: Record<string, unknown>) {
-  const requestFn = makeRequestFn(response);
+function setupClient(response: Record<string, unknown> | Error) {
+  const requestFn = vi.fn();
+  if (response instanceof Error) {
+    requestFn.mockRejectedValue(response);
+  } else {
+    requestFn.mockResolvedValue(response);
+  }
   createFeishuClientMock.mockReturnValue({ request: requestFn });
   return requestFn;
 }
 
 describe("probeFeishu", () => {
   beforeEach(() => {
-    clearProbeCache();
+    defaultAccountSequence += 1;
+    DEFAULT_CREDS.accountId = `probe-${defaultAccountSequence}`;
     vi.restoreAllMocks();
+    vi.useFakeTimers();
   });
-
-  afterEach(() => {
-    clearProbeCache();
-  });
-
-  it("returns error when credentials are missing", async () => {
-    const result = await probeFeishu();
-    expect(result).toEqual({ ok: false, error: "missing credentials (appId, appSecret)" });
-  });
-
-  it("returns error when appId is missing", async () => {
-    const result = await probeFeishu({ appSecret: "secret" } as never); // pragma: allowlist secret
-    expect(result).toEqual({ ok: false, error: "missing credentials (appId, appSecret)" });
-  });
+  afterEach(() => vi.useRealTimers());
 
   it("returns error when appSecret is missing", async () => {
     const result = await probeFeishu({ appId: "cli_123" } as never);
     expect(result).toEqual({ ok: false, error: "missing credentials (appId, appSecret)" });
   });
 
-  it("returns bot info on successful probe", async () => {
-    const requestFn = setupClient({
-      code: 0,
-      bot: { bot_name: "TestBot", open_id: "ou_abc123" },
-    });
-
-    const result = await probeFeishu({ appId: "cli_123", appSecret: "secret" }); // pragma: allowlist secret
-    expect(result).toEqual({
-      ok: true,
-      appId: "cli_123",
-      botName: "TestBot",
-      botOpenId: "ou_abc123",
-    });
-    expect(requestFn).toHaveBeenCalledTimes(1);
+  it.each([
+    ["probe", probeFeishu, { ok: false, appId: "cli_123", error: "check timed out after 1000ms" }],
+    ["AI-agent registration", registerFeishuAiAgent, { ok: false, reason: "timeout" }],
+  ] as const)("bounds %s request timeouts", async (_name, run, expected) => {
+    createFeishuClientMock.mockReturnValue({ request: vi.fn(() => new Promise(() => {})) });
+    const promise = run(DEFAULT_CREDS, run === probeFeishu ? { timeoutMs: 1_000 } : {});
+    await vi.advanceTimersByTimeAsync(FEISHU_PROBE_REQUEST_TIMEOUT_MS);
+    await expect(promise).resolves.toEqual(expected);
   });
 
-  it("passes the probe timeout to the Feishu request", async () => {
-    const requestFn = setupClient({
-      code: 0,
-      bot: { bot_name: "TestBot", open_id: "ou_abc123" },
-    });
-
-    await probeFeishu({ appId: "cli_123", appSecret: "secret" }); // pragma: allowlist secret
-
-    expect(requestFn).toHaveBeenCalledWith(
-      expect.objectContaining({
-        method: "GET",
-        url: "/open-apis/bot/v3/info",
-        timeout: FEISHU_PROBE_REQUEST_TIMEOUT_MS,
-      }),
-    );
-  });
-
-  it("returns timeout error when request exceeds timeout", async () => {
-    vi.useFakeTimers();
-    try {
-      const requestFn = vi.fn().mockImplementation(() => new Promise(() => {}));
-      createFeishuClientMock.mockReturnValue({ request: requestFn });
-
-      const promise = probeFeishu({ appId: "cli_123", appSecret: "secret" }, { timeoutMs: 1_000 });
-      await vi.advanceTimersByTimeAsync(1_000);
-      const result = await promise;
-
-      expect(result).toMatchObject({ ok: false, error: "probe timed out after 1000ms" });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("returns aborted when abort signal is already aborted", async () => {
+  it.each([
+    ["probe", probeFeishu, { ok: false, appId: "cli_123", error: "check aborted" }],
+    ["AI-agent registration", registerFeishuAiAgent, { ok: false, reason: "aborted" }],
+  ] as const)("does not start %s after abort", async (_name, run, expected) => {
     createFeishuClientMock.mockClear();
-    const abortController = new AbortController();
-    abortController.abort();
-
-    const result = await probeFeishu(
-      { appId: "cli_123", appSecret: "secret" }, // pragma: allowlist secret
-      { abortSignal: abortController.signal },
+    await expect(run(DEFAULT_CREDS, { abortSignal: AbortSignal.abort() })).resolves.toEqual(
+      expected,
     );
-
-    expect(result).toMatchObject({ ok: false, error: "probe aborted" });
     expect(createFeishuClientMock).not.toHaveBeenCalled();
   });
-  it("returns cached result on subsequent calls within TTL", async () => {
-    const requestFn = setupClient({
-      code: 0,
-      bot: { bot_name: "TestBot", open_id: "ou_abc123" },
-    });
 
-    const creds = { appId: "cli_123", appSecret: "secret" }; // pragma: allowlist secret
-    const first = await probeFeishu(creds);
-    const second = await probeFeishu(creds);
-
-    expect(first).toEqual(second);
-    // Only one API call should have been made
-    expect(requestFn).toHaveBeenCalledTimes(1);
+  it.each([
+    [{ code: 99, msg: "token expired" }, "API error: token expired"],
+    [new Error("network error"), "network error"],
+    [{ code: 0, bot: { app_name: "MissingId" } }, "API response missing bot open_id"],
+  ] as const)("caches failed probes for the error TTL: %s", async (response, error) => {
+    const request = setupClient(response);
+    const expected = { ok: false, appId: "cli_123", error };
+    await expect(probeFeishu(DEFAULT_CREDS)).resolves.toEqual(expected);
+    vi.setSystemTime(Date.now() + 20 * 60_000);
+    await expect(probeFeishu(DEFAULT_CREDS)).resolves.toEqual(expected);
+    expect(request).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(60_001);
+    await probeFeishu(DEFAULT_CREDS);
+    expect(request).toHaveBeenCalledTimes(2);
   });
 
-  it("makes a fresh API call after cache expires", async () => {
-    vi.useFakeTimers();
-    try {
-      const requestFn = setupClient({
-        code: 0,
-        bot: { bot_name: "TestBot", open_id: "ou_abc123" },
-      });
-
-      const creds = { appId: "cli_123", appSecret: "secret" }; // pragma: allowlist secret
-      await probeFeishu(creds);
-      expect(requestFn).toHaveBeenCalledTimes(1);
-
-      // Advance time past the success TTL
-      vi.advanceTimersByTime(10 * 60 * 1000 + 1);
-
-      await probeFeishu(creds);
-      expect(requestFn).toHaveBeenCalledTimes(2);
-    } finally {
-      vi.useRealTimers();
+  it("does not reuse cached identity when an account is reassigned to another app", async () => {
+    const requestFn = setupClient({});
+    requestFn
+      .mockResolvedValueOnce({ code: 0, bot: { app_name: "OldBot", open_id: "ou_old" } })
+      .mockResolvedValueOnce({ code: 0, bot: { app_name: "NewBot", open_id: "ou_new" } });
+    for (const version of ["old", "new"]) {
+      const appId = `cli_${version}`;
+      await expect(
+        probeFeishu({ accountId: "acct-switch", appId, appSecret: `secret_${version}` }), // pragma: allowlist secret
+      ).resolves.toMatchObject({ ok: true, appId, botOpenId: `ou_${version}` });
     }
+    expect(requestFn).toHaveBeenCalledTimes(2);
   });
 
-  it("caches failed probe results (API error) for the error TTL", async () => {
-    vi.useFakeTimers();
-    try {
-      const requestFn = makeRequestFn({ code: 99, msg: "token expired" });
-      createFeishuClientMock.mockReturnValue({ request: requestFn });
+  it.each([
+    [
+      "nested bot info",
+      probeFeishu,
+      { code: 0, data: { bot: { app_name: "DataBot", open_id: "ou_data" } } },
+      { ok: true, appId: "cli_123", botName: "DataBot", botOpenId: "ou_data" },
+      { method: "GET", url: "/open-apis/bot/v3/info" },
+    ],
+    [
+      "separate AI-agent registration",
+      registerFeishuAiAgent,
+      { code: 0 },
+      { ok: true },
+      { method: "POST", url: "/open-apis/bot/v1/openclaw_bot/ping", data: { needBotInfo: true } },
+    ],
+  ] as const)("requests %s", async (_name, run, response, expected, request) => {
+    const requestFn = setupClient(response);
+    await expect(run(DEFAULT_CREDS)).resolves.toEqual(expected);
+    expect(requestFn).toHaveBeenCalledWith({
+      ...request,
+      timeout: FEISHU_PROBE_REQUEST_TIMEOUT_MS,
+    });
+  });
 
-      const creds = { appId: "cli_123", appSecret: "secret" }; // pragma: allowlist secret
-      const first = await probeFeishu(creds);
-      const second = await probeFeishu(creds);
-      expect(first).toMatchObject({ ok: false, error: "API error: token expired" });
-      expect(second).toMatchObject({ ok: false, error: "API error: token expired" });
-      expect(requestFn).toHaveBeenCalledTimes(1);
-
-      vi.advanceTimersByTime(60 * 1000 + 1);
-
-      await probeFeishu(creds);
-      expect(requestFn).toHaveBeenCalledTimes(2);
-    } finally {
-      vi.useRealTimers();
+  it.each(["api-error", "request-error"])("contains AI-agent registration %s", async (reason) => {
+    const request = setupClient({ code: 99991403, msg: "quota exhausted" });
+    if (reason === "request-error") {
+      request.mockRejectedValueOnce(new Error("network error"));
     }
-  });
-
-  it("caches thrown request errors for the error TTL", async () => {
-    vi.useFakeTimers();
-    try {
-      const requestFn = vi.fn().mockRejectedValue(new Error("network error"));
-      createFeishuClientMock.mockReturnValue({ request: requestFn });
-
-      const creds = { appId: "cli_123", appSecret: "secret" }; // pragma: allowlist secret
-      const first = await probeFeishu(creds);
-      const second = await probeFeishu(creds);
-      expect(first).toMatchObject({ ok: false, error: "network error" });
-      expect(second).toMatchObject({ ok: false, error: "network error" });
-      expect(requestFn).toHaveBeenCalledTimes(1);
-
-      vi.advanceTimersByTime(60 * 1000 + 1);
-
-      await probeFeishu(creds);
-      expect(requestFn).toHaveBeenCalledTimes(2);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("caches per account independently", async () => {
-    const requestFn = setupClient({
-      code: 0,
-      bot: { bot_name: "Bot1", open_id: "ou_1" },
-    });
-
-    await probeFeishu({ appId: "cli_aaa", appSecret: "s1" }); // pragma: allowlist secret
-    expect(requestFn).toHaveBeenCalledTimes(1);
-
-    // Different appId should trigger a new API call
-    await probeFeishu({ appId: "cli_bbb", appSecret: "s2" }); // pragma: allowlist secret
-    expect(requestFn).toHaveBeenCalledTimes(2);
-
-    // Same appId + appSecret as first call should return cached
-    await probeFeishu({ appId: "cli_aaa", appSecret: "s1" }); // pragma: allowlist secret
-    expect(requestFn).toHaveBeenCalledTimes(2);
-  });
-
-  it("does not share cache between accounts with same appId but different appSecret", async () => {
-    const requestFn = setupClient({
-      code: 0,
-      bot: { bot_name: "Bot1", open_id: "ou_1" },
-    });
-
-    // First account with appId + secret A
-    await probeFeishu({ appId: "cli_shared", appSecret: "secret_aaa" }); // pragma: allowlist secret
-    expect(requestFn).toHaveBeenCalledTimes(1);
-
-    // Second account with same appId but different secret (e.g. after rotation)
-    // must NOT reuse the cached result
-    await probeFeishu({ appId: "cli_shared", appSecret: "secret_bbb" }); // pragma: allowlist secret
-    expect(requestFn).toHaveBeenCalledTimes(2);
-  });
-
-  it("uses accountId for cache key when available", async () => {
-    const requestFn = setupClient({
-      code: 0,
-      bot: { bot_name: "Bot1", open_id: "ou_1" },
-    });
-
-    // Two accounts with same appId+appSecret but different accountIds are cached separately
-    await probeFeishu({ accountId: "acct-1", appId: "cli_123", appSecret: "secret" }); // pragma: allowlist secret
-    expect(requestFn).toHaveBeenCalledTimes(1);
-
-    await probeFeishu({ accountId: "acct-2", appId: "cli_123", appSecret: "secret" }); // pragma: allowlist secret
-    expect(requestFn).toHaveBeenCalledTimes(2);
-
-    // Same accountId should return cached
-    await probeFeishu({ accountId: "acct-1", appId: "cli_123", appSecret: "secret" }); // pragma: allowlist secret
-    expect(requestFn).toHaveBeenCalledTimes(2);
-  });
-
-  it("clearProbeCache forces fresh API call", async () => {
-    const requestFn = setupClient({
-      code: 0,
-      bot: { bot_name: "TestBot", open_id: "ou_abc123" },
-    });
-
-    const creds = { appId: "cli_123", appSecret: "secret" }; // pragma: allowlist secret
-    await probeFeishu(creds);
-    expect(requestFn).toHaveBeenCalledTimes(1);
-
-    clearProbeCache();
-
-    await probeFeishu(creds);
-    expect(requestFn).toHaveBeenCalledTimes(2);
-  });
-
-  it("handles response.data.bot fallback path", async () => {
-    setupClient({
-      code: 0,
-      data: { bot: { bot_name: "DataBot", open_id: "ou_data" } },
-    });
-
-    const result = await probeFeishu({ appId: "cli_123", appSecret: "secret" }); // pragma: allowlist secret
-    expect(result).toEqual({
-      ok: true,
-      appId: "cli_123",
-      botName: "DataBot",
-      botOpenId: "ou_data",
-    });
+    await expect(registerFeishuAiAgent(DEFAULT_CREDS)).resolves.toEqual({ ok: false, reason });
   });
 });

@@ -111,7 +111,51 @@ export type TranscriptHeader = {
   last_event?: string;
 };
 
-class OraclawClientError extends Error {
+export type TranscriptBatchEvent = {
+  event_id?: string;
+  event_type: string;
+  event_data: Record<string, unknown>;
+};
+
+export type TranscriptBatchResult = {
+  session_id: string;
+  appended: number;
+  duplicates: number;
+};
+
+export type StoredObjectInfo = {
+  key: string;
+  size_bytes: number;
+  modified_at?: number | null;
+};
+
+export type ObjectProbeResult = {
+  object_count: number;
+  used_bytes: number;
+  total_bytes?: number;
+  free_bytes?: number;
+};
+
+export const OBJECT_SIZE_HEADER = "x-oraclaw-size";
+
+function toReadableStream(body: AsyncIterable<Uint8Array>): ReadableStream<Uint8Array> {
+  const iterator = body[Symbol.asyncIterator]();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await iterator.next();
+      if (next.done) {
+        controller.close();
+      } else {
+        controller.enqueue(next.value);
+      }
+    },
+    async cancel(reason) {
+      await iterator.return?.(reason);
+    },
+  });
+}
+
+export class OraclawClientError extends Error {
   constructor(
     message: string,
     public status: number,
@@ -132,6 +176,13 @@ export class OraclawClient {
     this.token = token;
   }
 
+  private headers(extra?: Record<string, string>): Record<string, string> {
+    return {
+      ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      ...extra,
+    };
+  }
+
   private async request<T>(
     method: string,
     path: string,
@@ -142,21 +193,19 @@ export class OraclawClient {
 
     for (let attempt = 0; attempt < this.maxRetries; attempt++) {
       if (attempt > 0) {
-        // Exponential backoff: 100ms, 200ms, 400ms
-        await new Promise((r) => setTimeout(r, 100 * 2 ** (attempt - 1)));
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 100 * 2 ** (attempt - 1));
+        });
       }
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
       try {
-        const headers: Record<string, string> = {
+        const headers = this.headers({
           "Content-Type": "application/json",
           Accept: "application/json",
-        };
-        if (this.token) {
-          headers.Authorization = `Bearer ${this.token}`;
-        }
+        });
 
         const res = await fetch(`${this.baseUrl}${path}`, {
           method,
@@ -313,7 +362,9 @@ export class OraclawClient {
     const record: Record<string, SessionEntry> = {};
     for (const s of result.sessions) {
       const key = (s.session_key as string) || (s.session_id as string);
-      if (key) record[key] = s;
+      if (key) {
+        record[key] = s;
+      }
     }
     return record;
   }
@@ -357,6 +408,19 @@ export class OraclawClient {
   // Transcripts
   // ========================================================================
 
+  async appendTranscriptBatch(
+    sessionId: string,
+    agentId: string,
+    events: TranscriptBatchEvent[],
+  ): Promise<TranscriptBatchResult> {
+    return this.request<TranscriptBatchResult>(
+      "POST",
+      "/api/transcripts/batch",
+      { session_id: sessionId, agent_id: agentId, events },
+      30000,
+    );
+  }
+
   async appendTranscript(
     sessionId: string,
     event: { event_type: string; event_data: unknown; agent_id?: string },
@@ -375,8 +439,12 @@ export class OraclawClient {
     limit?: number,
   ): Promise<TranscriptEvent[]> {
     const params = new URLSearchParams();
-    if (offset !== undefined) params.set("offset", String(offset));
-    if (limit !== undefined) params.set("limit", String(limit));
+    if (offset !== undefined) {
+      params.set("offset", String(offset));
+    }
+    if (limit !== undefined) {
+      params.set("limit", String(limit));
+    }
     const qs = params.toString() ? `?${params.toString()}` : "";
     const result = await this.request<{ events: TranscriptEvent[]; count: number }>(
       "GET",
@@ -394,5 +462,119 @@ export class OraclawClient {
 
   async deleteTranscript(sessionId: string): Promise<void> {
     await this.request<void>("DELETE", `/api/transcripts/${encodeURIComponent(sessionId)}`);
+  }
+
+  // ========================================================================
+  // Object storage (OpenClaw storage locations)
+  // ========================================================================
+
+  private objectUrl(container: string, op: string, query: Record<string, string> = {}): string {
+    const qs = new URLSearchParams(query).toString();
+    return `${this.baseUrl}/api/storage/${encodeURIComponent(container)}/${op}${qs ? `?${qs}` : ""}`;
+  }
+
+  private async objectError(res: Response, what: string): Promise<OraclawClientError> {
+    const text = await res.text().catch(() => "");
+    return new OraclawClientError(`${what} => ${res.status}: ${text}`, res.status, text);
+  }
+
+  async probeObjects(container: string, signal?: AbortSignal): Promise<ObjectProbeResult> {
+    const res = await fetch(this.objectUrl(container, "probe"), {
+      headers: this.headers({ Accept: "application/json" }),
+      signal,
+    });
+    if (!res.ok) {
+      throw await this.objectError(res, `probe ${container}`);
+    }
+    return (await res.json()) as ObjectProbeResult;
+  }
+
+  async putObject(
+    container: string,
+    key: string,
+    body: AsyncIterable<Uint8Array>,
+    opts: { sizeBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<{ size_bytes: number }> {
+    const extra: Record<string, string> = { "Content-Type": "application/octet-stream" };
+    if (opts.sizeBytes !== undefined) {
+      extra[OBJECT_SIZE_HEADER] = String(opts.sizeBytes);
+    }
+    const res = await fetch(this.objectUrl(container, "object", { key }), {
+      method: "PUT",
+      headers: this.headers(extra),
+      body: toReadableStream(body),
+      duplex: "half",
+      signal: opts.signal,
+    } as RequestInit & { duplex: "half" });
+    if (!res.ok) {
+      throw await this.objectError(res, `put ${container}/${key}`);
+    }
+    return (await res.json()) as { size_bytes: number };
+  }
+
+  async getObject(
+    container: string,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number; body: AsyncIterable<Uint8Array> } | undefined> {
+    const res = await fetch(this.objectUrl(container, "object", { key }), {
+      headers: this.headers(),
+      signal,
+    });
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return undefined;
+    }
+    if (!res.ok || !res.body) {
+      throw await this.objectError(res, `get ${container}/${key}`);
+    }
+    const sizeBytes = Number(res.headers.get(OBJECT_SIZE_HEADER) ?? Number.NaN);
+    return { sizeBytes, body: res.body };
+  }
+
+  async statObject(
+    container: string,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<StoredObjectInfo | undefined> {
+    const res = await fetch(this.objectUrl(container, "stat", { key }), {
+      headers: this.headers({ Accept: "application/json" }),
+      signal,
+    });
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return undefined;
+    }
+    if (!res.ok) {
+      throw await this.objectError(res, `stat ${container}/${key}`);
+    }
+    return (await res.json()) as StoredObjectInfo;
+  }
+
+  async listObjects(
+    container: string,
+    prefix: string,
+    signal?: AbortSignal,
+  ): Promise<StoredObjectInfo[]> {
+    const res = await fetch(this.objectUrl(container, "objects", { prefix }), {
+      headers: this.headers({ Accept: "application/json" }),
+      signal,
+    });
+    if (!res.ok) {
+      throw await this.objectError(res, `list ${container}/${prefix}`);
+    }
+    return ((await res.json()) as { objects: StoredObjectInfo[] }).objects;
+  }
+
+  async deleteObject(container: string, key: string, signal?: AbortSignal): Promise<void> {
+    const res = await fetch(this.objectUrl(container, "object", { key }), {
+      method: "DELETE",
+      headers: this.headers({ Accept: "application/json" }),
+      signal,
+    });
+    if (!res.ok) {
+      throw await this.objectError(res, `delete ${container}/${key}`);
+    }
+    await res.body?.cancel();
   }
 }

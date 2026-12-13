@@ -1,0 +1,475 @@
+import { isOpenAIResponsesApi } from "@openclaw/ai/transports";
+import { floorPositiveFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import { formatSqliteSessionFileMarker } from "../../config/sessions/legacy-sqlite-marker.js";
+import { captureOwnedTranscriptWriteAssertion } from "../../config/sessions/transcript-write-context.js";
+import type { ContextEngineSessionTarget } from "../../context-engine/types.js";
+import { formatErrorMessage } from "../../infra/errors.js";
+import {
+  closeDiagnosticEmbeddedRunOwner,
+  type DiagnosticEmbeddedRunOwner,
+} from "../../logging/diagnostic-run-activity.js";
+import { getCurrentPluginMetadataSnapshot } from "../../plugins/current-plugin-metadata-snapshot.js";
+import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
+import { SESSION_WATCHDOG_MAINTENANCE_GRACE_MS } from "../../sessions/session-controller.watchdog-state.js";
+import { persistAccessProgramFallbackNotice } from "../access-program-notice.js";
+import { createPreparedEmbeddedAgentSettingsManager } from "../agent-project-settings.js";
+import { toToolDefinitions } from "../agent-tool-definition-adapter.js";
+import { pickFallbackThinkingLevel } from "../embedded-agent-helpers/thinking.js";
+import { registerProviderStreamForModel } from "../provider-stream.js";
+import { resolveAgentRunSessionTarget } from "../run-session-target.js";
+import { guardSessionManager } from "../session-tool-result-guard-wrapper.js";
+import {
+  agentSessionAutomaticCompaction,
+  agentSessionSetContextReplacementHook,
+} from "../sessions/agent-session-compaction.js";
+import type { AgentSession } from "../sessions/agent-session.js";
+import { estimateTokens } from "../sessions/compaction/compaction.js";
+import { getModelRegistryRuntime } from "../sessions/model-registry-runtime.js";
+import { DefaultResourceLoader } from "../sessions/resource-loader.js";
+import { createAgentSession } from "../sessions/sdk.js";
+import { sessionManagerReadTranscriptBranch } from "../sessions/session-manager-view-types.js";
+import { SessionManager } from "../sessions/session-manager.js";
+import { setSessionModelUsageSink } from "../sessions/session-model-usage.js";
+import { normalizeUsage, type UsageLike } from "../usage.js";
+import { resolveCompactionFailure } from "./compact-reasons.js";
+import {
+  estimateTokensAfterCompaction,
+  runCompactionHooks,
+  runPostCompactionSideEffects,
+} from "./compaction-hooks.js";
+import {
+  compactWithSafetyTimeout,
+  resolveCompactionTimeoutMs,
+} from "./compaction-safety-timeout.js";
+import {
+  prepareCompactionSessionStream,
+  startCompactionDiagnosticStream,
+} from "./compaction-session-agent.js";
+import { prepareCompactionSessionReplay } from "./compaction-session-replay.js";
+import { buildEmbeddedExtensionFactories } from "./extensions.js";
+import { log } from "./logger.js";
+import type { PreparedCompactionRuntime } from "./prepared-compaction-runtime.js";
+import { declarePromptHistoryRewrite } from "./prompt-cache-observability.js";
+import { readCompactionAccountingRecorder } from "./run/compaction-accounting-bridge.js";
+import { resolveEmbeddedSessionContextLimits } from "./run/session-context-limits.js";
+import { readSessionSentTools } from "./session-prompt-state.js";
+import { collectRegisteredToolNames, toSessionToolAllowlist } from "./tool-name-allowlist.js";
+import { mapThinkingLevel, mapThinkingLevelForProvider } from "./utils.js";
+import { flushPendingToolResultsAfterIdle } from "./wait-for-idle-before-flush.js";
+
+export async function executePreparedCompactionSession(runtime: PreparedCompactionRuntime) {
+  const {
+    params,
+    diagId,
+    trigger,
+    runId,
+    agentDir,
+    provider,
+    modelId,
+    attemptedThinking,
+    fail,
+    modelRegistry,
+    sandboxSessionKey,
+    sandbox,
+    effectiveWorkspace,
+    effectiveCwd,
+    contextTokenBudget,
+    effectiveModel,
+    runtimePlan,
+    runtimePlanModelContext,
+    effectiveTools,
+    capabilityToolNames,
+    buildSystemPromptText,
+    resolvedMessageProvider,
+    sessionAgentId,
+  } = runtime;
+  let thinkLevel = runtime.thinkLevel;
+  let compactionSessionManager: unknown = null;
+
+  try {
+    const compactionTimeoutMs = resolveCompactionTimeoutMs(params.config);
+    const accountingRecorder = readCompactionAccountingRecorder(params.contextEngineRuntimeContext);
+    const memoryTranscript = accountingRecorder?.memoryTranscript;
+    const sessionTarget =
+      memoryTranscript?.sessionTarget ??
+      accountingRecorder?.preparedSession?.sessionTarget ??
+      (await resolveAgentRunSessionTarget({
+        agentId: sessionAgentId,
+        config: params.config,
+        missingSessionKey: "resolve-existing",
+        sessionFile: params.sessionFile,
+        sessionId: params.sessionId,
+        sessionKey: params.sessionKey,
+        sessionTarget: params.sessionTarget,
+      }));
+    const recordCompaction =
+      accountingRecorder?.recordCompaction ??
+      (() => declarePromptHistoryRewrite({ ...sessionTarget, reason: "compaction" }));
+    const assertActive =
+      memoryTranscript?.assertActive ?? captureOwnedTranscriptWriteAssertion(sessionTarget);
+    assertActive();
+    const transcriptPolicy = runtimePlan.transcript.resolvePolicy(runtimePlanModelContext);
+    const settingsManager = createPreparedEmbeddedAgentSettingsManager({
+      agentId: sessionAgentId,
+      sessionId: params.sessionId,
+      cwd: effectiveCwd,
+      agentDir,
+      cfg: params.config,
+      pluginMetadataSnapshot: getCurrentPluginMetadataSnapshot({
+        config: params.config,
+        env: process.env,
+        workspaceDir: effectiveWorkspace,
+      }),
+      contextTokenBudget,
+    });
+    const providerStreamFn = registerProviderStreamForModel({
+      model: effectiveModel,
+      cfg: params.config,
+      agentDir,
+      workspaceDir: effectiveWorkspace,
+      apiRegistry: getModelRegistryRuntime(modelRegistry).apiRegistry,
+    });
+    const initialSystemPromptText = await buildSystemPromptText();
+    const sessionManager = guardSessionManager(
+      memoryTranscript?.sessionManager ??
+        (await SessionManager.openAsync(
+          sessionTarget,
+          undefined,
+          resolveEmbeddedSessionContextLimits({ contextTokenBudget }),
+          params.abortSignal,
+        )),
+      {
+        agentId: sessionAgentId,
+        runId: params.runId,
+        sessionKey: params.sessionKey,
+        config: params.config,
+        contextWindowTokens: contextTokenBudget,
+        allowSyntheticToolResults: transcriptPolicy.allowSyntheticToolResults,
+        missingToolResultText: isOpenAIResponsesApi(effectiveModel.api) ? "aborted" : undefined,
+        withCompactionPersistenceAsync:
+          params.seedCompaction ?? accountingRecorder?.withCompactionPersistenceAsync,
+      },
+    );
+    assertActive();
+    compactionSessionManager = sessionManager;
+    const recordUsage = accountingRecorder?.recordUsage
+      ? (usage: UsageLike) => {
+          const normalized = normalizeUsage(usage);
+          if (normalized) {
+            accountingRecorder.recordUsage?.(normalized);
+          }
+        }
+      : undefined;
+    if (recordUsage) {
+      setSessionModelUsageSink(compactionSessionManager, recordUsage);
+    }
+    const extensionFactories = buildEmbeddedExtensionFactories({
+      sessionManager,
+      agentId: sessionAgentId,
+      sessionId: params.sessionId,
+      sessionKey: params.sessionKey ?? sandboxSessionKey,
+      runId,
+    });
+    const resourceLoader = new DefaultResourceLoader({
+      cwd: effectiveCwd,
+      agentDir,
+      extensionFactories,
+    });
+    await resourceLoader.reload();
+    // Summary requests carry no tools; this session's tools only estimate the request the
+    // conversation sends after compaction, so prefer its sent definitions to the registry.
+    const createCustomTools = () =>
+      toToolDefinitions(
+        readSessionSentTools(sessionManager[sessionManagerReadTranscriptBranch]()) ??
+          effectiveTools,
+        {
+          agentId: sessionAgentId,
+          config: params.config,
+          cwd: effectiveCwd,
+          sessionKey: sandboxSessionKey,
+          sessionId: params.sessionId,
+          runId: params.runId,
+          channelId: params.currentChannelId,
+        },
+        undefined,
+      );
+    // The session runtime treats `tools` as a name allowlist during session creation. Pass the
+    // exact OpenClaw-managed registrations so custom tools survive startup.
+    const customTools = createCustomTools();
+
+    while (true) {
+      // Rebuild on retry so provider wrappers and payload shaping use the fallback effort.
+      attemptedThinking.add(thinkLevel);
+      const systemPromptText = initialSystemPromptText;
+      const sessionToolAllowlist = toSessionToolAllowlist(collectRegisteredToolNames(customTools));
+      let session: AgentSession | undefined;
+      let diagnosticOwner: DiagnosticEmbeddedRunOwner | undefined;
+      let resetCompactionTimeout: (() => void) | undefined;
+      // Request/output progress and fallback preparation share the silence watchdog.
+      const refreshCompactionWatchdogs = () => {
+        diagnosticOwner?.watchdogAttempt?.setExecutionDeadline(
+          Date.now() + compactionTimeoutMs + SESSION_WATCHDOG_MAINTENANCE_GRACE_MS,
+        );
+        resetCompactionTimeout?.();
+        params.compactionTimeoutReset?.();
+      };
+      try {
+        ({ session } = await createAgentSession({
+          systemPrompt: systemPromptText,
+          cwd: effectiveCwd,
+          modelRegistry,
+          model: effectiveModel,
+          thinkingLevel: mapThinkingLevel(mapThinkingLevelForProvider(thinkLevel, effectiveModel)),
+          tools: sessionToolAllowlist,
+          customTools,
+          sessionManager,
+          settingsManager,
+          resourceLoader,
+          callableToolNames: capabilityToolNames,
+          preserveSignedThinkingBeforeCompaction:
+            transcriptPolicy.preserveSignedThinkingBeforeCompaction,
+        }));
+        session[agentSessionSetContextReplacementHook](
+          (tokensAfter, tokensBefore, details) =>
+            recordCompaction({
+              tokensBefore,
+              tokensAfter,
+              details,
+            }),
+          assertActive,
+        );
+        session.setBaseSystemPrompt(systemPromptText.trim());
+        const {
+          session: streamSession,
+          streamFn,
+          cyberAccessProgramFallback,
+        } = await prepareCompactionSessionStream(
+          runtime,
+          settingsManager,
+          assertActive,
+          thinkLevel,
+          providerStreamFn,
+          session,
+        );
+        const diagnostics = startCompactionDiagnosticStream(
+          runtime,
+          streamFn,
+          compactionTimeoutMs,
+          refreshCompactionWatchdogs,
+          session?.agent.transport,
+        );
+        diagnosticOwner = diagnostics.owner;
+        streamSession.agent.streamFn = diagnostics.streamFn;
+
+        const { hasRealConversation, beforeHookMetrics } = await prepareCompactionSessionReplay({
+          runtime,
+          session,
+          sessionManager,
+          policy: transcriptPolicy,
+        });
+        const hookRunner = accountingRecorder?.hostOwnsCompactionLifecycle
+          ? null
+          : getGlobalHookRunner();
+        const observedTokenCount = floorPositiveFiniteNumber(params.currentTokenCount);
+        const hookSessionKey = sessionTarget.sessionKey;
+        const hookContext = () => ({
+          hookRunner,
+          sessionId: params.sessionId,
+          sessionKey: hookSessionKey,
+          sessionAgentId,
+          workspaceDir: effectiveWorkspace,
+          messageProvider: resolvedMessageProvider,
+          assertActive,
+          onHookMessages: params.onCompactionHookMessages,
+        });
+        const activeSessionFile = memoryTranscript
+          ? params.sessionFile
+          : formatSqliteSessionFileMarker({
+              ...sessionTarget,
+              sessionId: params.sessionId,
+            });
+        const completeSkippedCompaction = async (reason: string) => {
+          await runCompactionHooks({
+            ...hookContext(),
+            phase: "after",
+            messageCountAfter: beforeHookMetrics.messageCountBefore,
+            tokensAfter: beforeHookMetrics.tokenCountBefore,
+            compactedCount: 0,
+            compactionOutcome: "skipped",
+            sessionFile: activeSessionFile,
+          });
+          return { ok: true, compacted: false, reason };
+        };
+        await runCompactionHooks({
+          ...hookContext(),
+          phase: "before",
+          metrics: beforeHookMetrics,
+        });
+        const { messageCountOriginal, tokenCountBefore: limitedTranscriptTokensBefore } =
+          beforeHookMetrics;
+
+        if (!hasRealConversation) {
+          log.info(
+            `[compaction] skipping — no real conversation messages (sessionKey=${params.sessionKey ?? params.sessionId})`,
+          );
+          return await completeSkippedCompaction("no real conversation messages");
+        }
+
+        // Setup completed: give the first provider request a full safety window.
+        refreshCompactionWatchdogs();
+        const activeSession = session;
+        let clientResult: Awaited<ReturnType<AgentSession["compact"]>>;
+        try {
+          // The client watchdog starts here; refresh the delegated host watchdog with it.
+          refreshCompactionWatchdogs();
+          const outcome = await compactWithSafetyTimeout(
+            async (_signal, resetTimeout) => {
+              resetCompactionTimeout = resetTimeout;
+              if (trigger === "manual") {
+                return {
+                  status: "completed" as const,
+                  result: await activeSession.compact(params.customInstructions),
+                };
+              }
+              return activeSession[agentSessionAutomaticCompaction](
+                params.customInstructions,
+                accountingRecorder?.pendingRequestState ??
+                  (trigger === "overflow" ? ("unresolved" as const) : undefined),
+                {
+                  // Recovery progress announces diagId; the persisted entry must match it.
+                  itemId: diagId,
+                  requestBudget: accountingRecorder?.requestBudget,
+                  requestFromEntryId: accountingRecorder?.requestFromEntryId,
+                  pendingUserEntryId: accountingRecorder?.pendingUserEntryId,
+                  ...(accountingRecorder?.minimumTail ? { minimumTail: true } : {}),
+                },
+              );
+            },
+            compactionTimeoutMs,
+            {
+              abortSignal: params.abortSignal,
+              onCancel: () => activeSession.abortCompaction(),
+              ...(params.compactionDeadlineAt !== undefined
+                ? { deadlineAt: params.compactionDeadlineAt }
+                : {}),
+            },
+          );
+          if (outcome.status === "skipped") {
+            assertActive();
+            return await completeSkippedCompaction(outcome.reason);
+          }
+          clientResult = outcome.result;
+        } finally {
+          resetCompactionTimeout = undefined;
+        }
+        // Compaction succeeded: post-processing gets its own full watchdog window.
+        refreshCompactionWatchdogs();
+        const tokensBefore = clientResult.tokensBefore;
+        const tokensAfter = estimateTokensAfterCompaction({
+          messagesAfter: session.messages,
+          estimateTokensFn: estimateTokens,
+          observedTokenCount,
+          fullSessionTokensBefore: limitedTranscriptTokensBefore ?? 0,
+          requestBudget: accountingRecorder?.requestBudget,
+        });
+        const messageCountAfter = session.messages.length;
+        const compactedCount = Math.max(0, messageCountOriginal - messageCountAfter);
+        if (!memoryTranscript && !accountingRecorder?.hostOwnsCompactionLifecycle) {
+          await runPostCompactionSideEffects({
+            config: params.config,
+            sessionKey: params.sessionKey,
+            sessionId: params.sessionId,
+            agentId: sessionAgentId,
+            memoryAudience: params.memoryAudience,
+            sandboxed: sandbox?.enabled === true,
+            sessionFile: activeSessionFile,
+            assertActive,
+          });
+        }
+        await runCompactionHooks({
+          ...hookContext(),
+          phase: "after",
+          messageCountAfter,
+          tokensAfter,
+          compactedCount,
+          sessionFile: activeSessionFile,
+          summaryLength: clientResult.summary.length,
+          tokensBefore,
+          firstKeptEntryId: clientResult.firstKeptEntryId,
+        });
+        const resultSessionTarget: ContextEngineSessionTarget = {
+          agentId: sessionTarget.agentId,
+          sessionId: sessionTarget.sessionId,
+          sessionKey: sessionTarget.sessionKey,
+          storePath: sessionTarget.storePath,
+        };
+        if (params.sessionTarget?.threadId !== undefined) {
+          resultSessionTarget.threadId = params.sessionTarget.threadId;
+        }
+        const accessFallback = cyberAccessProgramFallback;
+        if (accessFallback) {
+          await persistAccessProgramFallbackNotice({
+            scope: sessionTarget,
+            fallback: accessFallback,
+            noticeKey: `runtime:${provider}/${modelId}`,
+            assertCurrent: assertActive,
+          });
+        }
+        return {
+          ok: true,
+          compacted: true,
+          result: {
+            sessionTarget: resultSessionTarget,
+            summary: clientResult.summary,
+            firstKeptEntryId: clientResult.firstKeptEntryId,
+            tokensBefore: observedTokenCount ?? clientResult.tokensBefore,
+            tokensAfter,
+            details: clientResult.details,
+          },
+        };
+      } catch (err) {
+        const failure = resolveCompactionFailure({ error: err, abortSignal: params.abortSignal });
+        assertActive();
+        const fallbackThinking = pickFallbackThinkingLevel({
+          message: formatErrorMessage(failure.error),
+          attempted: attemptedThinking,
+        });
+        if (fallbackThinking) {
+          log.warn(
+            `[compaction] request rejected for ${provider}/${modelId}; retrying with ${fallbackThinking}`,
+          );
+          thinkLevel = fallbackThinking;
+          // The rejected request may have consumed nearly its full window. Rearm the
+          // delegated watchdog before rebuilding the session for the fallback attempt.
+          refreshCompactionWatchdogs();
+          continue;
+        }
+        throw err;
+      } finally {
+        // Retire diagnostic ownership before asynchronous session cleanup can yield.
+        if (diagnosticOwner) {
+          closeDiagnosticEmbeddedRunOwner(diagnosticOwner);
+        }
+        try {
+          await flushPendingToolResultsAfterIdle({
+            agent: session?.agent,
+            sessionManager,
+            abortSignal: params.abortSignal,
+          });
+        } catch {
+          /* best-effort */
+        }
+        try {
+          session?.dispose();
+        } catch {
+          /* best-effort */
+        }
+      }
+    }
+  } catch (err) {
+    const failure = resolveCompactionFailure({ error: err, abortSignal: params.abortSignal });
+    return fail(failure.reason, failure.error);
+  } finally {
+    setSessionModelUsageSink(compactionSessionManager, null);
+  }
+}

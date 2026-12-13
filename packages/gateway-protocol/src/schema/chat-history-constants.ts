@@ -1,0 +1,5 @@
+export const CHAT_HISTORY_MAX_ENTRIES = 1000;
+export const CHAT_MESSAGE_MAX_CHARS = 8_000_000;
+export const CHAT_PENDING_INPUT_MESSAGE_PREFIX = "pending:";
+export const CHAT_INPUT_RECEIPT_MAX_RUN_IDS = 50;
+export const CHAT_INPUT_RUN_ID_MAX_CHARS = 256;

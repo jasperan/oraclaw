@@ -1,10 +1,12 @@
-import { CURRENT_MESSAGE_MARKER } from "./mentions.js";
+import { pruneMapToMaxSize } from "../../infra/map-size.js";
+import type { HistoryEntry, HistoryMediaEntry } from "./history.types.js";
 
 export const HISTORY_CONTEXT_MARKER = "[Chat messages since your last reply - for context]";
-export const DEFAULT_GROUP_HISTORY_LIMIT = 50;
+export const RECENT_HISTORY_CONTEXT_MARKER = "[Recent chat messages - for context]";
+export const CURRENT_MESSAGE_MARKER = "[Current message - respond to this]";
+export { DEFAULT_GROUP_HISTORY_LIMIT } from "./history-limit.js";
 
-/** Maximum number of group history keys to retain (LRU eviction when exceeded). */
-export const MAX_HISTORY_KEYS = 1000;
+const MAX_HISTORY_KEYS = 1000;
 
 /**
  * Evict oldest keys from a history map when it exceeds MAX_HISTORY_KEYS.
@@ -14,96 +16,166 @@ export function evictOldHistoryKeys<T>(
   historyMap: Map<string, T[]>,
   maxKeys: number = MAX_HISTORY_KEYS,
 ): void {
-  if (historyMap.size <= maxKeys) {
-    return;
-  }
-  const keysToDelete = historyMap.size - maxKeys;
-  const iterator = historyMap.keys();
-  for (let i = 0; i < keysToDelete; i++) {
-    const key = iterator.next().value;
-    if (key !== undefined) {
-      historyMap.delete(key);
-    }
-  }
+  pruneMapToMaxSize(historyMap, maxKeys);
 }
 
-export type HistoryEntry = {
-  sender: string;
-  body: string;
-  timestamp?: number;
-  messageId?: string;
-};
+export type { HistoryEntry } from "./history.types.js";
 
 export function buildHistoryContext(params: {
   historyText: string;
   currentMessage: string;
   lineBreak?: string;
+  historyKind?: "pending" | "recent";
 }): string {
   const { historyText, currentMessage } = params;
   const lineBreak = params.lineBreak ?? "\n";
   if (!historyText.trim()) {
     return currentMessage;
   }
-  return [HISTORY_CONTEXT_MARKER, historyText, "", CURRENT_MESSAGE_MARKER, currentMessage].join(
-    lineBreak,
-  );
+  const marker =
+    params.historyKind === "recent" ? RECENT_HISTORY_CONTEXT_MARKER : HISTORY_CONTEXT_MARKER;
+  return [marker, historyText, "", CURRENT_MESSAGE_MARKER, currentMessage].join(lineBreak);
 }
 
-export function appendHistoryEntry<T extends HistoryEntry>(params: {
-  historyMap: Map<string, T[]>;
-  historyKey: string;
-  entry: T;
-  limit: number;
-}): T[] {
-  const { historyMap, historyKey, entry } = params;
-  if (params.limit <= 0) {
-    return [];
-  }
-  const history = historyMap.get(historyKey) ?? [];
-  history.push(entry);
-  while (history.length > params.limit) {
-    history.shift();
-  }
-  if (historyMap.has(historyKey)) {
-    // Refresh insertion order so eviction keeps recently used histories.
-    historyMap.delete(historyKey);
-  }
-  historyMap.set(historyKey, history);
-  // Evict oldest keys if map exceeds max size to prevent unbounded memory growth
-  evictOldHistoryKeys(historyMap);
-  return history;
-}
-
-export function recordPendingHistoryEntry<T extends HistoryEntry>(params: {
-  historyMap: Map<string, T[]>;
-  historyKey: string;
-  entry: T;
-  limit: number;
-}): T[] {
-  return appendHistoryEntry(params);
-}
-
-export function recordPendingHistoryEntryIfEnabled<T extends HistoryEntry>(params: {
+/** Appends one history entry, enforces per-session limit, and refreshes LRU key order. */
+export function recordChannelHistoryEntryIfEnabled<T extends HistoryEntry>(params: {
   historyMap: Map<string, T[]>;
   historyKey: string;
   entry?: T | null;
   limit: number;
 }): T[] {
-  if (!params.entry) {
+  const { historyMap, historyKey, entry } = params;
+  if (!entry || params.limit <= 0) {
     return [];
   }
-  if (params.limit <= 0) {
+  const history = historyMap.get(historyKey) ?? [];
+  history.push(entry);
+  const overflowCount = history.length - params.limit;
+  if (overflowCount > 0) {
+    history.splice(0, overflowCount);
+  }
+  // Refresh insertion order so eviction keeps recently used histories.
+  historyMap.delete(historyKey);
+  historyMap.set(historyKey, history);
+  evictOldHistoryKeys(historyMap);
+  return history;
+}
+
+/**
+ * @deprecated Plugin message-turn code should use `createChannelHistoryWindow(...).record(...)`.
+ * This helper remains for core internals and older plugin compatibility.
+ */
+export const recordPendingHistoryEntryIfEnabled = recordChannelHistoryEntryIfEnabled;
+
+type MaybePromise<T> = T | Promise<T>;
+
+const DEFAULT_HISTORY_MEDIA_LIMIT = 4;
+
+function isLocalHistoryMediaPath(path: string): boolean {
+  return /^[a-z]:[\\/]/i.test(path) || !/^[a-z][a-z0-9+.-]*:/i.test(path);
+}
+
+function isImageHistoryMediaEntry(entry: HistoryMediaEntry): boolean {
+  if (entry.kind && entry.kind !== "unknown") {
+    return entry.kind === "image" || entry.kind === "sticker";
+  }
+  // History may manufacture image kind; filename-only inference would turn SVG documents into images.
+  return entry.contentType?.split(";")[0]?.trim().toLowerCase().startsWith("image/") === true;
+}
+
+/** Filters history media to local image entries safe to re-attach to prompt context. */
+export function normalizeHistoryMediaEntries(params: {
+  media?: readonly HistoryMediaEntry[] | null;
+  limit?: number;
+  messageId?: string;
+}): HistoryMediaEntry[] {
+  const limit = Math.max(0, params.limit ?? DEFAULT_HISTORY_MEDIA_LIMIT);
+  if (limit <= 0 || !params.media?.length) {
     return [];
   }
-  return recordPendingHistoryEntry({
-    historyMap: params.historyMap,
-    historyKey: params.historyKey,
-    entry: params.entry,
-    limit: params.limit,
+  const out: HistoryMediaEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of params.media) {
+    if (!isImageHistoryMediaEntry(entry)) {
+      continue;
+    }
+    const path = entry.path?.trim();
+    if (!path || !isLocalHistoryMediaPath(path)) {
+      continue;
+    }
+    const dedupeKey = `${entry.messageId ?? params.messageId ?? ""}\0${path}`;
+    if (seen.has(dedupeKey)) {
+      continue;
+    }
+    seen.add(dedupeKey);
+    out.push({
+      path,
+      contentType: entry.contentType,
+      // Stickers are image-compatible for history reattachment, but their native kind drives
+      // text-only history rendering and must survive this normalization boundary.
+      kind: entry.kind === "sticker" ? "sticker" : "image",
+      messageId: entry.messageId ?? params.messageId,
+    });
+    if (out.length >= limit) {
+      break;
+    }
+  }
+  return out;
+}
+
+export async function recordChannelHistoryEntryWithMedia<T extends HistoryEntry>(params: {
+  historyMap: Map<string, T[]>;
+  historyKey: string;
+  entry?: T | null;
+  limit: number;
+  media?:
+    | readonly HistoryMediaEntry[]
+    | null
+    | (() => MaybePromise<readonly HistoryMediaEntry[] | null | undefined>);
+  mediaLimit?: number;
+  messageId?: string;
+  shouldRecord?: () => boolean;
+}): Promise<T[]> {
+  if (!params.entry || params.limit <= 0) {
+    return [];
+  }
+  if (params.shouldRecord && !params.shouldRecord()) {
+    return [];
+  }
+  const recordedEntry = params.entry;
+  // Publish text before deferred media resolves; cancellation keeps the text.
+  const history =
+    typeof params.media === "function" ? recordChannelHistoryEntryIfEnabled(params) : undefined;
+  const resolvedMedia = typeof params.media === "function" ? await params.media() : params.media;
+  if (params.shouldRecord && !params.shouldRecord()) {
+    return history ?? [];
+  }
+  const media = normalizeHistoryMediaEntries({
+    media: resolvedMedia,
+    limit: params.mediaLimit,
+    messageId: params.messageId ?? params.entry.messageId,
+  });
+  if (history) {
+    const currentHistory = params.historyMap.get(params.historyKey);
+    const entryIndex = currentHistory?.indexOf(recordedEntry) ?? -1;
+    if (media.length > 0 && currentHistory && entryIndex >= 0) {
+      currentHistory[entryIndex] = { ...recordedEntry, media };
+    }
+    return history;
+  }
+  return recordChannelHistoryEntryIfEnabled({
+    ...params,
+    entry: media.length > 0 ? { ...params.entry, media } : params.entry,
   });
 }
 
-export function buildPendingHistoryContextFromMap(params: {
+/**
+ * @deprecated Plugin message-turn code should use
+ * `createChannelHistoryWindow(...).recordWithMedia(...)`.
+ */
+export const recordPendingHistoryEntryWithMedia = recordChannelHistoryEntryWithMedia;
+
+export function buildChannelPendingHistoryContext(params: {
   historyMap: Map<string, HistoryEntry[]>;
   historyKey: string;
   limit: number;
@@ -111,19 +183,63 @@ export function buildPendingHistoryContextFromMap(params: {
   formatEntry: (entry: HistoryEntry) => string;
   lineBreak?: string;
 }): string {
-  if (params.limit <= 0) {
-    return params.currentMessage;
-  }
-  const entries = params.historyMap.get(params.historyKey) ?? [];
-  return buildHistoryContextFromEntries({
-    entries,
-    currentMessage: params.currentMessage,
-    formatEntry: params.formatEntry,
-    lineBreak: params.lineBreak,
-    excludeLast: false,
+  return buildHistoryContextFromMap({ ...params, entry: undefined, excludeLast: false });
+}
+
+/**
+ * @deprecated Plugin message-turn code should use
+ * `createChannelHistoryWindow(...).buildPendingContext(...)`.
+ */
+export const buildPendingHistoryContextFromMap = buildChannelPendingHistoryContext;
+
+export function buildChannelInboundHistory<T extends HistoryEntry>(params: {
+  historyMap: Map<string, T[]>;
+  historyKey: string;
+  limit: number;
+}): HistoryEntry[] | undefined {
+  return buildInboundHistoryFromEntries({
+    entries: params.historyMap.get(params.historyKey) ?? [],
+    limit: params.limit,
   });
 }
 
+/**
+ * @deprecated Plugin message-turn code should use
+ * `createChannelHistoryWindow(...).buildInboundHistory(...)`.
+ */
+export const buildInboundHistoryFromMap = buildChannelInboundHistory;
+
+export function buildInboundHistoryFromEntries(params: {
+  entries: readonly HistoryEntry[];
+  limit: number;
+}): HistoryEntry[] | undefined {
+  if (params.limit <= 0) {
+    return undefined;
+  }
+  return params.entries.slice(-params.limit).map((entry) => {
+    const historyEntry: HistoryEntry = {
+      sender: entry.sender,
+      body: entry.body,
+      timestamp: entry.timestamp,
+    };
+    if (entry.messageId) {
+      historyEntry.messageId = entry.messageId;
+    }
+    if (entry.media?.length) {
+      historyEntry.media = entry.media;
+    }
+    if (entry.structuredContext?.length) {
+      historyEntry.structuredContext = entry.structuredContext;
+    }
+    return historyEntry;
+  });
+}
+
+/**
+ * @deprecated Prefer `buildHistoryContextFromEntries(...)` for existing entry
+ * arrays, or `createChannelHistoryWindow(...)` when working from a history map.
+ * This helper remains for older plugin compatibility.
+ */
 export function buildHistoryContextFromMap(params: {
   historyMap: Map<string, HistoryEntry[]>;
   historyKey: string;
@@ -138,12 +254,7 @@ export function buildHistoryContextFromMap(params: {
     return params.currentMessage;
   }
   const entries = params.entry
-    ? appendHistoryEntry({
-        historyMap: params.historyMap,
-        historyKey: params.historyKey,
-        entry: params.entry,
-        limit: params.limit,
-      })
+    ? recordChannelHistoryEntryIfEnabled(params)
     : (params.historyMap.get(params.historyKey) ?? []);
   return buildHistoryContextFromEntries({
     entries,
@@ -154,23 +265,21 @@ export function buildHistoryContextFromMap(params: {
   });
 }
 
-export function clearHistoryEntries(params: {
-  historyMap: Map<string, HistoryEntry[]>;
-  historyKey: string;
-}): void {
-  params.historyMap.set(params.historyKey, []);
-}
-
-export function clearHistoryEntriesIfEnabled(params: {
+export function clearChannelHistoryIfEnabled(params: {
   historyMap: Map<string, HistoryEntry[]>;
   historyKey: string;
   limit: number;
 }): void {
-  if (params.limit <= 0) {
-    return;
+  if (params.limit > 0) {
+    params.historyMap.set(params.historyKey, []);
   }
-  clearHistoryEntries({ historyMap: params.historyMap, historyKey: params.historyKey });
 }
+
+/**
+ * @deprecated Plugin message-turn code should use `createChannelHistoryWindow(...).clear(...)`.
+ * This helper remains for core internals and older plugin compatibility.
+ */
+export const clearHistoryEntriesIfEnabled = clearChannelHistoryIfEnabled;
 
 export function buildHistoryContextFromEntries(params: {
   entries: HistoryEntry[];
@@ -178,16 +287,15 @@ export function buildHistoryContextFromEntries(params: {
   formatEntry: (entry: HistoryEntry) => string;
   lineBreak?: string;
   excludeLast?: boolean;
+  historyKind?: "pending" | "recent";
 }): string {
   const lineBreak = params.lineBreak ?? "\n";
   const entries = params.excludeLast === false ? params.entries : params.entries.slice(0, -1);
-  if (entries.length === 0) {
-    return params.currentMessage;
-  }
   const historyText = entries.map(params.formatEntry).join(lineBreak);
   return buildHistoryContext({
     historyText,
     currentMessage: params.currentMessage,
     lineBreak,
+    historyKind: params.historyKind,
   });
 }

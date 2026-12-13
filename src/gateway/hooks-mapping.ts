@@ -1,8 +1,23 @@
-import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { CONFIG_PATH, type HookMappingConfig, type HooksConfig } from "../config/config.js";
-import { importFileModule, resolveFunctionModuleExport } from "../hooks/module-loader.js";
-import type { HookMessageChannel } from "./hooks.js";
+import { pathToFileURL } from "node:url";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+  readStringValue,
+} from "@openclaw/normalization-core/string-coerce";
+import { resolveConfigPathCandidate } from "../config/paths.js";
+import type { HookMappingConfig, HooksConfig, HookSessionMode } from "../config/types.hooks.js";
+import { resolveGmailHookMaxBytes } from "../hooks/gmail.js";
+import { resolveFunctionModuleExport } from "../hooks/module-loader.js";
+import {
+  canonicalizeContainmentRootSync,
+  realpathViaExistingPrefixSync,
+} from "../infra/path-containment.js";
+import { isPathInside } from "../infra/path-guards.js";
+import { isBlockedObjectKey } from "../infra/prototype-keys.js";
+import type { HookMessageChannel } from "./hooks.types.js";
 
 export type HookMappingResolved = {
   id: string;
@@ -13,6 +28,7 @@ export type HookMappingResolved = {
   name?: string;
   agentId?: string;
   sessionKey?: string;
+  sessionMode?: HookSessionMode;
   messageTemplate?: string;
   textTemplate?: string;
   deliver?: boolean;
@@ -23,33 +39,43 @@ export type HookMappingResolved = {
   thinking?: string;
   timeoutSeconds?: number;
   transform?: HookMappingTransformResolved;
+  forEach?: string;
+  /** Path-scoped request body bound derived from the producer contract (e.g. gog gmail batches). */
+  maxBodyBytes?: number;
 };
 
-export type HookMappingTransformResolved = {
+type HookMappingTransformResolved = {
   modulePath: string;
   exportName?: string;
 };
 
-export type HookMappingContext = {
+type HookMappingContext = {
   payload: Record<string, unknown>;
   headers: Record<string, string>;
   url: URL;
   path: string;
 };
 
-export type HookAction =
+type HookAction =
   | {
       kind: "wake";
+      mappingId: string;
       text: string;
       mode: "now" | "next-heartbeat";
+      agentId?: string;
+      sessionKey?: string;
+      sessionKeySource?: "static" | "templated";
     }
   | {
       kind: "agent";
+      mappingId: string;
       message: string;
       name?: string;
       agentId?: string;
       wakeMode: "now" | "next-heartbeat";
       sessionKey?: string;
+      sessionKeySource?: "static" | "templated";
+      sessionMode: HookSessionMode;
       deliver?: boolean;
       allowUnsafeExternalContent?: boolean;
       channel?: HookMessageChannel;
@@ -59,10 +85,43 @@ export type HookAction =
       timeoutSeconds?: number;
     };
 
-export type HookMappingResult =
-  | { ok: true; action: HookAction }
-  | { ok: true; action: null; skipped: true }
+type HookSessionKeyTemplateSource = "static" | "templated";
+
+type HookMappingResult =
+  | { ok: true; actions: HookAction[]; fanout: boolean; dropped: number }
   | { ok: false; error: string };
+
+// Bounded fan-out: gog gmail watch serve batches at most ~100 messages per push
+// (gogcli defaultHistoryMaxResults); anything beyond 2x that contract is a
+// pathological payload whose tail is dropped with a recorded reason instead of
+// spawning unbounded agent runs from one authenticated request.
+export const HOOK_MAPPING_FAN_OUT_MAX_ITEMS = 200;
+
+// Body bound for gmail-path hooks, derived from the producer contract OpenClaw
+// itself provisions: gog posts up to 100 history records per push (gogcli
+// internal/cmd/gmail_watch_types.go defaultHistoryMaxResults) with each body
+// truncated to hooks.gmail.maxBytes. Reserve JSON-escaping (up to ~3x for
+// escaped control chars) plus header/snippet/label overhead per message. A
+// rejected batch is never retried smaller: gog rewinds its history cursor and
+// Pub/Sub redelivers the same batch forever, so undersizing this bound wedges
+// inbound mail permanently.
+const GMAIL_HOOK_BATCH_MAX_MESSAGES = 100;
+const GMAIL_HOOK_JSON_ESCAPING_FACTOR = 3;
+const GMAIL_HOOK_PER_MESSAGE_OVERHEAD_BYTES = 8 * 1024;
+// Hard ceiling on the derived allowance: hooks.gmail.maxBytes is
+// operator-controlled and unbounded, and the batch multiplier would otherwise
+// amplify a large-but-valid setting into a hundreds-of-megabytes in-memory
+// request buffer for authenticated callers. 32 MiB covers ~100 KB per-message
+// settings; larger configs fall back to this bound.
+const GMAIL_HOOK_MAX_BODY_BYTES_CEILING = 32 * 1024 * 1024;
+
+function resolveGmailHookMaxBodyBytes(maxBytes: number): number {
+  return Math.min(
+    GMAIL_HOOK_MAX_BODY_BYTES_CEILING,
+    GMAIL_HOOK_BATCH_MAX_MESSAGES *
+      (maxBytes * GMAIL_HOOK_JSON_ESCAPING_FACTOR + GMAIL_HOOK_PER_MESSAGE_OVERHEAD_BYTES),
+  );
+}
 
 const hookPresetMappings: Record<string, HookMappingConfig[]> = {
   gmail: [
@@ -72,6 +131,10 @@ const hookPresetMappings: Record<string, HookMappingConfig[]> = {
       action: "agent",
       wakeMode: "now",
       name: "Gmail",
+      // forEach dispatches one isolated run per pushed message; the templates
+      // below render against a payload holding only the current message, so
+      // messages[0] means "this message", not "the first of the batch".
+      forEach: "messages",
       sessionKey: "hook:gmail:{{messages[0].id}}",
       messageTemplate:
         "New email from {{messages[0].from}}\nSubject: {{messages[0].subject}}\n{{messages[0].snippet}}\n{{messages[0].body}}",
@@ -80,6 +143,12 @@ const hookPresetMappings: Record<string, HookMappingConfig[]> = {
 };
 
 const transformCache = new Map<string, HookTransformFn>();
+let transformCacheBustVersion = 0;
+
+export function commitHookTransformMappingReload(): void {
+  transformCache.clear();
+  transformCacheBustVersion += 1;
+}
 
 type HookTransformResult = Partial<{
   kind: HookAction["kind"];
@@ -90,6 +159,8 @@ type HookTransformResult = Partial<{
   wakeMode: "now" | "next-heartbeat";
   name: string;
   sessionKey: string;
+  sessionKeySource: HookSessionKeyTemplateSource;
+  sessionMode: HookSessionMode;
   deliver: boolean;
   allowUnsafeExternalContent: boolean;
   channel: HookMessageChannel;
@@ -103,10 +174,8 @@ type HookTransformFn = (
   ctx: HookMappingContext,
 ) => HookTransformResult | Promise<HookTransformResult>;
 
-export function resolveHookMappings(
-  hooks?: HooksConfig,
-  opts?: { configDir?: string },
-): HookMappingResolved[] {
+/** Resolve configured hook mappings plus preset mappings into normalized matcher entries. */
+export function resolveHookMappings(hooks?: HooksConfig): HookMappingResolved[] {
   const presets = hooks?.presets ?? [];
   const gmailAllowUnsafe = hooks?.gmail?.allowUnsafeExternalContent;
   const mappings: HookMappingConfig[] = [];
@@ -133,7 +202,7 @@ export function resolveHookMappings(
     return [];
   }
 
-  const configDir = path.resolve(opts?.configDir ?? path.dirname(CONFIG_PATH));
+  const configDir = path.resolve(path.dirname(resolveConfigPathCandidate()));
   const transformsRootDir = path.join(configDir, "hooks", "transforms");
   const transformsDir = resolveOptionalContainedPath(
     transformsRootDir,
@@ -141,7 +210,19 @@ export function resolveHookMappings(
     "Hook transformsDir",
   );
 
-  return mappings.map((mapping, index) => normalizeHookMapping(mapping, index, transformsDir));
+  const gmailMaxBodyBytes = resolveGmailHookMaxBodyBytes(
+    resolveGmailHookMaxBytes(hooks?.gmail?.maxBytes),
+  );
+  return mappings.map((mapping, index) => {
+    const normalized = normalizeHookMapping(mapping, index, transformsDir);
+    // Every gmail-path mapping (preset or the documented custom restricted
+    // reader) receives gog's batch payloads, so all of them inherit the
+    // producer-derived body bound.
+    if (normalized.matchPath === "gmail") {
+      normalized.maxBodyBytes = gmailMaxBodyBytes;
+    }
+    return normalized;
+  });
 }
 
 export async function applyHookMappings(
@@ -155,31 +236,77 @@ export async function applyHookMappings(
     if (!mappingMatches(mapping, ctx)) {
       continue;
     }
-
-    const base = buildActionFromMapping(mapping, ctx);
-    if (!base.ok) {
-      return base;
+    if (mapping.forEach) {
+      return await applyFanOutMapping(mapping, mapping.forEach, ctx);
     }
-
-    let override: HookTransformResult = null;
-    if (mapping.transform) {
-      const transform = await loadTransform(mapping.transform);
-      override = await transform(ctx);
-      if (override === null) {
-        return { ok: true, action: null, skipped: true };
-      }
+    const single = await applyMappingToContext(mapping, ctx);
+    if (!single.ok) {
+      return single;
     }
-
-    if (!base.action) {
-      return { ok: true, action: null, skipped: true };
-    }
-    const merged = mergeAction(base.action, override, mapping.action);
-    if (!merged.ok) {
-      return merged;
-    }
-    return merged;
+    return {
+      ok: true,
+      actions: single.action ? [single.action] : [],
+      fanout: false,
+      dropped: 0,
+    };
   }
   return null;
+}
+
+type HookMappingItemResult = { ok: true; action: HookAction | null } | { ok: false; error: string };
+
+async function applyMappingToContext(
+  mapping: HookMappingResolved,
+  ctx: HookMappingContext,
+): Promise<HookMappingItemResult> {
+  const base = buildActionFromMapping(mapping, ctx);
+
+  let override: HookTransformResult = null;
+  if (mapping.transform) {
+    const transform = await loadTransform(mapping.transform);
+    override = await transform(ctx);
+    if (override === null) {
+      return { ok: true, action: null };
+    }
+  }
+
+  return mergeAction(base, override);
+}
+
+async function applyFanOutMapping(
+  mapping: HookMappingResolved,
+  forEachKey: string,
+  ctx: HookMappingContext,
+): Promise<HookMappingResult> {
+  const raw = ctx.payload[forEachKey];
+  const allItems = Array.isArray(raw) ? raw : [];
+  const items = allItems.slice(0, HOOK_MAPPING_FAN_OUT_MAX_ITEMS);
+  const actions: HookAction[] = [];
+  for (const item of items) {
+    // Each item renders against a payload where the fan-out array holds only
+    // that item, so single-message templates like {{messages[0].id}} keep
+    // working per item and transforms see a per-item payload.
+    const itemCtx: HookMappingContext = {
+      ...ctx,
+      payload: { ...ctx.payload, [forEachKey]: [item] },
+    };
+    const result = await applyMappingToContext(mapping, itemCtx);
+    if (!result.ok) {
+      // A render/validation failure is a mapping bug affecting the whole
+      // batch; failing it keeps the producer retrying visibly instead of
+      // silently dropping the item.
+      return result;
+    }
+    if (result.action) {
+      actions.push(result.action);
+    }
+  }
+  return {
+    ok: true,
+    actions,
+    fanout: true,
+    dropped: allItems.length - items.length,
+  };
 }
 
 function normalizeHookMapping(
@@ -187,15 +314,16 @@ function normalizeHookMapping(
   index: number,
   transformsDir: string,
 ): HookMappingResolved {
-  const id = mapping.id?.trim() || `mapping-${index + 1}`;
-  const matchPath = normalizeMatchPath(mapping.match?.path);
+  const id = normalizeOptionalString(mapping.id) || `mapping-${index + 1}`;
+  const matchPath = normalizeHookMatchPath(mapping.match?.path);
   const matchSource = mapping.match?.source?.trim();
   const action = mapping.action ?? "agent";
   const wakeMode = mapping.wakeMode ?? "now";
+  const forEach = normalizeForEachKey(mapping.forEach);
   const transform = mapping.transform
     ? {
         modulePath: resolveContainedPath(transformsDir, mapping.transform.module, "Hook transform"),
-        exportName: mapping.transform.export?.trim() || undefined,
+        exportName: normalizeOptionalString(mapping.transform.export),
       }
     : undefined;
 
@@ -205,9 +333,11 @@ function normalizeHookMapping(
     matchSource,
     action,
     wakeMode,
+    forEach,
     name: mapping.name,
-    agentId: mapping.agentId?.trim() || undefined,
+    agentId: normalizeOptionalString(mapping.agentId),
     sessionKey: mapping.sessionKey,
+    sessionMode: mapping.sessionMode,
     messageTemplate: mapping.messageTemplate,
     textTemplate: mapping.textTemplate,
     deliver: mapping.deliver,
@@ -221,84 +351,99 @@ function normalizeHookMapping(
   };
 }
 
-function mappingMatches(mapping: HookMappingResolved, ctx: HookMappingContext) {
-  if (mapping.matchPath) {
-    if (mapping.matchPath !== normalizeMatchPath(ctx.path)) {
-      return false;
-    }
+function normalizeForEachKey(raw: string | undefined): string | undefined {
+  const key = normalizeOptionalString(raw);
+  if (!key) {
+    return undefined;
   }
-  if (mapping.matchSource) {
-    const source = typeof ctx.payload.source === "string" ? ctx.payload.source : undefined;
-    if (!source || source !== mapping.matchSource) {
-      return false;
-    }
+  // Fan-out replaces one top-level payload key with a single-item array per
+  // dispatch; nested paths would require rebuilding arbitrary object graphs.
+  if (/[.[\]]/.test(key) || isBlockedObjectKey(key)) {
+    throw new Error(`Hook mapping forEach must be a top-level payload key: ${raw}`);
   }
-  return true;
+  return key;
 }
 
-function buildActionFromMapping(
-  mapping: HookMappingResolved,
-  ctx: HookMappingContext,
-): HookMappingResult {
+function mappingMatches(mapping: HookMappingResolved, ctx: HookMappingContext) {
+  return (
+    (!mapping.matchPath || mapping.matchPath === normalizeHookMatchPath(ctx.path)) &&
+    (!mapping.matchSource || mapping.matchSource === readStringValue(ctx.payload.source))
+  );
+}
+
+function buildActionFromMapping(mapping: HookMappingResolved, ctx: HookMappingContext): HookAction {
   if (mapping.action === "wake") {
     const text = renderTemplate(mapping.textTemplate ?? "", ctx);
     return {
-      ok: true,
-      action: {
-        kind: "wake",
-        text,
-        mode: mapping.wakeMode ?? "now",
-      },
+      kind: "wake",
+      mappingId: mapping.id,
+      text,
+      mode: mapping.wakeMode ?? "now",
+      agentId: mapping.agentId,
+      sessionKey: renderOptional(mapping.sessionKey, ctx),
+      sessionKeySource: getSessionKeyTemplateSource(mapping.sessionKey),
     };
   }
   const message = renderTemplate(mapping.messageTemplate ?? "", ctx);
   return {
-    ok: true,
-    action: {
-      kind: "agent",
-      message,
-      name: renderOptional(mapping.name, ctx),
-      agentId: mapping.agentId,
-      wakeMode: mapping.wakeMode ?? "now",
-      sessionKey: renderOptional(mapping.sessionKey, ctx),
-      deliver: mapping.deliver,
-      allowUnsafeExternalContent: mapping.allowUnsafeExternalContent,
-      channel: mapping.channel,
-      to: renderOptional(mapping.to, ctx),
-      model: renderOptional(mapping.model, ctx),
-      thinking: renderOptional(mapping.thinking, ctx),
-      timeoutSeconds: mapping.timeoutSeconds,
-    },
+    kind: "agent",
+    mappingId: mapping.id,
+    message,
+    name: renderOptional(mapping.name, ctx),
+    agentId: mapping.agentId,
+    wakeMode: mapping.wakeMode ?? "now",
+    sessionKey: renderOptional(mapping.sessionKey, ctx),
+    sessionKeySource: getSessionKeyTemplateSource(mapping.sessionKey),
+    sessionMode: mapping.sessionMode ?? "isolated",
+    deliver: mapping.deliver,
+    allowUnsafeExternalContent: mapping.allowUnsafeExternalContent,
+    channel: mapping.channel,
+    to: renderOptional(mapping.to, ctx),
+    model: renderOptional(mapping.model, ctx),
+    thinking: renderOptional(mapping.thinking, ctx),
+    timeoutSeconds: mapping.timeoutSeconds,
   };
 }
 
-function mergeAction(
-  base: HookAction,
-  override: HookTransformResult,
-  defaultAction: "wake" | "agent",
-): HookMappingResult {
+function mergeAction(base: HookAction, override: HookTransformResult): HookMappingItemResult {
   if (!override) {
     return validateAction(base);
   }
-  const kind = override.kind ?? base.kind ?? defaultAction;
+  const kind = override.kind ?? base.kind;
   if (kind === "wake") {
     const baseWake = base.kind === "wake" ? base : undefined;
     const text = typeof override.text === "string" ? override.text : (baseWake?.text ?? "");
-    const mode = override.mode === "next-heartbeat" ? "next-heartbeat" : (baseWake?.mode ?? "now");
-    return validateAction({ kind: "wake", text, mode });
+    const mode =
+      override.mode === "now" || override.mode === "next-heartbeat"
+        ? override.mode
+        : (baseWake?.mode ?? "now");
+    return validateAction({
+      kind: "wake",
+      mappingId: base.mappingId,
+      text,
+      mode,
+      agentId: override.agentId ?? baseWake?.agentId,
+      sessionKey: override.sessionKey ?? baseWake?.sessionKey,
+      sessionKeySource: resolveMergedSessionKeySource(baseWake, override),
+    });
   }
   const baseAgent = base.kind === "agent" ? base : undefined;
   const message =
     typeof override.message === "string" ? override.message : (baseAgent?.message ?? "");
   const wakeMode =
-    override.wakeMode === "next-heartbeat" ? "next-heartbeat" : (baseAgent?.wakeMode ?? "now");
+    override.wakeMode === "now" || override.wakeMode === "next-heartbeat"
+      ? override.wakeMode
+      : (baseAgent?.wakeMode ?? "now");
   return validateAction({
     kind: "agent",
+    mappingId: base.mappingId,
     message,
     wakeMode,
     name: override.name ?? baseAgent?.name,
     agentId: override.agentId ?? baseAgent?.agentId,
     sessionKey: override.sessionKey ?? baseAgent?.sessionKey,
+    sessionKeySource: resolveMergedSessionKeySource(baseAgent, override),
+    sessionMode: override.sessionMode ?? baseAgent?.sessionMode ?? "isolated",
     deliver: typeof override.deliver === "boolean" ? override.deliver : baseAgent?.deliver,
     allowUnsafeExternalContent:
       typeof override.allowUnsafeExternalContent === "boolean"
@@ -312,17 +457,59 @@ function mergeAction(
   });
 }
 
-function validateAction(action: HookAction): HookMappingResult {
+function validateAction(action: HookAction): HookMappingItemResult {
+  if (action.sessionKeySource === "templated" && !action.sessionKey?.trim()) {
+    return { ok: false, error: "hook mapping sessionKey template rendered empty" };
+  }
   if (action.kind === "wake") {
     if (!action.text?.trim()) {
       return { ok: false, error: "hook mapping requires text" };
+    }
+    if (action.mode === "next-heartbeat" && action.sessionKey) {
+      return {
+        ok: false,
+        error: "hook mapping sessionKey requires wakeMode=now",
+      };
     }
     return { ok: true, action };
   }
   if (!action.message?.trim()) {
     return { ok: false, error: "hook mapping requires message" };
   }
+  if (action.sessionMode !== "isolated" && action.sessionMode !== "persistent") {
+    return { ok: false, error: "hook mapping sessionMode must be isolated or persistent" };
+  }
   return { ok: true, action };
+}
+
+function getSessionKeyTemplateSource(
+  sessionKeyTemplate: string | undefined,
+): HookSessionKeyTemplateSource | undefined {
+  const normalizedTemplate = normalizeOptionalString(sessionKeyTemplate);
+  if (!normalizedTemplate) {
+    return undefined;
+  }
+  return hasHookTemplateExpressions(normalizedTemplate) ? "templated" : "static";
+}
+
+function resolveMergedSessionKeySource(
+  baseAction: HookAction | undefined,
+  override: Exclude<HookTransformResult, null>,
+): HookSessionKeyTemplateSource | undefined {
+  if (typeof override.sessionKey === "string") {
+    const normalizedSessionKey = normalizeOptionalString(override.sessionKey);
+    if (!normalizedSessionKey) {
+      // Empty transform overrides behave like an absent sessionKey and fall
+      // through to the default/generated key path later in hook dispatch.
+      return undefined;
+    }
+    return override.sessionKeySource === "static" ? "static" : "templated";
+  }
+  return baseAction?.sessionKeySource;
+}
+
+export function hasHookTemplateExpressions(template: string): boolean {
+  return /\{\{\s*[^}]+\s*\}\}/.test(template);
 }
 
 async function loadTransform(transform: HookMappingTransformResolved): Promise<HookTransformFn> {
@@ -331,57 +518,26 @@ async function loadTransform(transform: HookMappingTransformResolved): Promise<H
   if (cached) {
     return cached;
   }
-  const mod = await importFileModule({ modulePath: transform.modulePath });
-  const fn = resolveTransformFn(mod, transform.exportName);
-  transformCache.set(cacheKey, fn);
-  return fn;
-}
-
-function resolveTransformFn(mod: Record<string, unknown>, exportName?: string): HookTransformFn {
-  const candidate = resolveFunctionModuleExport<HookTransformFn>({
+  const generation = transformCacheBustVersion;
+  // Native ESM jobs never unload; unchanged code must retain its module identity across reloads.
+  const revision = createHash("sha256")
+    .update(await readFile(transform.modulePath))
+    .digest("hex");
+  const mod: Record<string, unknown> = await import(
+    `${pathToFileURL(transform.modulePath).href}?v=${revision}`
+  );
+  const fn = resolveFunctionModuleExport<HookTransformFn>({
     mod,
-    exportName,
+    exportName: transform.exportName,
     fallbackExportNames: ["default", "transform"],
   });
-  if (!candidate) {
+  if (!fn) {
     throw new Error("hook transform module must export a function");
   }
-  return candidate;
-}
-
-function resolvePath(baseDir: string, target: string): string {
-  if (!target) {
-    return path.resolve(baseDir);
+  if (generation === transformCacheBustVersion) {
+    transformCache.set(cacheKey, fn);
   }
-  return path.isAbsolute(target) ? path.resolve(target) : path.resolve(baseDir, target);
-}
-
-function escapesBase(baseDir: string, candidate: string): boolean {
-  const relative = path.relative(baseDir, candidate);
-  return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
-}
-
-function safeRealpathSync(candidate: string): string | null {
-  try {
-    const nativeRealpath = fs.realpathSync.native as ((path: string) => string) | undefined;
-    return nativeRealpath ? nativeRealpath(candidate) : fs.realpathSync(candidate);
-  } catch {
-    return null;
-  }
-}
-
-function resolveExistingAncestor(candidate: string): string | null {
-  let current = path.resolve(candidate);
-  while (true) {
-    if (fs.existsSync(current)) {
-      return current;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return null;
-    }
-    current = parent;
-  }
+  return fn;
 }
 
 function resolveContainedPath(baseDir: string, target: string, label: string): string {
@@ -390,24 +546,18 @@ function resolveContainedPath(baseDir: string, target: string, label: string): s
   if (!trimmed) {
     throw new Error(`${label} module path is required`);
   }
-  const resolved = resolvePath(base, trimmed);
-  if (escapesBase(base, resolved)) {
+  // Drive-less rooted Windows paths resolve on the process drive, not the hook root's drive.
+  const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(base, trimmed);
+  // Compare where the path really lands, in the containment owner's spelling: an aliased
+  // absolute path to an in-root module is allowed, and an in-root link (dangling or not) that
+  // points outside is refused before the module is ever created or imported.
+  const canonical = realpathViaExistingPrefixSync(resolved);
+  if (!canonical || !isPathInside(canonicalizeContainmentRootSync(base), canonical)) {
     throw new Error(`${label} module path must be within ${base}: ${target}`);
   }
-
-  // Block symlink escapes for existing path segments while preserving current
-  // behavior for not-yet-created files.
-  const baseRealpath = safeRealpathSync(base);
-  const existingAncestor = resolveExistingAncestor(resolved);
-  const existingAncestorRealpath = existingAncestor ? safeRealpathSync(existingAncestor) : null;
-  if (
-    baseRealpath &&
-    existingAncestorRealpath &&
-    escapesBase(baseRealpath, existingAncestorRealpath)
-  ) {
-    throw new Error(`${label} module path must be within ${base}: ${target}`);
-  }
-  return resolved;
+  // Load the location that was checked: an alias spelling could be retargeted outside before
+  // the first matching hook imports it.
+  return canonical;
 }
 
 function resolveOptionalContainedPath(
@@ -422,15 +572,8 @@ function resolveOptionalContainedPath(
   return resolveContainedPath(baseDir, trimmed, label);
 }
 
-function normalizeMatchPath(raw?: string): string | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  return trimmed.replace(/^\/+/, "").replace(/\/+$/, "");
+export function normalizeHookMatchPath(raw?: string): string | undefined {
+  return normalizeOptionalString(raw)?.replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
 function renderOptional(value: string | undefined, ctx: HookMappingContext) {
@@ -442,9 +585,6 @@ function renderOptional(value: string | undefined, ctx: HookMappingContext) {
 }
 
 function renderTemplate(template: string, ctx: HookMappingContext) {
-  if (!template) {
-    return "";
-  }
   return template.replace(/\{\{\s*([^}]+)\s*\}\}/g, (_, expr: string) => {
     const value = resolveTemplateExpr(expr.trim(), ctx);
     if (value === undefined || value === null) {
@@ -468,7 +608,7 @@ function resolveTemplateExpr(expr: string, ctx: HookMappingContext) {
     return new Date().toISOString();
   }
   if (expr.startsWith("headers.")) {
-    return getByPath(ctx.headers, expr.slice("headers.".length));
+    return getByPath(ctx.headers, normalizeLowercaseStringOrEmpty(expr.slice("headers.".length)));
   }
   if (expr.startsWith("query.")) {
     return getByPath(
@@ -482,25 +622,17 @@ function resolveTemplateExpr(expr: string, ctx: HookMappingContext) {
   return getByPath(ctx.payload, expr);
 }
 
-// Block traversal into prototype-chain properties on attacker-controlled
-// webhook payloads.  Mirrors the same blocklist used by config-paths.ts
-// for config path traversal.
-const BLOCKED_PATH_KEYS = new Set(["__proto__", "prototype", "constructor"]);
-
 function getByPath(input: Record<string, unknown>, pathExpr: string): unknown {
   if (!pathExpr) {
     return undefined;
   }
   const parts: Array<string | number> = [];
-  const re = /([^.[\]]+)|(\[(\d+)\])/g;
-  let match = re.exec(pathExpr);
-  while (match) {
+  for (const match of pathExpr.matchAll(/([^.[\]]+)|(\[(\d+)\])/g)) {
     if (match[1]) {
       parts.push(match[1]);
     } else if (match[3]) {
       parts.push(Number(match[3]));
     }
-    match = re.exec(pathExpr);
   }
   let current: unknown = input;
   for (const part of parts) {
@@ -514,7 +646,7 @@ function getByPath(input: Record<string, unknown>, pathExpr: string): unknown {
       current = current[part] as unknown;
       continue;
     }
-    if (BLOCKED_PATH_KEYS.has(part)) {
+    if (isBlockedObjectKey(part)) {
       return undefined;
     }
     if (typeof current !== "object") {

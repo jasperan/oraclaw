@@ -1,28 +1,41 @@
-// Default service labels (canonical + legacy compatibility)
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+
 export const GATEWAY_LAUNCH_AGENT_LABEL = "ai.openclaw.gateway";
-export const GATEWAY_SYSTEMD_SERVICE_NAME = "openclaw-gateway";
-export const GATEWAY_WINDOWS_TASK_NAME = "OpenClaw Gateway";
+const GATEWAY_SYSTEMD_SERVICE_NAME = "openclaw-gateway";
+const GATEWAY_WINDOWS_TASK_NAME = "OpenClaw Gateway";
 export const GATEWAY_SERVICE_MARKER = "openclaw";
 export const GATEWAY_SERVICE_KIND = "gateway";
-export const NODE_LAUNCH_AGENT_LABEL = "ai.openclaw.node";
-export const NODE_SYSTEMD_SERVICE_NAME = "openclaw-node";
-export const NODE_WINDOWS_TASK_NAME = "OpenClaw Node";
-export const NODE_SERVICE_MARKER = "openclaw";
-export const NODE_SERVICE_KIND = "node";
-export const NODE_WINDOWS_TASK_SCRIPT_NAME = "node.cmd";
-export const LEGACY_GATEWAY_LAUNCH_AGENT_LABELS: string[] = [];
-export const LEGACY_GATEWAY_SYSTEMD_SERVICE_NAMES: string[] = [
-  "clawdbot-gateway",
-  "moltbot-gateway",
-];
-export const LEGACY_GATEWAY_WINDOWS_TASK_NAMES: string[] = [];
+export const GATEWAY_SERVICE_RUNTIME_PID_ENV = "OPENCLAW_GATEWAY_SERVICE_PID";
+export const GATEWAY_SERVICE_SELECTOR_ENV_KEYS = [
+  "OPENCLAW_STATE_DIR",
+  "OPENCLAW_CONFIG_PATH",
+  "OPENCLAW_PROFILE",
+  "OPENCLAW_GATEWAY_PORT",
+  "OPENCLAW_LAUNCHD_LABEL",
+  "OPENCLAW_SYSTEMD_UNIT",
+  "OPENCLAW_WINDOWS_TASK_NAME",
+] as const;
 
-export function normalizeGatewayProfile(profile?: string): string | null {
-  const trimmed = profile?.trim();
-  if (!trimmed || trimmed.toLowerCase() === "default") {
-    return null;
+export function isGatewayServiceEnv(env: Record<string, string | undefined>): boolean {
+  if (env.OPENCLAW_SERVICE_MARKER?.trim() !== GATEWAY_SERVICE_MARKER) {
+    return false;
   }
-  return trimmed;
+  const serviceKind = env.OPENCLAW_SERVICE_KIND?.trim();
+  return !serviceKind || serviceKind === GATEWAY_SERVICE_KIND;
+}
+
+const NODE_LAUNCH_AGENT_LABEL = "ai.openclaw.node";
+const NODE_SYSTEMD_SERVICE_NAME = "openclaw-node";
+const NODE_WINDOWS_TASK_NAME = "OpenClaw Node";
+const NODE_SERVICE_MARKER = "openclaw";
+export const NODE_SERVICE_KIND = "node";
+export const NODE_SERVICE_DESCRIPTION = "OpenClaw Node Host";
+const NODE_WINDOWS_TASK_SCRIPT_NAME = "node.cmd";
+export const LEGACY_GATEWAY_SYSTEMD_SERVICE_NAMES: string[] = ["clawdbot-gateway"];
+
+function normalizeGatewayProfile(profile?: string): string | null {
+  const trimmed = profile?.trim();
+  return trimmed && normalizeLowercaseStringOrEmpty(trimmed) !== "default" ? trimmed : null;
 }
 
 export function resolveGatewayProfileSuffix(profile?: string): string {
@@ -32,82 +45,119 @@ export function resolveGatewayProfileSuffix(profile?: string): string {
 
 export function resolveGatewayLaunchAgentLabel(profile?: string): string {
   const normalized = normalizeGatewayProfile(profile);
-  if (!normalized) {
-    return GATEWAY_LAUNCH_AGENT_LABEL;
-  }
-  return `ai.openclaw.${normalized}`;
-}
-
-export function resolveLegacyGatewayLaunchAgentLabels(profile?: string): string[] {
-  void profile;
-  return [];
+  return normalized ? `ai.openclaw.${normalized}` : GATEWAY_LAUNCH_AGENT_LABEL;
 }
 
 export function resolveGatewaySystemdServiceName(profile?: string): string {
+  return `${GATEWAY_SYSTEMD_SERVICE_NAME}${resolveGatewayProfileSuffix(profile)}`;
+}
+
+export function resolveGatewaySystemdServiceNameCandidates(profile?: string): string[] {
+  const canonical = resolveGatewaySystemdServiceName(profile);
   const suffix = resolveGatewayProfileSuffix(profile);
   if (!suffix) {
-    return GATEWAY_SYSTEMD_SERVICE_NAME;
+    return [canonical, "openclaw"];
   }
-  return `openclaw-gateway${suffix}`;
+  const legacy = `openclaw${suffix}`;
+  return legacy === NODE_SYSTEMD_SERVICE_NAME ||
+    legacy === GATEWAY_SYSTEMD_SERVICE_NAME ||
+    legacy.startsWith(`${GATEWAY_SYSTEMD_SERVICE_NAME}-`)
+    ? [canonical]
+    : [canonical, legacy];
 }
 
 export function resolveGatewayWindowsTaskName(profile?: string): string {
   const normalized = normalizeGatewayProfile(profile);
-  if (!normalized) {
-    return GATEWAY_WINDOWS_TASK_NAME;
-  }
-  return `OpenClaw Gateway (${normalized})`;
+  return normalized ? `${GATEWAY_WINDOWS_TASK_NAME} (${normalized})` : GATEWAY_WINDOWS_TASK_NAME;
 }
 
-export function formatGatewayServiceDescription(params?: {
-  profile?: string;
-  version?: string;
-}): string {
-  const profile = normalizeGatewayProfile(params?.profile);
-  const version = params?.version?.trim();
-  const parts: string[] = [];
-  if (profile) {
-    parts.push(`profile: ${profile}`);
+export function normalizeWindowsTaskIdentity(value: string): string {
+  return value.replace(/^\\+/, "").toLowerCase();
+}
+
+type GatewayNativeServiceIdentityConflict = {
+  envKey: "OPENCLAW_LAUNCHD_LABEL" | "OPENCLAW_SYSTEMD_UNIT" | "OPENCLAW_WINDOWS_TASK_NAME";
+  expected: string;
+};
+
+export function resolveGatewayNativeServiceIdentityConflict(
+  env: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+): GatewayNativeServiceIdentityConflict | null {
+  const profile = normalizeGatewayProfile(env.OPENCLAW_PROFILE);
+  if (!profile) {
+    return null;
   }
-  if (version) {
-    parts.push(`v${version}`);
+
+  if (platform === "darwin") {
+    const envKey = "OPENCLAW_LAUNCHD_LABEL";
+    const actual = env[envKey]?.trim();
+    const expected = resolveGatewayLaunchAgentLabel(profile);
+    return actual && actual !== expected ? { envKey, expected } : null;
   }
-  if (parts.length === 0) {
-    return "OpenClaw Gateway";
+  if (platform === "linux") {
+    const envKey = "OPENCLAW_SYSTEMD_UNIT";
+    const actual = env[envKey]?.trim();
+    const normalizedActual = actual?.endsWith(".service") ? actual : actual && `${actual}.service`;
+    const expected = `${resolveGatewaySystemdServiceName(profile)}.service`;
+    return normalizedActual && normalizedActual !== expected ? { envKey, expected } : null;
   }
-  return `OpenClaw Gateway (${parts.join(", ")})`;
+  if (platform === "win32") {
+    const envKey = "OPENCLAW_WINDOWS_TASK_NAME";
+    const actual = env[envKey]?.trim();
+    const expected = resolveGatewayWindowsTaskName(profile);
+    return actual && normalizeWindowsTaskIdentity(actual) !== normalizeWindowsTaskIdentity(expected)
+      ? { envKey, expected }
+      : null;
+  }
+  return null;
+}
+
+function formatGatewayServiceDescription(profile?: string): string {
+  const normalized = normalizeGatewayProfile(profile);
+  return normalized ? `OpenClaw Gateway (profile: ${normalized})` : "OpenClaw Gateway";
 }
 
 export function resolveGatewayServiceDescription(params: {
   env: Record<string, string | undefined>;
-  environment?: Record<string, string | undefined>;
   description?: string;
 }): string {
-  return (
-    params.description ??
-    formatGatewayServiceDescription({
-      profile: params.env.OPENCLAW_PROFILE,
-      version: params.environment?.OPENCLAW_SERVICE_VERSION ?? params.env.OPENCLAW_SERVICE_VERSION,
-    })
-  );
+  return params.description ?? formatGatewayServiceDescription(params.env.OPENCLAW_PROFILE);
 }
 
-export function resolveNodeLaunchAgentLabel(): string {
-  return NODE_LAUNCH_AGENT_LABEL;
+export function resolveNodeLaunchAgentLabel(profile?: string): string {
+  const normalized = normalizeGatewayProfile(profile);
+  return normalized ? `${NODE_LAUNCH_AGENT_LABEL}.${normalized}` : NODE_LAUNCH_AGENT_LABEL;
 }
 
-export function resolveNodeSystemdServiceName(): string {
-  return NODE_SYSTEMD_SERVICE_NAME;
+export function isNodeLaunchAgentLabel(label: string): boolean {
+  return label === NODE_LAUNCH_AGENT_LABEL || label.startsWith(`${NODE_LAUNCH_AGENT_LABEL}.`);
 }
 
-export function resolveNodeWindowsTaskName(): string {
-  return NODE_WINDOWS_TASK_NAME;
+export const DURABLE_PROCESS_LAUNCHD_LABEL_PREFIX = "ai.openclaw.durable-proc.";
+
+export function resolveNodeSystemdServiceName(profile?: string): string {
+  return `${NODE_SYSTEMD_SERVICE_NAME}${resolveGatewayProfileSuffix(profile)}`;
 }
 
-export function formatNodeServiceDescription(params?: { version?: string }): string {
-  const version = params?.version?.trim();
-  if (!version) {
-    return "OpenClaw Node Host";
-  }
-  return `OpenClaw Node Host (v${version})`;
+export function resolveNodeWindowsTaskName(profile?: string): string {
+  const normalized = normalizeGatewayProfile(profile);
+  return normalized ? `${NODE_WINDOWS_TASK_NAME} (${normalized})` : NODE_WINDOWS_TASK_NAME;
+}
+
+export function resolveNodeServiceIdentityEnvironment(
+  env: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  const profile = env.OPENCLAW_PROFILE;
+  return {
+    OPENCLAW_PROFILE: profile,
+    OPENCLAW_LAUNCHD_LABEL: resolveNodeLaunchAgentLabel(profile),
+    OPENCLAW_SYSTEMD_UNIT: resolveNodeSystemdServiceName(profile),
+    OPENCLAW_WINDOWS_TASK_NAME: resolveNodeWindowsTaskName(profile),
+    OPENCLAW_WINDOWS_TASK_HIDDEN_LAUNCHER: "1",
+    OPENCLAW_TASK_SCRIPT_NAME: NODE_WINDOWS_TASK_SCRIPT_NAME,
+    OPENCLAW_LOG_PREFIX: `node${resolveGatewayProfileSuffix(profile)}`,
+    OPENCLAW_SERVICE_MARKER: NODE_SERVICE_MARKER,
+    OPENCLAW_SERVICE_KIND: NODE_SERVICE_KIND,
+  };
 }

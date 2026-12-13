@@ -1,148 +1,39 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createOpenClawTools } from "../agents/openclaw-tools.js";
-import {
-  resolveEffectiveToolPolicy,
-  resolveGroupToolPolicy,
-  resolveSubagentToolPolicy,
-} from "../agents/pi-tools.policy.js";
-import {
-  applyToolPolicyPipeline,
-  buildDefaultToolPolicyPipelineSteps,
-} from "../agents/tool-policy-pipeline.js";
-import {
-  collectExplicitAllowlist,
-  mergeAlsoAllowPolicy,
-  resolveToolProfilePolicy,
-} from "../agents/tool-policy.js";
-import { ToolInputError } from "../agents/tools/common.js";
-import { loadConfig } from "../config/config.js";
-import { resolveMainSessionKey } from "../config/sessions.js";
-import { logWarn } from "../logger.js";
-import { isTestDefaultMemorySlotDisabled } from "../plugins/config-state.js";
-import { getPluginToolMeta } from "../plugins/tools.js";
-import { isSubagentSessionKey } from "../routing/session-key.js";
-import { DEFAULT_GATEWAY_HTTP_TOOL_DENY } from "../security/dangerous-tools.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { sendJsonNoStore } from "../infra/http-json.js";
+import { withPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
 import { normalizeMessageChannel } from "../utils/message-channel.js";
-import type { AuthRateLimiter } from "./auth-rate-limit.js";
-import { authorizeHttpGatewayConnect, type ResolvedGatewayAuth } from "./auth.js";
 import {
   readJsonBodyOrError,
-  sendGatewayAuthFailure,
-  sendInvalidRequest,
   sendJson,
   sendMethodNotAllowed,
+  watchClientDisconnect,
 } from "./http-common.js";
-import { getBearerToken, getHeader } from "./http-utils.js";
+import type { GatewayHttpRequestAuthOptions } from "./http-request-authority.js";
+import { authorizeScopedGatewayHttpRequestOrReply, getHeader } from "./http-utils.js";
+import { prepareGatewayHttpOperatorRunAuthority } from "./operator-run-authority.js";
+import type { GatewayContextResolver } from "./server-methods/types.js";
+import { createSyntheticPluginRuntimeClient } from "./server-plugin-runtime-client.js";
+import type { ToolsInvokeInput } from "./tools-invoke-shared.js";
 
 const DEFAULT_BODY_BYTES = 2 * 1024 * 1024;
-const MEMORY_TOOL_NAMES = new Set(["memory_search", "memory_get"]);
 
-type ToolsInvokeBody = {
-  tool?: unknown;
-  action?: unknown;
-  args?: unknown;
-  sessionKey?: unknown;
-  dryRun?: unknown;
-};
-
-function resolveSessionKeyFromBody(body: ToolsInvokeBody): string | undefined {
-  if (typeof body.sessionKey === "string" && body.sessionKey.trim()) {
-    return body.sessionKey.trim();
-  }
-  return undefined;
-}
-
-function resolveMemoryToolDisableReasons(cfg: ReturnType<typeof loadConfig>): string[] {
-  if (!process.env.VITEST) {
-    return [];
-  }
-  const reasons: string[] = [];
-  const plugins = cfg.plugins;
-  const slotRaw = plugins?.slots?.memory;
-  const slotDisabled =
-    slotRaw === null || (typeof slotRaw === "string" && slotRaw.trim().toLowerCase() === "none");
-  const pluginsDisabled = plugins?.enabled === false;
-  const defaultDisabled = isTestDefaultMemorySlotDisabled(cfg);
-
-  if (pluginsDisabled) {
-    reasons.push("plugins.enabled=false");
-  }
-  if (slotDisabled) {
-    reasons.push(slotRaw === null ? "plugins.slots.memory=null" : 'plugins.slots.memory="none"');
-  }
-  if (!pluginsDisabled && !slotDisabled && defaultDisabled) {
-    reasons.push("memory plugin disabled by test default");
-  }
-  return reasons;
-}
-
-function mergeActionIntoArgsIfSupported(params: {
-  toolSchema: unknown;
-  action: string | undefined;
-  args: Record<string, unknown>;
-}): Record<string, unknown> {
-  const { toolSchema, action, args } = params;
-  if (!action) {
-    return args;
-  }
-  if (args.action !== undefined) {
-    return args;
-  }
-  // TypeBox schemas are plain objects; many tools define an `action` property.
-  const schemaObj = toolSchema as { properties?: Record<string, unknown> } | null;
-  const hasAction = Boolean(
-    schemaObj &&
-    typeof schemaObj === "object" &&
-    schemaObj.properties &&
-    "action" in schemaObj.properties,
-  );
-  if (!hasAction) {
-    return args;
-  }
-  return { ...args, action };
-}
-
-function getErrorMessage(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message || String(err);
-  }
-  if (typeof err === "string") {
-    return err;
-  }
-  return String(err);
-}
-
-function resolveToolInputErrorStatus(err: unknown): number | null {
-  if (err instanceof ToolInputError) {
-    const status = (err as { status?: unknown }).status;
-    return typeof status === "number" ? status : 400;
-  }
-  if (typeof err !== "object" || err === null || !("name" in err)) {
-    return null;
-  }
-  const name = (err as { name?: unknown }).name;
-  if (name !== "ToolInputError" && name !== "ToolAuthorizationError") {
-    return null;
-  }
-  const status = (err as { status?: unknown }).status;
-  if (typeof status === "number") {
-    return status;
-  }
-  return name === "ToolAuthorizationError" ? 403 : 400;
-}
-
+/** Handle `/tools/invoke` requests and return false when another HTTP route should handle them. */
 export async function handleToolsInvokeHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
-  opts: {
-    auth: ResolvedGatewayAuth;
+  opts: GatewayHttpRequestAuthOptions & {
     maxBodyBytes?: number;
-    trustedProxies?: string[];
-    allowRealIpFallback?: boolean;
-    rateLimiter?: AuthRateLimiter;
+    isStartupPluginRuntimeReady?: () => boolean;
+    resolveGatewayContext?: GatewayContextResolver;
   },
 ): Promise<boolean> {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  const url = URL.parse(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  if (!url) {
+    res.writeHead(400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "bad_request", message: "Invalid request URL" }));
+    return true;
+  }
   if (url.pathname !== "/tools/invoke") {
     return false;
   }
@@ -152,188 +43,131 @@ export async function handleToolsInvokeHttpRequest(
     return true;
   }
 
-  const cfg = loadConfig();
-  const token = getBearerToken(req);
-  const authResult = await authorizeHttpGatewayConnect({
-    auth: opts.auth,
-    connectAuth: token ? { token, password: token } : null,
+  // /tools/invoke uses the same HTTP trust model as the OpenAI-compatible APIs: the request is
+  // admitted once as the principal its credential names (the shared token or password names the
+  // Gateway owner) and the tool runs with that admitted grant.
+  const authResult = await authorizeScopedGatewayHttpRequestOrReply({
+    ...opts,
     req,
-    trustedProxies: opts.trustedProxies ?? cfg.gateway?.trustedProxies,
-    allowRealIpFallback: opts.allowRealIpFallback ?? cfg.gateway?.allowRealIpFallback,
-    rateLimiter: opts.rateLimiter,
+    res,
+    operatorMethod: "agent",
   });
-  if (!authResult.ok) {
-    sendGatewayAuthFailure(res, authResult);
+  if (!authResult) {
     return true;
   }
-
-  const bodyUnknown = await readJsonBodyOrError(req, res, opts.maxBodyBytes ?? DEFAULT_BODY_BYTES);
-  if (bodyUnknown === undefined) {
+  const { cfg, requestAuth, operatorScopes } = authResult;
+  if (req.socket.destroyed || res.destroyed || res.socket?.destroyed) {
     return true;
   }
-  const body = (bodyUnknown ?? {}) as ToolsInvokeBody;
-
-  const toolName = typeof body.tool === "string" ? body.tool.trim() : "";
-  if (!toolName) {
-    sendInvalidRequest(res, "tools.invoke requires body.tool");
-    return true;
-  }
-
-  if (process.env.VITEST && MEMORY_TOOL_NAMES.has(toolName)) {
-    const reasons = resolveMemoryToolDisableReasons(cfg);
-    if (reasons.length > 0) {
-      const suffix = reasons.length > 0 ? ` (${reasons.join(", ")})` : "";
-      sendJson(res, 400, {
-        ok: false,
-        error: {
-          type: "invalid_request",
-          message:
-            `memory tools are disabled in tests${suffix}. ` +
-            'Enable by setting plugins.slots.memory="memory-core" (and ensure plugins.enabled is not false).',
-        },
-      });
-      return true;
-    }
-  }
-
-  const action = typeof body.action === "string" ? body.action.trim() : undefined;
-
-  const argsRaw = body.args;
-  const args =
-    argsRaw && typeof argsRaw === "object" && !Array.isArray(argsRaw)
-      ? (argsRaw as Record<string, unknown>)
-      : {};
-
-  const rawSessionKey = resolveSessionKeyFromBody(body);
-  const sessionKey =
-    !rawSessionKey || rawSessionKey === "main" ? resolveMainSessionKey(cfg) : rawSessionKey;
-
-  // Resolve message channel/account hints (optional headers) for policy inheritance.
-  const messageChannel = normalizeMessageChannel(
-    getHeader(req, "x-openclaw-message-channel") ?? "",
-  );
-  const accountId = getHeader(req, "x-openclaw-account-id")?.trim() || undefined;
-  const agentTo = getHeader(req, "x-openclaw-message-to")?.trim() || undefined;
-  const agentThreadId = getHeader(req, "x-openclaw-thread-id")?.trim() || undefined;
-
-  const {
-    agentId,
-    globalPolicy,
-    globalProviderPolicy,
-    agentPolicy,
-    agentProviderPolicy,
-    profile,
-    providerProfile,
-    profileAlsoAllow,
-    providerProfileAlsoAllow,
-  } = resolveEffectiveToolPolicy({ config: cfg, sessionKey });
-  const profilePolicy = resolveToolProfilePolicy(profile);
-  const providerProfilePolicy = resolveToolProfilePolicy(providerProfile);
-
-  const profilePolicyWithAlsoAllow = mergeAlsoAllowPolicy(profilePolicy, profileAlsoAllow);
-  const providerProfilePolicyWithAlsoAllow = mergeAlsoAllowPolicy(
-    providerProfilePolicy,
-    providerProfileAlsoAllow,
-  );
-  const groupPolicy = resolveGroupToolPolicy({
-    config: cfg,
-    sessionKey,
-    messageProvider: messageChannel ?? undefined,
-    accountId: accountId ?? null,
-  });
-  const subagentPolicy = isSubagentSessionKey(sessionKey)
-    ? resolveSubagentToolPolicy(cfg)
-    : undefined;
-
-  // Build tool list (core + plugin tools).
-  const allTools = createOpenClawTools({
-    agentSessionKey: sessionKey,
-    agentChannel: messageChannel ?? undefined,
-    agentAccountId: accountId,
-    agentTo,
-    agentThreadId,
-    // HTTP callers consume tool output directly; preserve raw media invoke payloads.
-    allowMediaInvokeCommands: true,
-    config: cfg,
-    pluginToolAllowlist: collectExplicitAllowlist([
-      profilePolicy,
-      providerProfilePolicy,
-      globalPolicy,
-      globalProviderPolicy,
-      agentPolicy,
-      agentProviderPolicy,
-      groupPolicy,
-      subagentPolicy,
-    ]),
-  });
-
-  const subagentFiltered = applyToolPolicyPipeline({
-    // oxlint-disable-next-line typescript/no-explicit-any
-    tools: allTools as any,
-    // oxlint-disable-next-line typescript/no-explicit-any
-    toolMeta: (tool) => getPluginToolMeta(tool as any),
-    warn: logWarn,
-    steps: [
-      ...buildDefaultToolPolicyPipelineSteps({
-        profilePolicy: profilePolicyWithAlsoAllow,
-        profile,
-        providerProfilePolicy: providerProfilePolicyWithAlsoAllow,
-        providerProfile,
-        globalPolicy,
-        globalProviderPolicy,
-        agentPolicy,
-        agentProviderPolicy,
-        groupPolicy,
-        agentId,
-      }),
-      { policy: subagentPolicy, label: "subagent tools.allow" },
-    ],
-  });
-
-  // Gateway HTTP-specific deny list — applies to ALL sessions via HTTP.
-  const gatewayToolsCfg = cfg.gateway?.tools;
-  const defaultGatewayDeny: string[] = DEFAULT_GATEWAY_HTTP_TOOL_DENY.filter(
-    (name) => !gatewayToolsCfg?.allow?.includes(name),
-  );
-  const gatewayDenyNames = defaultGatewayDeny.concat(
-    Array.isArray(gatewayToolsCfg?.deny) ? gatewayToolsCfg.deny : [],
-  );
-  const gatewayDenySet = new Set(gatewayDenyNames);
-  const gatewayFiltered = subagentFiltered.filter((t) => !gatewayDenySet.has(t.name));
-
-  const tool = gatewayFiltered.find((t) => t.name === toolName);
-  if (!tool) {
-    sendJson(res, 404, {
+  if (opts.isStartupPluginRuntimeReady?.() === false) {
+    res.setHeader("Retry-After", "1");
+    sendJsonNoStore(res, 503, {
       ok: false,
-      error: { type: "not_found", message: `Tool not available: ${toolName}` },
+      error: { type: "unavailable", message: "Tool policies are starting. Please retry." },
     });
     return true;
   }
+  const abortController = new AbortController();
+  const operatorAccessAuthority = requestAuth.operatorAccessAuthority;
+  // Admitted once above; operator access revocation applies to the next request.
+  const signal = abortController.signal;
+  const stopWatchingDisconnect = watchClientDisconnect(req, res, abortController);
+  let releaseAdmission: (() => void) | undefined;
 
   try {
-    const toolArgs = mergeActionIntoArgsIfSupported({
-      // oxlint-disable-next-line typescript/no-explicit-any
-      toolSchema: (tool as any).parameters,
-      action,
-      args,
-    });
-    // oxlint-disable-next-line typescript/no-explicit-any
-    const result = await (tool as any).execute?.(`http-${Date.now()}`, toolArgs);
-    sendJson(res, 200, { ok: true, result });
-  } catch (err) {
-    const inputStatus = resolveToolInputErrorStatus(err);
-    if (inputStatus !== null) {
-      sendJson(res, inputStatus, {
-        ok: false,
-        error: { type: "tool_error", message: getErrorMessage(err) || "invalid tool arguments" },
+    const bodyUnknown = await readJsonBodyOrError(
+      req,
+      res,
+      opts.maxBodyBytes ?? DEFAULT_BODY_BYTES,
+    );
+    if (bodyUnknown === undefined) {
+      return true;
+    }
+    const { invokeGatewayTool } = await import("./tools-invoke-shared.js");
+    if (signal.aborted) {
+      return true;
+    }
+    const body = (bodyUnknown ?? {}) as ToolsInvokeInput;
+
+    // Resolve message channel/account hints (optional headers) for policy inheritance.
+    const messageChannel = normalizeMessageChannel(
+      getHeader(req, "x-openclaw-message-channel") ?? "",
+    );
+    const accountId = normalizeOptionalString(getHeader(req, "x-openclaw-account-id"));
+    const agentTo = normalizeOptionalString(getHeader(req, "x-openclaw-message-to"));
+    const agentThreadId = normalizeOptionalString(getHeader(req, "x-openclaw-thread-id"));
+    const context = opts.resolveGatewayContext?.();
+    if ((requestAuth.authenticatedUserProfile || requestAuth.openclawIdPrincipal) && !context) {
+      sendJson(res, 503, {
+        error: { message: "Gateway context is unavailable; retry shortly.", type: "unavailable" },
       });
       return true;
     }
-    logWarn(`tools-invoke: tool execution failed: ${String(err)}`);
-    sendJson(res, 500, {
-      ok: false,
-      error: { type: "tool_error", message: "tool execution failed" },
+    const principal = {
+      authenticatedUserProfile: requestAuth.authenticatedUserProfile,
+      operatorRoleActor: requestAuth.operatorRoleActor,
+      openclawIdPrincipal: requestAuth.openclawIdPrincipal,
+      operatorAccessAuthority,
+    };
+    const admitted = context
+      ? await prepareGatewayHttpOperatorRunAuthority({
+          client: createSyntheticPluginRuntimeClient({ ...principal, scopes: operatorScopes }),
+          context: { ...context, resolveGatewayContext: opts.resolveGatewayContext },
+          sourceAuthority: operatorAccessAuthority,
+          hasCurrentClientAuthority: requestAuth.hasCurrentClientAuthority,
+        })
+      : undefined;
+    releaseAdmission = admitted?.release;
+    const authority = admitted?.authority;
+    const client = createSyntheticPluginRuntimeClient({
+      ...principal,
+      operatorRunAuthority: authority,
+      scopes: authority ? [...authority.scopes] : operatorScopes,
     });
+    const outcome = await withPluginRuntimeGatewayRequestScope(
+      {
+        client,
+        context,
+        resolveGatewayContext: opts.resolveGatewayContext,
+        signal,
+        hasCurrentClientAuthority: () => !signal.aborted,
+        isWebchatConnect: () => false,
+        pluginRegistry: context?.getGatewayMethodRegistry?.().pluginRegistry,
+      },
+      () =>
+        invokeGatewayTool({
+          cfg,
+          input: body,
+          messageChannel: messageChannel ?? undefined,
+          accountId,
+          agentTo,
+          agentThreadId,
+          authenticatedUserProfile: requestAuth.authenticatedUserProfile,
+          operatorRoleActor: requestAuth.operatorRoleActor,
+          openclawIdPrincipal: requestAuth.openclawIdPrincipal,
+          operatorScopes: client.connect.scopes,
+          senderIsOwner: authority?.grant.owner,
+          conversationReadOrigin: "direct-operator",
+          toolCallIdPrefix: "http",
+          signal,
+        }),
+    );
+    if (signal.aborted) {
+      return true;
+    }
+    if (outcome.ok) {
+      sendJson(res, outcome.status, { ok: true, result: outcome.result });
+    } else {
+      sendJson(res, outcome.status, { ok: false, error: outcome.error });
+    }
+  } catch (error) {
+    if (!res.writableEnded && !res.destroyed) {
+      throw error;
+    }
+  } finally {
+    stopWatchingDisconnect();
+    releaseAdmission?.();
+    abortController.abort(new Error("HTTP tool invocation authority ended"));
   }
 
   return true;

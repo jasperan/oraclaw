@@ -1,152 +1,132 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { MANIFEST_KEY } from "../compat/legacy-names.js";
-import { loadHookEntriesFromDir } from "./workspace.js";
+import { writeHookFixture } from "./hook-fixture.test-support.js";
+import { loadWorkspaceHookEntries } from "./workspace.js";
 
-function writeHookPackageManifest(pkgDir: string, hooks: string[]): void {
+const { warnMock } = vi.hoisted(() => ({ warnMock: vi.fn() }));
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+
+vi.mock("../logging/subsystem.js", () => ({
+  createSubsystemLogger: () => ({ warn: warnMock }),
+}));
+
+const METADATA_MAX_BYTES = 1024 * 1024;
+
+function writeHookPackageManifest(pkgDir: string, hooks: string[], size = 0): void {
   fs.writeFileSync(
     path.join(pkgDir, "package.json"),
-    JSON.stringify(
-      {
-        name: "pkg",
-        [MANIFEST_KEY]: {
-          hooks,
-        },
-      },
-      null,
-      2,
-    ),
+    JSON.stringify({ name: "pkg", [MANIFEST_KEY]: { hooks } }).padEnd(size),
   );
 }
 
-function setupHardlinkHookWorkspace(hookName: string): {
-  hooksRoot: string;
-  hookDir: string;
-  outsideDir: string;
-} {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-hooks-workspace-hardlink-"));
-  const hooksRoot = path.join(root, "hooks");
-  fs.mkdirSync(hooksRoot, { recursive: true });
-
-  const hookDir = path.join(hooksRoot, hookName);
-  const outsideDir = path.join(root, "outside");
-  fs.mkdirSync(hookDir, { recursive: true });
-  fs.mkdirSync(outsideDir, { recursive: true });
-  return { hooksRoot, hookDir, outsideDir };
-}
-
-function tryCreateHardlinkOrSkip(createLink: () => void): boolean {
-  try {
-    createLink();
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EXDEV") {
-      return false;
-    }
-    throw err;
-  }
+function writePlainHook(hooksRoot: string, name: string, content?: string): string {
+  const hookDir = path.join(hooksRoot, name);
+  writeHookFixture(hookDir, content ?? `---\nname: ${name}\n---\n`, undefined, "handler.js");
+  return hookDir;
 }
 
 describe("hooks workspace", () => {
-  it("ignores package.json hook paths that traverse outside package directory", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-hooks-workspace-"));
-    const hooksRoot = path.join(root, "hooks");
-    fs.mkdirSync(hooksRoot, { recursive: true });
+  let root: string;
+  let hooksRoot: string;
+  beforeEach(() => {
+    warnMock.mockClear();
+    root = tempDirs.make("openclaw-hooks-workspace-");
+    hooksRoot = path.join(root, process.platform === "win32" ? "hooks" : " hooks ");
+  });
+  afterEach(() => vi.restoreAllMocks());
 
-    const pkgDir = path.join(hooksRoot, "pkg");
-    fs.mkdirSync(pkgDir, { recursive: true });
+  function loadNames(extraDirs = [hooksRoot]) {
+    return loadWorkspaceHookEntries(root, {
+      managedHooksDir: path.join(root, "managed-none"),
+      bundledHooksDir: path.join(root, "bundled-none"),
+      config: { plugins: { enabled: false }, hooks: { internal: { load: { extraDirs } } } },
+    }).map((entry) => entry.hook.name);
+  }
 
-    const outsideHookDir = path.join(root, "outside");
-    fs.mkdirSync(outsideHookDir, { recursive: true });
-    fs.writeFileSync(path.join(outsideHookDir, "HOOK.md"), "---\nname: outside\n---\n");
-    fs.writeFileSync(path.join(outsideHookDir, "handler.js"), "export default async () => {};\n");
+  it.each(["traversal", "symlink"])(
+    "rejects package %s escapes without scanning unlisted children",
+    (escape) => {
+      const pkgDir = path.join(hooksRoot, "pkg");
+      const outsideDir = writePlainHook(root, "outside");
+      writePlainHook(pkgDir, "unlisted");
+      if (escape === "symlink") {
+        fs.symlinkSync(
+          outsideDir,
+          path.join(pkgDir, "linked"),
+          process.platform === "win32" ? "junction" : "dir",
+        );
+      }
+      writeHookPackageManifest(pkgDir, [escape === "symlink" ? "./linked" : "../../outside"]);
+      expect(loadNames()).toEqual([]);
+    },
+  );
 
-    writeHookPackageManifest(pkgDir, ["../outside"]);
-
-    const entries = loadHookEntriesFromDir({ dir: hooksRoot, source: "openclaw-workspace" });
-    expect(entries.some((e) => e.hook.name === "outside")).toBe(false);
+  it("skips hook packs left behind by an interrupted install", () => {
+    writePlainHook(hooksRoot, "installed");
+    const stageDir = path.join(hooksRoot, ".openclaw-install-stage-AbC123");
+    writePlainHook(stageDir, "staged");
+    writeHookPackageManifest(stageDir, ["./staged"]);
+    expect(loadNames()).toEqual(["installed"]);
   });
 
-  it("accepts package.json hook paths within package directory", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-hooks-workspace-ok-"));
-    const hooksRoot = path.join(root, "hooks");
-    fs.mkdirSync(hooksRoot, { recursive: true });
+  it("accepts metadata at the size limit, warns above it, and continues discovery", () => {
+    const packageDir = path.join(hooksRoot, "big-package");
+    fs.mkdirSync(packageDir, { recursive: true });
+    const manifestPath = path.join(packageDir, "package.json");
+    fs.writeFileSync(manifestPath, "x".repeat(METADATA_MAX_BYTES + 1));
 
+    const bigHookDir = writePlainHook(hooksRoot, "big-hook", "x".repeat(METADATA_MAX_BYTES + 1));
     const pkgDir = path.join(hooksRoot, "pkg");
-    const nested = path.join(pkgDir, "nested");
-    fs.mkdirSync(nested, { recursive: true });
+    writePlainHook(pkgDir, "nested", "---\nname: exact-limit\n---\n".padEnd(METADATA_MAX_BYTES));
+    writeHookPackageManifest(pkgDir, ["./nested"], METADATA_MAX_BYTES);
 
-    fs.writeFileSync(path.join(nested, "HOOK.md"), "---\nname: nested\n---\n");
-    fs.writeFileSync(path.join(nested, "handler.js"), "export default async () => {};\n");
-
-    writeHookPackageManifest(pkgDir, ["./nested"]);
-
-    const entries = loadHookEntriesFromDir({ dir: hooksRoot, source: "openclaw-workspace" });
-    expect(entries.some((e) => e.hook.name === "nested")).toBe(true);
+    expect(loadNames()).toEqual(["exact-limit"]);
+    expect(warnMock).toHaveBeenCalledWith(expect.stringContaining(manifestPath));
+    expect(warnMock).toHaveBeenCalledWith(
+      expect.stringContaining(path.join(bigHookDir, "HOOK.md")),
+    );
+    expect(warnMock).toHaveBeenCalledTimes(2);
   });
 
-  it("ignores package.json hook paths that escape via symlink", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-hooks-workspace-link-"));
-    const hooksRoot = path.join(root, "hooks");
-    fs.mkdirSync(hooksRoot, { recursive: true });
+  it("warns without exposing contents when hook metadata cannot be read", () => {
+    const hookDir = writePlainHook(hooksRoot, "unreadable-hook");
+    const hookMdPath = path.join(hookDir, "HOOK.md");
+    const metadataIdentity = fs.statSync(hookMdPath);
+    const readSync = fs.readSync;
+    const read = vi.spyOn(fs, "readSync").mockImplementation((...args) => {
+      const identity = fs.fstatSync(args[0]);
+      if (identity.dev === metadataIdentity.dev && identity.ino === metadataIdentity.ino) {
+        throw new Error("private metadata contents");
+      }
+      return readSync(...args);
+    });
+    expect(loadNames()).toEqual([]);
+    expect(warnMock).toHaveBeenCalledWith(expect.stringContaining(hookMdPath));
+    expect(warnMock.mock.calls.flat().join(" ")).not.toContain("private metadata contents");
+    read.mockRestore();
+    expect(loadNames()).toEqual(["unreadable-hook"]);
+  });
 
-    const pkgDir = path.join(hooksRoot, "pkg");
-    const outsideDir = path.join(root, "outside");
-    const linkedDir = path.join(pkgDir, "linked");
-    fs.mkdirSync(pkgDir, { recursive: true });
-    fs.mkdirSync(outsideDir, { recursive: true });
-    fs.writeFileSync(path.join(outsideDir, "HOOK.md"), "---\nname: outside\n---\n");
-    fs.writeFileSync(path.join(outsideDir, "handler.js"), "export default async () => {};\n");
+  it.each(["HOOK.md", "handler.js"])("ignores hooks with hardlinked %s aliases", (file) => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const hookDir = writePlainHook(hooksRoot, "hardlink-hook");
+    const outsideDir = writePlainHook(root, "outside");
+    const linkedFile = path.join(hookDir, file);
+    fs.unlinkSync(linkedFile);
     try {
-      fs.symlinkSync(outsideDir, linkedDir, process.platform === "win32" ? "junction" : "dir");
-    } catch {
-      return;
+      fs.linkSync(path.join(outsideDir, file), linkedFile);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EXDEV") {
+        return;
+      }
+      throw err;
     }
-
-    writeHookPackageManifest(pkgDir, ["./linked"]);
-
-    const entries = loadHookEntriesFromDir({ dir: hooksRoot, source: "openclaw-workspace" });
-    expect(entries.some((e) => e.hook.name === "outside")).toBe(false);
-  });
-
-  it("ignores hooks with hardlinked HOOK.md aliases", () => {
-    if (process.platform === "win32") {
-      return;
-    }
-
-    const { hooksRoot, hookDir, outsideDir } = setupHardlinkHookWorkspace("hardlink-hook");
-    fs.writeFileSync(path.join(hookDir, "handler.js"), "export default async () => {};\n");
-    const outsideHookMd = path.join(outsideDir, "HOOK.md");
-    const linkedHookMd = path.join(hookDir, "HOOK.md");
-    fs.writeFileSync(linkedHookMd, "---\nname: hardlink-hook\n---\n");
-    fs.rmSync(linkedHookMd);
-    fs.writeFileSync(outsideHookMd, "---\nname: outside\n---\n");
-    if (!tryCreateHardlinkOrSkip(() => fs.linkSync(outsideHookMd, linkedHookMd))) {
-      return;
-    }
-
-    const entries = loadHookEntriesFromDir({ dir: hooksRoot, source: "openclaw-workspace" });
-    expect(entries.some((e) => e.hook.name === "hardlink-hook")).toBe(false);
-    expect(entries.some((e) => e.hook.name === "outside")).toBe(false);
-  });
-
-  it("ignores hooks with hardlinked handler aliases", () => {
-    if (process.platform === "win32") {
-      return;
-    }
-
-    const { hooksRoot, hookDir, outsideDir } = setupHardlinkHookWorkspace("hardlink-handler-hook");
-    fs.writeFileSync(path.join(hookDir, "HOOK.md"), "---\nname: hardlink-handler-hook\n---\n");
-    const outsideHandler = path.join(outsideDir, "handler.js");
-    const linkedHandler = path.join(hookDir, "handler.js");
-    fs.writeFileSync(outsideHandler, "export default async () => {};\n");
-    if (!tryCreateHardlinkOrSkip(() => fs.linkSync(outsideHandler, linkedHandler))) {
-      return;
-    }
-
-    const entries = loadHookEntriesFromDir({ dir: hooksRoot, source: "openclaw-workspace" });
-    expect(entries.some((e) => e.hook.name === "hardlink-handler-hook")).toBe(false);
+    writePlainHook(hookDir, "unlisted");
+    expect(loadNames()).toEqual([]);
   });
 });

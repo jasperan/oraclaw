@@ -1,41 +1,83 @@
+// Handles device/node-originated events and routes them to sessions/channels.
 import { randomUUID } from "node:crypto";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { Value } from "typebox/value";
+import {
+  validateNodeHostStatsPayload,
+  validateNodePresenceActivityPayload,
+} from "../../packages/gateway-protocol/src/index.js";
+import { DesktopAvailabilitySchema } from "../../packages/gateway-protocol/src/schema/environments.js";
+import { sendDurableMessageBatchCore } from "../channels/message/runtime.js";
 import { normalizeChannelId } from "../channels/plugins/index.js";
 import { createOutboundSendDeps } from "../cli/outbound-send-deps.js";
-import { agentCommandFromIngress } from "../commands/agent.js";
-import { loadConfig } from "../config/config.js";
-import { updateSessionStore } from "../config/sessions.js";
-import { requestHeartbeatNow } from "../infra/heartbeat-wake.js";
-import { deliverOutboundPayloads } from "../infra/outbound/deliver.js";
+import { agentCommandFromGatewayIngress } from "../commands/agent.js";
+import { getRuntimeConfig } from "../config/io.js";
+import { upsertSessionEntryCore } from "../config/sessions/session-accessor.js";
+import { updatePairedDevicePresence } from "../infra/device-pairing.js";
+import { pruneMapToMaxSize } from "../infra/map-size.js";
 import { buildOutboundSessionContext } from "../infra/outbound/session-context.js";
 import { resolveOutboundTarget } from "../infra/outbound/targets.js";
-import { registerApnsToken } from "../infra/push-apns.js";
-import { enqueueSystemEvent } from "../infra/system-events.js";
-import { normalizeMainKey, scopedHeartbeatWakeOptions } from "../routing/session-key.js";
+import { runWithGatewayIndependentRootWorkContinuation } from "../process/gateway-work-admission.js";
+import { normalizeMainKey } from "../routing/session-key.js";
 import { defaultRuntime } from "../runtime.js";
-import { parseMessageWithAttachments } from "./chat-attachments.js";
-import { normalizeRpcAttachmentsToChatAttachments } from "./server-methods/attachment-normalize.js";
-import type { NodeEvent, NodeEventContext } from "./server-node-events-types.js";
+import { resolveAgentHarnessSessionContextError } from "../sessions/agent-harness-session-key.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { NODE_HOST_STATS_EVENT } from "../shared/node-host-stats.js";
 import {
-  loadSessionEntry,
-  pruneLegacyStoreKeys,
-  resolveGatewaySessionStoreTarget,
-} from "./session-utils.js";
+  NODE_PRESENCE_ALIVE_EVENT,
+  NODE_PRESENCE_ACTIVITY_EVENT,
+  normalizeNodePresenceAliveReason,
+} from "../shared/node-presence.js";
+import { deliveryContextFromSession } from "../utils/delivery-context.read.js";
+import {
+  INLINE_IMAGE_DURABLE_OMISSION_MARKER,
+  persistInboundImagesForTranscript,
+} from "./chat-attachments.js";
+import { normalizeRpcAttachmentsToChatAttachments } from "./server-methods/attachment-normalize.js";
+import {
+  pruneBoundedTimestampMap,
+  withNodeEventSessionSource,
+  isNodeEventConnectionCurrent,
+  pairingChangedResult,
+  parseNodeEventPayload,
+  type NodeEventSessionSource,
+} from "./server-node-event-source.js";
+import { admitNodeAgentRequest } from "./server-node-events-agent-admission.js";
+import { cleanupNodeEventMedia, prepareNodeAgentMedia } from "./server-node-events-agent-media.js";
+import { registerNodeApnsEvent } from "./server-node-events-apns.js";
+import { handleNodeExecEvent } from "./server-node-events-exec-notice.js";
+import { handleNodeNotificationEvent } from "./server-node-events-notifications.js";
+import type {
+  NodeEvent,
+  NodeEventContext,
+  NodeEventHandlerOptions,
+  NodeEventHandleResult,
+} from "./server-node-events-types.js";
+import { resolveSessionStoreIdentity } from "./session-store-key.js";
+import { loadGatewaySessionEntryReadOnlyInWorker } from "./session-utils-store-worker.js";
 import { formatForLog } from "./ws-log.js";
 
-const MAX_EXEC_EVENT_OUTPUT_CHARS = 180;
-const MAX_NOTIFICATION_EVENT_TEXT_CHARS = 120;
 const VOICE_TRANSCRIPT_DEDUPE_WINDOW_MS = 1500;
 const MAX_RECENT_VOICE_TRANSCRIPTS = 200;
+const NODE_PRESENCE_PERSIST_MIN_INTERVAL_MS = 60_000;
+const MAX_RECENT_NODE_PRESENCE_KEYS = 1024;
 
 const recentVoiceTranscripts = new Map<string, { fingerprint: string; ts: number }>();
+type VoiceTranscriptReservationAdmission = { work: Promise<unknown> } | null;
+type VoiceTranscriptReservation = {
+  fingerprint: string;
+  receivedAt: number;
+  status: "pending" | "ready" | "checking" | "rejected";
+  isConnectionCurrent?: () => boolean | Promise<boolean>;
+  assertCurrent?: () => void;
+  start?: () => Promise<unknown>;
+  resolve: (admission: VoiceTranscriptReservationAdmission) => void;
+  rejectDecision: (reason: unknown) => void;
+};
+const pendingVoiceTranscriptReservations = new Map<string, VoiceTranscriptReservation[]>();
+const recentNodePresencePersistAt = new Map<string, number>();
 
-function normalizeNonEmptyString(value: unknown): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
+type NodeAgentCommandInput = Parameters<typeof agentCommandFromGatewayIngress>[0];
 
 function normalizeFiniteInteger(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : null;
@@ -43,14 +85,14 @@ function normalizeFiniteInteger(value: unknown): number | null {
 
 function resolveVoiceTranscriptFingerprint(obj: Record<string, unknown>, text: string): string {
   const eventId =
-    normalizeNonEmptyString(obj.eventId) ??
-    normalizeNonEmptyString(obj.providerEventId) ??
-    normalizeNonEmptyString(obj.transcriptId);
+    normalizeOptionalString(obj.eventId) ??
+    normalizeOptionalString(obj.providerEventId) ??
+    normalizeOptionalString(obj.transcriptId);
   if (eventId) {
     return `event:${eventId}`;
   }
 
-  const callId = normalizeNonEmptyString(obj.providerCallId) ?? normalizeNonEmptyString(obj.callId);
+  const callId = normalizeOptionalString(obj.providerCallId) ?? normalizeOptionalString(obj.callId);
   const sequence = normalizeFiniteInteger(obj.sequence) ?? normalizeFiniteInteger(obj.seq);
   if (callId && sequence !== null) {
     return `call-seq:${callId}:${sequence}`;
@@ -76,6 +118,8 @@ function shouldDropDuplicateVoiceTranscript(params: {
   fingerprint: string;
   now: number;
 }): boolean {
+  // Voice providers can replay identical transcript fragments during reconnect.
+  // Keep only a bounded last fingerprint per session to avoid duplicate sends.
   const previous = recentVoiceTranscripts.get(params.sessionKey);
   if (
     previous &&
@@ -99,235 +143,250 @@ function shouldDropDuplicateVoiceTranscript(params: {
         break;
       }
     }
-    while (recentVoiceTranscripts.size > MAX_RECENT_VOICE_TRANSCRIPTS) {
-      const oldestKey = recentVoiceTranscripts.keys().next().value;
-      if (oldestKey === undefined) {
-        break;
-      }
-      recentVoiceTranscripts.delete(oldestKey);
-    }
+    pruneMapToMaxSize(recentVoiceTranscripts, MAX_RECENT_VOICE_TRANSCRIPTS);
   }
 
   return false;
 }
 
-function compactExecEventOutput(raw: string) {
-  const normalized = raw.replace(/\s+/g, " ").trim();
-  if (!normalized) {
-    return "";
-  }
-  if (normalized.length <= MAX_EXEC_EVENT_OUTPUT_CHARS) {
-    return normalized;
-  }
-  const safe = Math.max(1, MAX_EXEC_EVENT_OUTPUT_CHARS - 1);
-  return `${normalized.slice(0, safe)}…`;
-}
-
-function compactNotificationEventText(raw: string) {
-  const normalized = raw.replace(/\s+/g, " ").trim();
-  if (!normalized) {
-    return "";
-  }
-  if (normalized.length <= MAX_NOTIFICATION_EVENT_TEXT_CHARS) {
-    return normalized;
-  }
-  const safe = Math.max(1, MAX_NOTIFICATION_EVENT_TEXT_CHARS - 1);
-  return `${normalized.slice(0, safe)}…`;
-}
-
-type LoadedSessionEntry = ReturnType<typeof loadSessionEntry>;
+type LoadedSessionEntry = Awaited<ReturnType<typeof loadGatewaySessionEntryReadOnlyInWorker>>;
 
 async function touchSessionStore(params: {
-  cfg: ReturnType<typeof loadConfig>;
-  sessionKey: string;
   storePath: LoadedSessionEntry["storePath"];
   canonicalKey: LoadedSessionEntry["canonicalKey"];
-  entry: LoadedSessionEntry["entry"];
   sessionId: string;
   now: number;
+  assertCurrent?: () => void;
 }) {
   const { storePath } = params;
   if (!storePath) {
     return;
   }
-  await updateSessionStore(storePath, (store) => {
-    const target = resolveGatewaySessionStoreTarget({
-      cfg: params.cfg,
-      key: params.sessionKey,
-      store,
-    });
-    pruneLegacyStoreKeys({
-      store,
-      canonicalKey: target.canonicalKey,
-      candidates: target.storeKeys,
-    });
-    store[params.canonicalKey] = {
+  await upsertSessionEntryCore(
+    {
+      sessionKey: params.canonicalKey,
+      storePath,
+    },
+    {
       sessionId: params.sessionId,
       updatedAt: params.now,
-      thinkingLevel: params.entry?.thinkingLevel,
-      verboseLevel: params.entry?.verboseLevel,
-      reasoningLevel: params.entry?.reasoningLevel,
-      systemSent: params.entry?.systemSent,
-      sendPolicy: params.entry?.sendPolicy,
-      lastChannel: params.entry?.lastChannel,
-      lastTo: params.entry?.lastTo,
-    };
-  });
+    },
+    { workerGuard: { assertCurrent: params.assertCurrent } },
+  );
 }
 
-function queueSessionStoreTouch(params: {
-  ctx: NodeEventContext;
-  cfg: ReturnType<typeof loadConfig>;
-  sessionKey: string;
-  storePath: LoadedSessionEntry["storePath"];
-  canonicalKey: LoadedSessionEntry["canonicalKey"];
-  entry: LoadedSessionEntry["entry"];
-  sessionId: string;
-  now: number;
-}) {
-  void touchSessionStore({
-    cfg: params.cfg,
-    sessionKey: params.sessionKey,
-    storePath: params.storePath,
-    canonicalKey: params.canonicalKey,
-    entry: params.entry,
-    sessionId: params.sessionId,
-    now: params.now,
-  }).catch((err) => {
+function queueSessionStoreTouch(
+  params: Parameters<typeof touchSessionStore>[0] & {
+    ctx: NodeEventContext;
+    isConnectionCurrent?: () => boolean | Promise<boolean>;
+  },
+): Promise<void> {
+  // Voice dispatch intentionally does not wait for persistence, but a host
+  // snapshot must not race the accepted write after its node RPC returns.
+  return runWithGatewayIndependentRootWorkContinuation(async () => {
+    if (params.isConnectionCurrent && !(await params.isConnectionCurrent())) {
+      return;
+    }
+    await touchSessionStore(params);
+  }, "node-events:voice-persist").catch((err: unknown) => {
     params.ctx.logGateway.warn("voice session-store update failed: " + formatForLog(err));
   });
 }
 
-function parseSessionKeyFromPayloadJSON(payloadJSON: string): string | null {
-  let payload: unknown;
-  try {
-    payload = JSON.parse(payloadJSON) as unknown;
-  } catch {
-    return null;
-  }
-  if (typeof payload !== "object" || payload === null) {
-    return null;
-  }
-  const obj = payload as Record<string, unknown>;
-  const sessionKey = typeof obj.sessionKey === "string" ? obj.sessionKey.trim() : "";
-  return sessionKey.length > 0 ? sessionKey : null;
-}
+export const handleNodeEvent = (
+  ctx: NodeEventContext,
+  nodeId: string,
+  evt: NodeEvent,
+  opts?: NodeEventHandlerOptions,
+): Promise<NodeEventHandleResult | undefined> =>
+  withNodeEventSessionSource(evt, opts, (preparedOptions, source) =>
+    handlePreparedNodeEvent(ctx, nodeId, evt, preparedOptions, source),
+  );
 
-function parsePayloadObject(payloadJSON?: string | null): Record<string, unknown> | null {
-  if (!payloadJSON) {
-    return null;
+async function handlePreparedNodeEvent(
+  ctx: NodeEventContext,
+  nodeId: string,
+  evt: NodeEvent,
+  opts?: NodeEventHandlerOptions,
+  source?: NodeEventSessionSource,
+): Promise<NodeEventHandleResult | undefined> {
+  if (!(await isNodeEventConnectionCurrent(opts))) {
+    return pairingChangedResult(evt.event);
   }
-  let payload: unknown;
-  try {
-    payload = JSON.parse(payloadJSON) as unknown;
-  } catch {
-    return null;
-  }
-  return typeof payload === "object" && payload !== null
-    ? (payload as Record<string, unknown>)
-    : null;
-}
-
-async function sendReceiptAck(params: {
-  cfg: ReturnType<typeof loadConfig>;
-  deps: NodeEventContext["deps"];
-  sessionKey: string;
-  channel: string;
-  to: string;
-  text: string;
-}) {
-  const resolved = resolveOutboundTarget({
-    channel: params.channel,
-    to: params.to,
-    cfg: params.cfg,
-    mode: "explicit",
-  });
-  if (!resolved.ok) {
-    throw new Error(String(resolved.error));
-  }
-  const session = buildOutboundSessionContext({
-    cfg: params.cfg,
-    sessionKey: params.sessionKey,
-  });
-  await deliverOutboundPayloads({
-    cfg: params.cfg,
-    channel: params.channel,
-    to: resolved.to,
-    payloads: [{ text: params.text }],
-    session,
-    bestEffort: true,
-    deps: createOutboundSendDeps(params.deps),
-  });
-}
-
-export const handleNodeEvent = async (ctx: NodeEventContext, nodeId: string, evt: NodeEvent) => {
   switch (evt.event) {
-    case "voice.transcript": {
-      const obj = parsePayloadObject(evt.payloadJSON);
-      if (!obj) {
-        return;
+    case "node.desktop.availability": {
+      const availability = parseNodeEventPayload(evt.payloadJSON);
+      if (!Value.Check(DesktopAvailabilitySchema, availability)) {
+        return { ok: true, event: evt.event, handled: false, reason: "invalid_payload" };
       }
-      const text = typeof obj.text === "string" ? obj.text.trim() : "";
+      const updated = ctx.updateNodeDesktopAvailability?.({
+        nodeId,
+        connId: opts?.connId,
+        availability,
+      });
+      if (updated === null || updated === undefined) {
+        return { ok: true, event: evt.event, handled: false, reason: "stale_connection" };
+      }
+      return {
+        ok: true,
+        event: evt.event,
+        handled: true,
+        reason: updated ? "updated" : "unchanged",
+      };
+    }
+    case "voice.transcript": {
+      const obj = parseNodeEventPayload(evt.payloadJSON);
+      if (!obj) {
+        return undefined;
+      }
+      const text = normalizeOptionalString(obj.text) ?? "";
       if (!text) {
-        return;
+        return undefined;
       }
       if (text.length > 20_000) {
-        return;
+        return undefined;
       }
-      const sessionKeyRaw = typeof obj.sessionKey === "string" ? obj.sessionKey.trim() : "";
-      const cfg = loadConfig();
+      const sessionKeyRaw = normalizeOptionalString(obj.sessionKey) ?? "";
+      const cfg = getRuntimeConfig();
       const rawMainKey = normalizeMainKey(cfg.session?.mainKey);
       const sessionKey = sessionKeyRaw.length > 0 ? sessionKeyRaw : rawMainKey;
-      const { storePath, entry, canonicalKey } = loadSessionEntry(sessionKey);
-      const now = Date.now();
-      const fingerprint = resolveVoiceTranscriptFingerprint(obj, text);
-      if (shouldDropDuplicateVoiceTranscript({ sessionKey: canonicalKey, fingerprint, now })) {
-        return;
+      const { storePath, entry, canonicalKey } =
+        source?.loaded ??
+        (await loadGatewaySessionEntryReadOnlyInWorker({
+          cfg,
+          key: sessionKey,
+          excludeInternalEffects: true,
+        }));
+      if (resolveAgentHarnessSessionContextError(canonicalKey, entry)) {
+        return undefined;
       }
+      const receivedAt = Date.now();
+      const fingerprint = resolveVoiceTranscriptFingerprint(obj, text);
       const sessionId = entry?.sessionId ?? randomUUID();
-      queueSessionStoreTouch({
-        ctx,
-        cfg,
-        sessionKey,
-        storePath,
-        canonicalKey,
-        entry,
-        sessionId,
-        now,
-      });
+      const runId = randomUUID();
+      source?.assertCurrent();
+      // Resolve reservations in receipt order so delayed currentness checks cannot
+      // change the dedupe window, while rejected connections leave no committed state.
+      const decision = createDeferredCore<VoiceTranscriptReservationAdmission>();
+      const reservation: VoiceTranscriptReservation = {
+        fingerprint,
+        receivedAt,
+        status: "pending",
+        resolve: decision.resolve,
+        rejectDecision: decision.reject,
+        assertCurrent: source?.assertCurrent,
+      };
+      const queue = pendingVoiceTranscriptReservations.get(canonicalKey) ?? [];
+      queue.push(reservation);
+      pendingVoiceTranscriptReservations.set(canonicalKey, queue);
 
-      // Ensure chat UI clients refresh when this run completes (even though it wasn't started via chat.send).
-      // This maps agent bus events (keyed by sessionId) to chat events (keyed by clientRunId).
-      ctx.addChatRun(sessionId, {
-        sessionKey: canonicalKey,
-        clientRunId: `voice-${randomUUID()}`,
-      });
+      const drain = () => {
+        while (queue[0]?.status === "rejected") {
+          queue.shift()?.resolve(null);
+        }
+        const next = queue[0];
+        if (!next) {
+          pendingVoiceTranscriptReservations.delete(canonicalKey);
+          return;
+        }
+        if (next.status !== "ready") {
+          return;
+        }
+        next.status = "checking";
+        void (async () => {
+          try {
+            const isCurrent = next.isConnectionCurrent ? await next.isConnectionCurrent() : true;
+            next.assertCurrent?.();
+            const admission =
+              isCurrent &&
+              !shouldDropDuplicateVoiceTranscript({
+                sessionKey: canonicalKey,
+                fingerprint: next.fingerprint,
+                now: next.receivedAt,
+              }) &&
+              next.start
+                ? { work: next.start() }
+                : null;
+            next.resolve(admission);
+          } catch (err) {
+            next.rejectDecision(err);
+          } finally {
+            queue.shift();
+            drain();
+          }
+        })();
+      };
+      const settle = (status: "ready" | "rejected") => {
+        if (reservation.status !== "pending") {
+          return;
+        }
+        reservation.status = status;
+        drain();
+      };
 
-      void agentCommandFromIngress(
-        {
-          message: text,
-          sessionId,
-          sessionKey: canonicalKey,
-          thinking: "low",
-          deliver: false,
-          messageChannel: "node",
-          inputProvenance: {
-            kind: "external_user",
-            sourceChannel: "voice",
-            sourceTool: "gateway.voice.transcript",
-          },
-          senderIsOwner: false,
-        },
-        defaultRuntime,
-        ctx.deps,
-      ).catch((err) => {
+      const isConnectionCurrent = opts?.isConnectionCurrent;
+      const voiceWork = runWithGatewayIndependentRootWorkContinuation(async () => {
+        if (isConnectionCurrent && !(await isConnectionCurrent())) {
+          settle("rejected");
+          return;
+        }
+        reservation.isConnectionCurrent = isConnectionCurrent;
+        reservation.start = () => {
+          const touch = queueSessionStoreTouch({
+            ctx,
+            storePath,
+            canonicalKey,
+            sessionId,
+            now: receivedAt,
+            assertCurrent: source?.assertCurrent,
+            isConnectionCurrent: opts?.isConnectionCurrent,
+          });
+
+          source?.pending.push(touch);
+
+          // Voice now has a unique per-turn run id, so it is also the stable
+          // client identity for chat streaming and abort lifecycle ownership.
+          ctx.addChatRun(runId, {
+            sessionKey: canonicalKey,
+            clientRunId: runId,
+          });
+          return agentCommandFromGatewayIngress(
+            {
+              assertTurnAdmissionCurrent: opts?.assertAgentTurnCurrent,
+              runId,
+              message: text,
+              sessionId,
+              sessionKey: canonicalKey,
+              thinking: "low",
+              deliver: false,
+              messageChannel: "node",
+              inputProvenance: {
+                kind: "external_user",
+                sourceChannel: "voice",
+                sourceTool: "gateway.voice.transcript",
+              },
+              allowModelOverride: false,
+            },
+            defaultRuntime,
+            ctx.deps,
+          );
+        };
+        settle("ready");
+        const admission = await decision.promise;
+        if (!admission) {
+          return;
+        }
+        await admission.work;
+      }, "node-events:voice-turn").catch((err: unknown) => {
+        settle("rejected");
         ctx.logGateway.warn(`agent failed node=${nodeId}: ${formatForLog(err)}`);
       });
-      return;
+      source?.pending.push(voiceWork);
+      return undefined;
     }
     case "agent.request": {
       if (!evt.payloadJSON) {
-        return;
+        return { ok: true, event: evt.event, handled: false, reason: "invalid_payload" };
       }
       type AgentDeepLink = {
         message?: string;
@@ -341,266 +400,315 @@ export const handleNodeEvent = async (ctx: NodeEventContext, nodeId: string, evt
           content?: unknown;
         }> | null;
         receipt?: boolean;
-        receiptText?: string | null;
-        to?: string | null;
-        channel?: string | null;
         timeoutSeconds?: number | null;
         key?: string | null;
       };
-      let link: AgentDeepLink | null = null;
+
+      let link: AgentDeepLink | null;
       try {
         link = JSON.parse(evt.payloadJSON) as AgentDeepLink;
       } catch {
-        return;
+        return { ok: true, event: evt.event, handled: false, reason: "invalid_payload" };
       }
-      let message = (link?.message ?? "").trim();
-      const normalizedAttachments = normalizeRpcAttachmentsToChatAttachments(
-        link?.attachments ?? undefined,
-      );
-      let images: Array<{ type: "image"; data: string; mimeType: string }> = [];
-      if (normalizedAttachments.length > 0) {
-        try {
-          const parsed = await parseMessageWithAttachments(message, normalizedAttachments, {
-            maxBytes: 5_000_000,
-            log: ctx.logGateway,
-          });
-          message = parsed.message.trim();
-          images = parsed.images;
-        } catch {
-          return;
-        }
-      }
-      if (!message) {
-        return;
-      }
-      if (message.length > 20_000) {
-        return;
-      }
-
-      const channelRaw = typeof link?.channel === "string" ? link.channel.trim() : "";
-      let channel = normalizeChannelId(channelRaw) ?? undefined;
-      let to = typeof link?.to === "string" && link.to.trim() ? link.to.trim() : undefined;
-      const deliverRequested = Boolean(link?.deliver);
-      const wantsReceipt = Boolean(link?.receipt);
-      const receiptTextRaw = typeof link?.receiptText === "string" ? link.receiptText.trim() : "";
-      const receiptText =
-        receiptTextRaw || "Just received your iOS share + request, working on it.";
 
       const sessionKeyRaw = (link?.sessionKey ?? "").trim();
       const sessionKey = sessionKeyRaw.length > 0 ? sessionKeyRaw : `node-${nodeId}`;
-      const cfg = loadConfig();
-      const { storePath, entry, canonicalKey } = loadSessionEntry(sessionKey);
+      const cfg = getRuntimeConfig();
+      const { storePath, entry, canonicalKey } =
+        source?.loaded ??
+        (await loadGatewaySessionEntryReadOnlyInWorker({
+          cfg,
+          key: sessionKey,
+          excludeInternalEffects: true,
+        }));
+      if (resolveAgentHarnessSessionContextError(canonicalKey, entry)) {
+        return { ok: true, event: evt.event, handled: false, reason: "session_unavailable" };
+      }
+
+      let transcriptMessage = (link?.message ?? "").trim();
+      const prepared = await prepareNodeAgentMedia({
+        ctx,
+        cfg,
+        entry,
+        sessionKey,
+        message: transcriptMessage,
+        normalizedAttachments: normalizeRpcAttachmentsToChatAttachments(
+          link?.attachments ?? undefined,
+        ),
+        opts,
+      });
+      if (prepared.error) {
+        return { ok: true, event: evt.event, handled: false, reason: prepared.error };
+      }
+      const { agentContent, images, offloadedRefs } = prepared;
+
+      const deliverRequested = Boolean(link?.deliver);
+      const wantsReceipt = Boolean(link?.receipt);
+
       const now = Date.now();
       const sessionId = entry?.sessionId ?? randomUUID();
-      await touchSessionStore({ cfg, sessionKey, storePath, canonicalKey, entry, sessionId, now });
-
-      if (deliverRequested && (!channel || !to)) {
-        const entryChannel =
-          typeof entry?.lastChannel === "string"
-            ? normalizeChannelId(entry.lastChannel)
-            : undefined;
-        const entryTo = typeof entry?.lastTo === "string" ? entry.lastTo.trim() : "";
-        if (!channel && entryChannel) {
-          channel = entryChannel;
-        }
-        if (!to && entryTo) {
-          to = entryTo;
-        }
+      if (!(await isNodeEventConnectionCurrent(opts))) {
+        await cleanupNodeEventMedia(offloadedRefs ?? [], ctx);
+        return pairingChangedResult(evt.event);
       }
+      await touchSessionStore({
+        storePath,
+        canonicalKey,
+        sessionId,
+        now,
+        assertCurrent: source?.assertCurrent,
+      });
+      if (!(await isNodeEventConnectionCurrent(opts))) {
+        await cleanupNodeEventMedia(offloadedRefs ?? [], ctx);
+        return pairingChangedResult(evt.event);
+      }
+
+      // Node requests may reuse the session's route, but choosing an outbound
+      // recipient or message text requires the operator send surface.
+      const entryContext = deliverRequested ? deliveryContextFromSession(entry) : undefined;
+      const channel = entryContext?.channel
+        ? (normalizeChannelId(entryContext.channel) ?? undefined)
+        : undefined;
+      const to = normalizeOptionalString(entryContext?.to);
       const deliver = deliverRequested && Boolean(channel && to);
       const deliveryChannel = deliver ? channel : undefined;
       const deliveryTo = deliver ? to : undefined;
-
+      const deliveryAccountId = deliver ? entryContext?.accountId : undefined;
+      const deliveryThreadId = deliver ? entryContext?.threadId : undefined;
       if (deliverRequested && !deliver) {
         ctx.logGateway.warn(
           `agent delivery disabled node=${nodeId}: missing session delivery route (channel=${channel ?? "-"} to=${to ?? "-"})`,
         );
       }
 
+      if (!(await isNodeEventConnectionCurrent(opts))) {
+        await cleanupNodeEventMedia(offloadedRefs ?? [], ctx);
+        return pairingChangedResult(evt.event);
+      }
+      const persistedTranscriptMedia = await persistInboundImagesForTranscript({
+        images,
+        offloadedRefs,
+        log: ctx.logGateway,
+        logContext: "agent.request",
+      });
+      if (!(await isNodeEventConnectionCurrent(opts))) {
+        await cleanupNodeEventMedia(persistedTranscriptMedia.entries, ctx);
+        return pairingChangedResult(evt.event);
+      }
+      if (persistedTranscriptMedia.omission === "inline-image-save-failed") {
+        transcriptMessage = [transcriptMessage, INLINE_IMAGE_DURABLE_OMISSION_MARKER]
+          .filter(Boolean)
+          .join("\n");
+      }
+      const transcriptMedia = persistedTranscriptMedia.entries.map((media) => media.fact);
+
       if (wantsReceipt && deliveryChannel && deliveryTo) {
-        void sendReceiptAck({
-          cfg,
-          deps: ctx.deps,
-          sessionKey: canonicalKey,
-          channel: deliveryChannel,
-          to: deliveryTo,
-          text: receiptText,
-        }).catch((err) => {
+        // Delivery stays detached from agent startup, but remains part of the
+        // accepted node request until the durable send settles.
+        const receipt = runWithGatewayIndependentRootWorkContinuation(async () => {
+          if (!(await isNodeEventConnectionCurrent(opts))) {
+            return;
+          }
+          const receiptDeps = ctx.deps;
+          const resolved = await resolveOutboundTarget({
+            channel: deliveryChannel,
+            to: deliveryTo,
+            cfg,
+            accountId: deliveryAccountId,
+            mode: "explicit",
+          });
+          if (!resolved.ok) {
+            throw new Error(String(resolved.error));
+          }
+          const session = buildOutboundSessionContext({
+            cfg,
+            sessionKey: canonicalKey,
+          });
+          const send = await sendDurableMessageBatchCore({
+            cfg,
+            channel: deliveryChannel,
+            to: resolved.to,
+            accountId: deliveryAccountId,
+            threadId: deliveryThreadId,
+            payloads: [{ text: "Just received your iOS share + request, working on it." }],
+            session,
+            bestEffort: true,
+            durability: "best_effort",
+            deps: createOutboundSendDeps(receiptDeps),
+          });
+          if (send.status === "failed") {
+            throw send.error;
+          }
+        }, "node-events:delivery").catch((err: unknown) => {
           ctx.logGateway.warn(`agent receipt failed node=${nodeId}: ${formatForLog(err)}`);
         });
+        source?.pending.push(receipt);
       } else if (wantsReceipt) {
         ctx.logGateway.warn(
           `agent receipt skipped node=${nodeId}: missing delivery route (channel=${deliveryChannel ?? "-"} to=${deliveryTo ?? "-"})`,
         );
       }
 
-      void agentCommandFromIngress(
-        {
-          message,
-          images,
-          sessionId,
-          sessionKey: canonicalKey,
-          thinking: link?.thinking ?? undefined,
-          deliver,
-          to: deliveryTo,
-          channel: deliveryChannel,
-          timeout:
-            typeof link?.timeoutSeconds === "number" ? link.timeoutSeconds.toString() : undefined,
-          messageChannel: "node",
-          senderIsOwner: false,
-        },
-        defaultRuntime,
-        ctx.deps,
-      ).catch((err) => {
-        ctx.logGateway.warn(`agent failed node=${nodeId}: ${formatForLog(err)}`);
+      source?.assertCurrent();
+      const nodeAgentInput: NodeAgentCommandInput = {
+        assertTurnAdmissionCurrent: opts?.assertAgentTurnCurrent,
+        runId: sessionId,
+        ...agentContent,
+        ...(transcriptMedia.length > 0 ||
+        persistedTranscriptMedia.omission === "inline-image-save-failed"
+          ? { transcriptMessage, ...(transcriptMedia.length > 0 ? { transcriptMedia } : {}) }
+          : {}),
+        sessionId,
+        sessionKey: canonicalKey,
+        thinking: link?.thinking ?? undefined,
+        deliver,
+        to: deliveryTo,
+        channel: deliveryChannel,
+        accountId: deliveryAccountId,
+        threadId: deliveryThreadId,
+        timeout:
+          typeof link?.timeoutSeconds === "number" ? link.timeoutSeconds.toString() : undefined,
+        messageChannel: "node",
+        allowModelOverride: false,
+      };
+      return admitNodeAgentRequest({
+        ctx,
+        nodeId,
+        input: nodeAgentInput,
+        isConnectionCurrent: opts?.isConnectionCurrent,
+        pending: source?.pending,
+        onRejected: () => cleanupNodeEventMedia(persistedTranscriptMedia.entries, ctx),
       });
-      return;
     }
-    case "notifications.changed": {
-      const obj = parsePayloadObject(evt.payloadJSON);
-      if (!obj) {
-        return;
-      }
-      const change = normalizeNonEmptyString(obj.change)?.toLowerCase();
-      if (change !== "posted" && change !== "removed") {
-        return;
-      }
-      const key = normalizeNonEmptyString(obj.key);
-      if (!key) {
-        return;
-      }
-      const sessionKeyRaw = normalizeNonEmptyString(obj.sessionKey) ?? `node-${nodeId}`;
-      const { canonicalKey: sessionKey } = loadSessionEntry(sessionKeyRaw);
-      const packageName = normalizeNonEmptyString(obj.packageName);
-      const title = compactNotificationEventText(normalizeNonEmptyString(obj.title) ?? "");
-      const text = compactNotificationEventText(normalizeNonEmptyString(obj.text) ?? "");
-
-      let summary = `Notification ${change} (node=${nodeId} key=${key}`;
-      if (packageName) {
-        summary += ` package=${packageName}`;
-      }
-      summary += ")";
-      if (change === "posted") {
-        const messageParts = [title, text].filter(Boolean);
-        if (messageParts.length > 0) {
-          summary += `: ${messageParts.join(" - ")}`;
-        }
-      }
-
-      const queued = enqueueSystemEvent(summary, {
-        sessionKey,
-        contextKey: `notification:${key}`,
-      });
-      if (queued) {
-        requestHeartbeatNow({ reason: "notifications-event", sessionKey });
-      }
-      return;
-    }
-    case "chat.subscribe": {
-      if (!evt.payloadJSON) {
-        return;
-      }
-      const sessionKey = parseSessionKeyFromPayloadJSON(evt.payloadJSON);
-      if (!sessionKey) {
-        return;
-      }
-      ctx.nodeSubscribe(nodeId, sessionKey);
-      return;
-    }
+    case "notifications.changed":
+      return handleNodeNotificationEvent(ctx, nodeId, evt, opts, source);
+    case "chat.subscribe":
     case "chat.unsubscribe": {
-      if (!evt.payloadJSON) {
-        return;
-      }
-      const sessionKey = parseSessionKeyFromPayloadJSON(evt.payloadJSON);
+      const sessionKey = normalizeOptionalString(
+        parseNodeEventPayload(evt.payloadJSON)?.sessionKey,
+      );
       if (!sessionKey) {
-        return;
+        return undefined;
       }
-      ctx.nodeUnsubscribe(nodeId, sessionKey);
-      return;
+      const { canonicalKey } = resolveSessionStoreIdentity({ cfg: getRuntimeConfig(), sessionKey });
+      // Fanout is keyed by the canonical session; retain the connection owner for safe reconnect.
+      if (evt.event === "chat.subscribe") {
+        await ctx.nodeSubscribe(nodeId, canonicalKey, opts?.connId);
+      } else {
+        await ctx.nodeUnsubscribe(nodeId, canonicalKey, opts?.connId);
+      }
+      return undefined;
     }
     case "exec.started":
     case "exec.finished":
-    case "exec.denied": {
-      const obj = parsePayloadObject(evt.payloadJSON);
-      if (!obj) {
-        return;
-      }
-      const sessionKey =
-        typeof obj.sessionKey === "string" ? obj.sessionKey.trim() : `node-${nodeId}`;
-      if (!sessionKey) {
-        return;
-      }
-
-      // Respect tools.exec.notifyOnExit setting (default: true)
-      // When false, skip system event notifications for node exec events.
-      const cfg = loadConfig();
-      const notifyOnExit = cfg.tools?.exec?.notifyOnExit !== false;
-      if (!notifyOnExit) {
-        return;
-      }
-
-      const runId = typeof obj.runId === "string" ? obj.runId.trim() : "";
-      const command = typeof obj.command === "string" ? obj.command.trim() : "";
-      const exitCode =
-        typeof obj.exitCode === "number" && Number.isFinite(obj.exitCode)
-          ? obj.exitCode
-          : undefined;
-      const timedOut = obj.timedOut === true;
-      const output = typeof obj.output === "string" ? obj.output.trim() : "";
-      const reason = typeof obj.reason === "string" ? obj.reason.trim() : "";
-
-      let text = "";
-      if (evt.event === "exec.started") {
-        text = `Exec started (node=${nodeId}${runId ? ` id=${runId}` : ""})`;
-        if (command) {
-          text += `: ${command}`;
-        }
-      } else if (evt.event === "exec.finished") {
-        const exitLabel = timedOut ? "timeout" : `code ${exitCode ?? "?"}`;
-        const compactOutput = compactExecEventOutput(output);
-        const shouldNotify = timedOut || exitCode !== 0 || compactOutput.length > 0;
-        if (!shouldNotify) {
-          return;
-        }
-        text = `Exec finished (node=${nodeId}${runId ? ` id=${runId}` : ""}, ${exitLabel})`;
-        if (compactOutput) {
-          text += `\n${compactOutput}`;
-        }
-      } else {
-        text = `Exec denied (node=${nodeId}${runId ? ` id=${runId}` : ""}${reason ? `, ${reason}` : ""})`;
-        if (command) {
-          text += `: ${command}`;
-        }
-      }
-
-      enqueueSystemEvent(text, { sessionKey, contextKey: runId ? `exec:${runId}` : "exec" });
-      // Scope wakes only for canonical agent sessions. Synthetic node-* fallback
-      // keys should keep legacy unscoped behavior so enabled non-main heartbeat
-      // agents still run when no explicit agent session is provided.
-      requestHeartbeatNow(scopedHeartbeatWakeOptions(sessionKey, { reason: "exec-event" }));
-      return;
-    }
+    case "exec.denied":
+      return handleNodeExecEvent(ctx, nodeId, evt.event, evt.payloadJSON, opts);
     case "push.apns.register": {
-      const obj = parsePayloadObject(evt.payloadJSON);
+      const obj = parseNodeEventPayload(evt.payloadJSON);
       if (!obj) {
-        return;
+        return undefined;
       }
-      const token = typeof obj.token === "string" ? obj.token : "";
-      const topic = typeof obj.topic === "string" ? obj.topic : "";
-      const environment = obj.environment;
+      const result = await registerNodeApnsEvent(ctx, nodeId, obj, opts);
+      return result === "pairing-changed" ? pairingChangedResult(evt.event) : undefined;
+    }
+    case NODE_HOST_STATS_EVENT: {
+      const obj = parseNodeEventPayload(evt.payloadJSON);
+      if (!obj || !validateNodeHostStatsPayload(obj)) {
+        return { ok: true, event: evt.event, handled: false, reason: "invalid_payload" };
+      }
+      const hostStats = ctx.updateNodeHostStats?.({ nodeId, connId: opts?.connId, stats: obj });
+      if (!hostStats) {
+        return { ok: true, event: evt.event, handled: false, reason: "stale_connection" };
+      }
+      ctx.broadcast("node.hostStats", { nodeId, hostStats }, { dropIfSlow: true });
+      return { ok: true, event: evt.event, handled: true, reason: "updated" };
+    }
+    case NODE_PRESENCE_ACTIVITY_EVENT: {
+      const obj = parseNodeEventPayload(evt.payloadJSON);
+      if (!obj || !validateNodePresenceActivityPayload(obj)) {
+        return { ok: true, event: evt.event, handled: false, reason: "invalid_payload" };
+      }
+      if ("action" in obj) {
+        const cleared = ctx.clearNodePresenceActivity?.({ nodeId, connId: opts?.connId });
+        if (cleared === null || cleared === undefined) {
+          return { ok: true, event: evt.event, handled: false, reason: "stale_connection" };
+        }
+        if (cleared) {
+          ctx.broadcast(
+            "node.presence",
+            { nodeId, lastActiveAtMs: null, presenceUpdatedAtMs: null },
+            { dropIfSlow: true },
+          );
+        }
+        return {
+          ok: true,
+          event: evt.event,
+          handled: true,
+          reason: cleared ? "cleared" : "already_clear",
+        };
+      }
+      if (obj.source !== "app" && opts?.presenceAllowed !== true) {
+        return { ok: true, event: evt.event, handled: false, reason: "permission_required" };
+      }
+      const updated = ctx.updateNodePresenceActivity?.({
+        nodeId,
+        connId: opts?.connId,
+        ...obj,
+      });
+      if (!updated) {
+        return { ok: true, event: evt.event, handled: false, reason: "stale_connection" };
+      }
+      ctx.broadcast("node.presence", { nodeId, ...updated }, { dropIfSlow: true });
+      return { ok: true, event: evt.event, handled: true, reason: "updated" };
+    }
+    case NODE_PRESENCE_ALIVE_EVENT: {
+      const obj = parseNodeEventPayload(evt.payloadJSON);
+      if (!obj) {
+        return { ok: true, event: evt.event, handled: false, reason: "invalid_payload" };
+      }
+      const deviceId = normalizeOptionalString(opts?.deviceId);
+      if (!deviceId) {
+        return { ok: true, event: evt.event, handled: false, reason: "missing_device_identity" };
+      }
+      const pairingGeneration = opts?.pairingGeneration;
+      if (!pairingGeneration || pairingGeneration.nodeId !== deviceId) {
+        return pairingChangedResult(evt.event);
+      }
+      const now = Date.now();
+      const presenceOwnerKey = `${deviceId}\0${pairingGeneration.key}`;
+      const lastPersistedAt = recentNodePresencePersistAt.get(presenceOwnerKey) ?? 0;
+      if (now - lastPersistedAt < NODE_PRESENCE_PERSIST_MIN_INTERVAL_MS) {
+        return { ok: true, event: evt.event, handled: true, reason: "throttled" };
+      }
+
+      const lastSeenReason = normalizeNodePresenceAliveReason(obj.trigger);
       try {
-        await registerApnsToken({
-          nodeId,
-          token,
-          topic,
-          environment,
+        // Node last-seen lives on the device record; node.pair.list projects
+        // it from there, so one write covers both surfaces.
+        const deviceUpdated = await updatePairedDevicePresence(
+          deviceId,
+          {
+            lastSeenAtMs: now,
+            lastSeenReason,
+          },
+          pairingGeneration,
+        );
+        if (!deviceUpdated) {
+          return pairingChangedResult(evt.event);
+        }
+        recentNodePresencePersistAt.set(presenceOwnerKey, now);
+        pruneBoundedTimestampMap(recentNodePresencePersistAt, {
+          now,
+          ttlMs: NODE_PRESENCE_PERSIST_MIN_INTERVAL_MS * 10,
+          maxEntries: MAX_RECENT_NODE_PRESENCE_KEYS,
         });
+        return { ok: true, event: evt.event, handled: true, reason: "persisted" };
       } catch (err) {
-        ctx.logGateway.warn(`push apns register failed node=${nodeId}: ${formatForLog(err)}`);
+        ctx.logGateway.warn(`node presence alive failed node=${nodeId}: ${formatForLog(err)}`);
+        return { ok: true, event: evt.event, handled: false, reason: "persist_failed" };
       }
-      return;
     }
     default:
-      return;
+      return { ok: true, event: evt.event, handled: false, reason: "unsupported_event" };
   }
-};
+}

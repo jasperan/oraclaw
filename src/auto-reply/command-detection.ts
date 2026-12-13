@@ -1,67 +1,46 @@
+/** Command detectors used by inbound authorization and control-command routing. */
 import type { OpenClawConfig } from "../config/types.js";
-import {
-  type CommandNormalizeOptions,
-  listChatCommands,
-  listChatCommandsForConfig,
-  normalizeCommandBody,
-} from "./commands-registry.js";
-import { isAbortTrigger } from "./reply/abort.js";
+import { matchPluginCommand } from "../plugins/commands.js";
+import { listChatCommands, listChatCommandsForConfig } from "./commands-registry-list.js";
+import { matchesNormalizedTextAlias, normalizeCommandBody } from "./commands-registry-normalize.js";
+import type { CommandNormalizeOptions } from "./commands-registry.types.js";
+import { isBangCommandInput } from "./reply/bash-command-input.js";
+import { stripInboundMetadata } from "./reply/strip-inbound-meta.js";
 
+function normalizeControlCommandBody(text?: string, options?: CommandNormalizeOptions): string {
+  return normalizeCommandBody(stripInboundMetadata(text?.trim() ?? ""), options);
+}
+
+function hasNormalizedControlCommand(normalizedBody: string, cfg?: OpenClawConfig): boolean {
+  if (!normalizedBody) {
+    return false;
+  }
+  return matchesNormalizedTextAlias(
+    normalizedBody,
+    cfg ? listChatCommandsForConfig(cfg) : listChatCommands(),
+  );
+}
+
+/** Returns true when text starts with a configured control command alias. */
 export function hasControlCommand(
   text?: string,
   cfg?: OpenClawConfig,
   options?: CommandNormalizeOptions,
 ): boolean {
-  if (!text) {
-    return false;
-  }
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return false;
-  }
-  const normalizedBody = normalizeCommandBody(trimmed, options);
-  if (!normalizedBody) {
-    return false;
-  }
-  const lowered = normalizedBody.toLowerCase();
-  const commands = cfg ? listChatCommandsForConfig(cfg) : listChatCommands();
-  for (const command of commands) {
-    for (const alias of command.textAliases) {
-      const normalized = alias.trim().toLowerCase();
-      if (!normalized) {
-        continue;
-      }
-      if (lowered === normalized) {
-        return true;
-      }
-      if (command.acceptsArgs && lowered.startsWith(normalized)) {
-        const nextChar = normalizedBody.charAt(normalized.length);
-        if (nextChar && /\s/.test(nextChar)) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+  return hasNormalizedControlCommand(normalizeControlCommandBody(text, options), cfg);
 }
 
-export function isControlCommandMessage(
+export { hasControlCommand as isControlCommandMessage };
+
+/** Returns true when a command starts a new transcript rather than resetting in place. */
+export function isSessionBoundaryCommandText(
   text?: string,
-  cfg?: OpenClawConfig,
   options?: CommandNormalizeOptions,
 ): boolean {
-  if (!text) {
-    return false;
-  }
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return false;
-  }
-  if (hasControlCommand(trimmed, cfg, options)) {
-    return true;
-  }
-  const normalized = normalizeCommandBody(trimmed, options).trim().toLowerCase();
-  return isAbortTrigger(normalized);
+  const normalized = normalizeControlCommandBody(text, options);
+  return (
+    /^\/(?:new|reset)(?:\s|$)/i.test(normalized) && !/^\/reset\s+soft(?:\s|$)/i.test(normalized)
+  );
 }
 
 /**
@@ -72,17 +51,35 @@ export function isControlCommandMessage(
  * command/directive execution, not normal chat replies.
  */
 export function hasInlineCommandTokens(text?: string): boolean {
-  const body = text ?? "";
-  if (!body.trim()) {
-    return false;
-  }
-  return /(?:^|\s)[/!][a-z]/i.test(body);
+  return /(?:^|\s)[/!][a-z]/i.test(text ?? "");
 }
 
+/** Detects command syntax without broadening it for channel authorization metadata. */
+function hasCommandSyntax(
+  text?: string,
+  cfg?: OpenClawConfig,
+  options?: CommandNormalizeOptions,
+): boolean {
+  if (
+    isBangCommandInput(text) ||
+    hasControlCommand(text, cfg, options) ||
+    hasInlineCommandTokens(text)
+  ) {
+    return true;
+  }
+  const commandBody = text?.match(/(?:^|\s)(\/\s+[a-z][\s\S]*)/i)?.[1];
+  // Only active registered commands affect ingress authorization and mention gating.
+  // This keeps spaced syntax aligned with canonical `/name` command ownership.
+  return commandBody ? matchPluginCommand(commandBody) !== null : false;
+}
+
+/** Returns true when a message may need command authorization metadata. */
 export function shouldComputeCommandAuthorized(
   text?: string,
   cfg?: OpenClawConfig,
   options?: CommandNormalizeOptions,
 ): boolean {
-  return isControlCommandMessage(text, cfg, options) || hasInlineCommandTokens(text);
+  // A required group mention can precede the bang; execution strips that mention later.
+  const bangCandidate = text?.match(/(?:^|\s)(![\s\S]*)/)?.[1];
+  return hasCommandSyntax(text, cfg, options) || isBangCommandInput(bangCandidate);
 }

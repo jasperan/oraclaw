@@ -1,148 +1,207 @@
-import crypto from "node:crypto";
-import { callGateway } from "../../gateway/call.js";
+import { HEARTBEAT_TOKEN } from "../../auto-reply/tokens.js";
+import { bindInProcessSessionDeliveryGeneration } from "../../gateway/in-process-session-delivery.js";
+import type { TrustedAgentToolCaller } from "../../gateway/server-methods/client-types.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
-import type { GatewayMessageChannel } from "../../utils/message-channel.js";
-import { AGENT_LANE_NESTED } from "../lanes.js";
-import { readLatestAssistantReply, runAgentStep } from "./agent-step.js";
-import { resolveAnnounceTarget } from "./sessions-announce-target.js";
+import { splitMediaFromOutput } from "../../media/parse.js";
+import { stringifyRouteThreadId } from "../../plugin-sdk/channel-route.js";
+import { normalizeAgentId } from "../../routing/session-key.js";
+import type { ChatRef } from "../../sessions/chat-ref.js";
+import { parseAgentSessionKey } from "../../sessions/session-key-utils.js";
+import { formatSessionsSendDeliveryFailureNotice } from "../../sessions/sessions-send-failure-notice.js";
+import type { DeliveryContext } from "../../utils/delivery-context.types.js";
+import { isInternalMessageChannel } from "../../utils/message-channel.js";
 import {
-  buildAgentToAgentAnnounceContext,
-  buildAgentToAgentReplyContext,
-  isAnnounceSkip,
-  isReplySkip,
+  type AgentWaitResult,
+  isTerminalAgentWaitTimeout,
+  waitForAgentRunReply,
+} from "../run-wait.js";
+import { SUBAGENT_COMPLETION_OUTCOME_INSTRUCTION } from "../subagents/completion/subagent-completion-instructions.js";
+import {
+  callAgentToolGatewayRequest,
+  type AgentToolGatewayRequestCaller,
+} from "./in-process-gateway.js";
+import { resolveSessionsSendReplyTarget } from "./sessions-delivery-target.js";
+import {
+  resolveSessionsSendReply,
+  SESSIONS_SEND_TRUNCATION_NOTE,
 } from "./sessions-send-helpers.js";
+import type { AgentStepSession } from "./sessions-send-tool.types.js";
 
 const log = createSubsystemLogger("agents/sessions-send");
 
+/**
+ * Observe one accepted send's reply. A self-send posts it to its own chat; a child's
+ * result goes to its requester's completion owner. Peer replies are never copied back.
+ */
 export async function runSessionsSendA2AFlow(params: {
+  callGateway?: AgentToolGatewayRequestCaller;
   targetSessionKey: string;
+  targetAgentId: string;
   displayKey: string;
-  message: string;
-  announceTimeoutMs: number;
-  maxPingPongTurns: number;
+  runId: string;
+  replyTimeoutMs: number;
+  replyMode?: "self" | "one-way";
   requesterSessionKey?: string;
-  requesterChannel?: GatewayMessageChannel;
-  roundOneReply?: string;
-  waitRunId?: string;
+  requesterAgentId?: string;
+  requesterSession?: AgentStepSession;
+  requesterDeliveryGeneration?: ChatRef;
+  requesterOrigin?: DeliveryContext;
+  requester?: TrustedAgentToolCaller;
+  requesterChannel?: string;
+  reply?: AgentWaitResult & { replyText?: string };
+  notifyRequesterOnWaitFailure?: boolean;
+  deliverRequesterReply?: (reply: { message: string; extraSystemPrompt?: string }) => Promise<void>;
 }) {
-  const runContextId = params.waitRunId ?? "unknown";
+  const gatewayCall = params.callGateway ?? callAgentToolGatewayRequest;
+  const deliverRequesterReply = params.deliverRequesterReply;
   try {
-    let primaryReply = params.roundOneReply;
-    let latestReply = params.roundOneReply;
-    if (!primaryReply && params.waitRunId) {
-      const waitMs = Math.min(params.announceTimeoutMs, 60_000);
-      const wait = await callGateway<{ status: string }>({
-        method: "agent.wait",
-        params: {
-          runId: params.waitRunId,
-          timeoutMs: waitMs,
-        },
-        timeoutMs: waitMs + 2000,
+    const wait =
+      params.reply ??
+      (await waitForAgentRunReply({
+        runId: params.runId,
+        timeoutMs: Math.min(params.replyTimeoutMs, 60_000),
+        callGateway: gatewayCall,
+        untilTerminal: true,
+      }));
+    let reply: string | undefined;
+    let replyTruncated = false;
+    let failure = false;
+    if (wait.status !== "ok") {
+      if (
+        params.notifyRequesterOnWaitFailure !== true ||
+        !(
+          (wait.status === "error" && !wait.retryableTransportError) ||
+          isTerminalAgentWaitTimeout(wait)
+        )
+      ) {
+        return;
+      }
+      failure = true;
+      reply = formatSessionsSendDeliveryFailureNotice({
+        displayKey: params.displayKey,
+        error: wait.error,
+        sourceReplyDelivered: wait.sourceReplyDelivered,
       });
-      if (wait?.status === "ok") {
-        primaryReply = await readLatestAssistantReply({
-          sessionKey: params.targetSessionKey,
-        });
-        latestReply = primaryReply;
+    } else {
+      if (wait.terminalReply?.disposition !== "visible") {
+        return;
+      }
+      ({ replyText: reply, replyTruncated = false } = await resolveSessionsSendReply(wait, {
+        runId: params.runId,
+        sessionKey: params.targetSessionKey,
+        agentId: params.targetAgentId,
+        callGateway: gatewayCall,
+      }));
+      if (!reply?.trim() || reply.trim() === HEARTBEAT_TOKEN) {
+        return;
       }
     }
-    if (!latestReply) {
+
+    // Self-sends deliver the original output, or its failure notice, under the captured
+    // session generation.
+    const requesterAgentId =
+      params.requesterAgentId ?? parseAgentSessionKey(params.requesterSessionKey)?.agentId;
+    const sameSessionSourceReply = Boolean(
+      params.requesterSessionKey &&
+      params.requesterSessionKey === params.targetSessionKey &&
+      requesterAgentId &&
+      params.targetAgentId &&
+      normalizeAgentId(requesterAgentId) === normalizeAgentId(params.targetAgentId),
+    );
+    if (sameSessionSourceReply) {
+      if (wait.sourceReplyDelivered && !failure) {
+        return;
+      }
+      const sourceOrigin = params.requesterOrigin;
+      const sourceTarget =
+        sourceOrigin?.channel && sourceOrigin.to && !isInternalMessageChannel(sourceOrigin.channel)
+          ? {
+              channel: sourceOrigin.channel,
+              to: sourceOrigin.to,
+              accountId: sourceOrigin.accountId,
+              threadId: stringifyRouteThreadId(sourceOrigin.threadId),
+            }
+          : undefined;
+      const resolvedTarget = sourceTarget
+        ? undefined
+        : await resolveSessionsSendReplyTarget({
+            sessionKey: params.targetSessionKey,
+            displayKey: params.displayKey,
+            callGateway: gatewayCall,
+            agentId: params.targetAgentId,
+          });
+      // Captured routes survive metadata changes; the delivery owner checks the
+      // original session generation immediately before dispatch.
+      const deliveryTarget = sourceTarget ?? resolvedTarget;
+      const canDeliverSourceReply =
+        deliveryTarget &&
+        (sourceTarget ||
+          !params.requesterChannel ||
+          params.requesterChannel === deliveryTarget.channel);
+      if (canDeliverSourceReply) {
+        if (!params.requesterDeliveryGeneration) {
+          log.warn(
+            "sessions_send reply skipped because its original session generation is unavailable",
+            {
+              runId: params.runId,
+            },
+          );
+          return;
+        }
+        // Gateway sends need the selected owner for text routing and media roots;
+        // carry the admitted target instead of relying on an implicit default.
+        const { text: message, mediaUrls, audioAsVoice } = splitMediaFromOutput(reply.trim());
+        if (!message && !mediaUrls?.length) {
+          return;
+        }
+        try {
+          await gatewayCall({
+            method: "send",
+            params: bindInProcessSessionDeliveryGeneration(
+              {
+                to: deliveryTarget.to,
+                message,
+                ...(mediaUrls?.length ? { mediaUrls } : {}),
+                agentId: params.targetAgentId,
+                ...(audioAsVoice ? { asVoice: true } : {}),
+                channel: deliveryTarget.channel,
+                accountId: deliveryTarget.accountId,
+                threadId: deliveryTarget.threadId,
+                idempotencyKey: `sessions-send:${params.runId}`,
+              },
+              params.requesterDeliveryGeneration,
+            ),
+            timeoutMs: 10_000,
+          });
+        } catch (err) {
+          log.warn("sessions_send source reply delivery failed", {
+            runId: params.runId,
+            channel: deliveryTarget.channel,
+            to: deliveryTarget.to,
+            error: formatErrorMessage(err),
+          });
+        }
+      }
       return;
     }
 
-    const announceTarget = await resolveAnnounceTarget({
-      sessionKey: params.targetSessionKey,
-      displayKey: params.displayKey,
-    });
-    const targetChannel = announceTarget?.channel ?? "unknown";
-
-    if (
-      params.maxPingPongTurns > 0 &&
-      params.requesterSessionKey &&
-      params.requesterSessionKey !== params.targetSessionKey
-    ) {
-      let currentSessionKey = params.requesterSessionKey;
-      let nextSessionKey = params.targetSessionKey;
-      let incomingMessage = latestReply;
-      for (let turn = 1; turn <= params.maxPingPongTurns; turn += 1) {
-        const currentRole =
-          currentSessionKey === params.requesterSessionKey ? "requester" : "target";
-        const replyPrompt = buildAgentToAgentReplyContext({
-          requesterSessionKey: params.requesterSessionKey,
-          requesterChannel: params.requesterChannel,
-          targetSessionKey: params.displayKey,
-          targetChannel,
-          currentRole,
-          turn,
-          maxTurns: params.maxPingPongTurns,
-        });
-        const replyText = await runAgentStep({
-          sessionKey: currentSessionKey,
-          message: incomingMessage,
-          extraSystemPrompt: replyPrompt,
-          timeoutMs: params.announceTimeoutMs,
-          lane: AGENT_LANE_NESTED,
-          sourceSessionKey: nextSessionKey,
-          sourceChannel:
-            nextSessionKey === params.requesterSessionKey ? params.requesterChannel : targetChannel,
-          sourceTool: "sessions_send",
-        });
-        if (!replyText || isReplySkip(replyText)) {
-          break;
-        }
-        latestReply = replyText;
-        incomingMessage = replyText;
-        const swap = currentSessionKey;
-        currentSessionKey = nextSessionKey;
-        nextSessionKey = swap;
-      }
-    }
-
-    const announcePrompt = buildAgentToAgentAnnounceContext({
-      requesterSessionKey: params.requesterSessionKey,
-      requesterChannel: params.requesterChannel,
-      targetSessionKey: params.displayKey,
-      targetChannel,
-      originalMessage: params.message,
-      roundOneReply: primaryReply,
-      latestReply,
-    });
-    const announceReply = await runAgentStep({
-      sessionKey: params.targetSessionKey,
-      message: "Agent-to-agent announce step.",
-      extraSystemPrompt: announcePrompt,
-      timeoutMs: params.announceTimeoutMs,
-      lane: AGENT_LANE_NESTED,
-      sourceSessionKey: params.requesterSessionKey,
-      sourceChannel: params.requesterChannel,
-      sourceTool: "sessions_send",
-    });
-    if (announceTarget && announceReply && announceReply.trim() && !isAnnounceSkip(announceReply)) {
-      try {
-        await callGateway({
-          method: "send",
-          params: {
-            to: announceTarget.to,
-            message: announceReply.trim(),
-            channel: announceTarget.channel,
-            accountId: announceTarget.accountId,
-            idempotencyKey: crypto.randomUUID(),
-          },
-          timeoutMs: 10_000,
-        });
-      } catch (err) {
-        log.warn("sessions_send announce delivery failed", {
-          runId: runContextId,
-          channel: announceTarget.channel,
-          to: announceTarget.to,
-          error: formatErrorMessage(err),
-        });
-      }
+    if (deliverRequesterReply) {
+      await deliverRequesterReply(
+        failure
+          ? { message: reply }
+          : {
+              message: reply,
+              extraSystemPrompt: `A child session returned the result of your earlier sessions_send request. ${SUBAGENT_COMPLETION_OUTCOME_INSTRUCTION} This result is delivered once; your response will not be sent back to the child.${replyTruncated ? ` ${SESSIONS_SEND_TRUNCATION_NOTE}` : ""}`,
+            },
+      );
     }
   } catch (err) {
-    log.warn("sessions_send announce flow failed", {
-      runId: runContextId,
+    if (deliverRequesterReply) {
+      throw err;
+    }
+    log.warn("sessions_send reply flow failed", {
+      runId: params.runId,
       error: formatErrorMessage(err),
     });
   }

@@ -223,10 +223,10 @@ describe("OraclawClient", () => {
     const results = await client.recall({ query: "dark mode" });
 
     expect(results.length).toBe(1);
-    expect(results[0].id).toBe("mem-1");
-    expect(results[0].text).toBe("User prefers dark mode");
-    expect(results[0].category).toBe("preference");
-    expect(results[0].score).toBe(0.92);
+    expect(results[0]?.id).toBe("mem-1");
+    expect(results[0]?.text).toBe("User prefers dark mode");
+    expect(results[0]?.category).toBe("preference");
+    expect(results[0]?.score).toBe(0.92);
   });
 
   test("remember returns memory ID", async () => {
@@ -262,8 +262,8 @@ describe("OraclawClient", () => {
     const results = await client.memorySearch({ query: "main function" });
 
     expect(results.length).toBe(1);
-    expect(results[0].path).toBe("src/main.py");
-    expect(results[0].score).toBe(0.85);
+    expect(results[0]?.path).toBe("src/main.py");
+    expect(results[0]?.score).toBe(0.85);
   });
 
   test("getSessions returns keyed record", async () => {
@@ -271,7 +271,7 @@ describe("OraclawClient", () => {
     const sessions = await client.getSessions();
 
     expect(sessions["sk-1"]).toBeDefined();
-    expect(sessions["sk-1"].session_id).toBe("sid-1");
+    expect(sessions["sk-1"]?.session_id).toBe("sid-1");
   });
 
   test("appendTranscript does not throw", async () => {

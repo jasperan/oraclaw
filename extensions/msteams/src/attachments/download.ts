@@ -1,17 +1,38 @@
+import { lookup } from "node:dns/promises";
+import { coerceErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { resolveRequestUrl } from "openclaw/plugin-sdk/request-url";
+import { isHttpsUrlAllowedByHostnameSuffixAllowlist as isUrlAllowed } from "openclaw/plugin-sdk/ssrf-policy";
+import {
+  isRecord,
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalLowercaseString,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  resolveMSTeamsRequestTimeoutMs,
+  type MSTeamsRequestDeadline,
+  withMSTeamsRequestDeadline,
+} from "../request-timeout.js";
 import { getMSTeamsRuntime } from "../runtime.js";
+import { ensureUserAgentHeader } from "../user-agent.js";
+import {
+  extractInlineImageReferences,
+  isAdvertisedFileAttachment,
+  isDownloadableAttachment,
+  normalizeContentType,
+  resolveMSTeamsMediaKind,
+  resolveUnrepresentedHtmlAttachmentIds,
+} from "./html.js";
 import { downloadAndStoreMSTeamsRemoteMedia } from "./remote-media.js";
 import {
-  extractInlineImageCandidates,
-  inferPlaceholder,
-  isDownloadableAttachment,
-  isRecord,
-  isUrlAllowed,
-  type MSTeamsAttachmentFetchPolicy,
-  normalizeContentType,
-  resolveMediaSsrfPolicy,
+  applyAuthorizationHeaderForUrl,
+  encodeGraphShareId,
+  GRAPH_ROOT,
+  isRedirectStatus,
+  type MSTeamsAttachmentDownloadLogger,
   resolveAttachmentFetchPolicy,
-  resolveRequestUrl,
   safeFetchWithPolicy,
+  tryBuildGraphSharesUrlForSharedLink,
 } from "./shared.js";
 import type {
   MSTeamsAccessTokenProvider,
@@ -19,153 +40,137 @@ import type {
   MSTeamsInboundMedia,
 } from "./types.js";
 
-type DownloadCandidate = {
-  url: string;
-  fileHint?: string;
-  contentTypeHint?: string;
-  placeholder: string;
-};
+type DownloadCandidate =
+  | {
+      kind: "remote";
+      mediaKind: MSTeamsInboundMedia["kind"];
+      url: string;
+      fileHint?: string;
+      contentTypeHint?: string;
+      sourceId?: string;
+      graphReference?: boolean;
+    }
+  | {
+      kind: "data";
+      mediaKind: "image";
+      src: string;
+      sourceId?: string;
+    }
+  | { kind: "unavailable"; mediaKind: MSTeamsInboundMedia["kind"]; sourceId?: string };
 
-function resolveDownloadCandidate(att: MSTeamsAttachmentLike): DownloadCandidate | null {
+function resolveDownloadCandidate(
+  att: MSTeamsAttachmentLike,
+  graphReferenceToken?: string,
+): DownloadCandidate | null {
   const contentType = normalizeContentType(att.contentType);
-  const name = typeof att.name === "string" ? att.name.trim() : "";
+  const graphReference = graphReferenceToken !== undefined && contentType === "reference";
+  const name = normalizeOptionalString(att.name) ?? "";
 
   if (contentType === "application/vnd.microsoft.teams.file.download.info") {
     if (!isRecord(att.content)) {
       return null;
     }
-    const downloadUrl =
-      typeof att.content.downloadUrl === "string" ? att.content.downloadUrl.trim() : "";
+    const downloadUrl = normalizeOptionalString(att.content.downloadUrl) ?? "";
     if (!downloadUrl) {
       return null;
     }
 
-    const fileType = typeof att.content.fileType === "string" ? att.content.fileType.trim() : "";
-    const uniqueId = typeof att.content.uniqueId === "string" ? att.content.uniqueId.trim() : "";
-    const fileName = typeof att.content.fileName === "string" ? att.content.fileName.trim() : "";
+    const fileType = normalizeOptionalString(att.content.fileType) ?? "";
+    const uniqueId = normalizeOptionalString(att.content.uniqueId) ?? "";
+    const fileName = normalizeOptionalString(att.content.fileName) ?? "";
 
     const fileHint = name || fileName || (uniqueId && fileType ? `${uniqueId}.${fileType}` : "");
     return {
+      kind: "remote",
+      mediaKind: resolveMSTeamsMediaKind({ contentType, fileName: fileHint, fileType }),
       url: downloadUrl,
       fileHint: fileHint || undefined,
       contentTypeHint: undefined,
-      placeholder: inferPlaceholder({
-        contentType,
-        fileName: fileHint,
-        fileType,
-      }),
+      sourceId: att.id?.trim() || undefined,
     };
   }
 
-  const contentUrl = typeof att.contentUrl === "string" ? att.contentUrl.trim() : "";
+  const contentUrl = graphReference
+    ? (att.contentUrl ?? "")
+    : (normalizeOptionalString(att.contentUrl) ?? "");
   if (!contentUrl) {
     return null;
   }
 
+  // OneDrive/SharePoint shared links (delivered in 1:1 DMs when the user
+  // picks "Attach > OneDrive") cannot be fetched directly — the URL returns
+  // an HTML landing page rather than the file bytes. Rewrite them to the
+  // Graph shares endpoint so the auth fallback attaches a Graph-scoped token
+  // and the response is the real file content.
+  const sharesUrl = graphReference
+    ? `${GRAPH_ROOT}/shares/${encodeGraphShareId(contentUrl)}/driveItem/content`
+    : tryBuildGraphSharesUrlForSharedLink(contentUrl);
+  const resolvedUrl = sharesUrl ?? contentUrl;
+  // Graph shares returns raw bytes without a declared content type we can
+  // trust for routing — let the downloader infer MIME from the buffer.
+  const resolvedContentTypeHint = graphReference
+    ? "application/octet-stream"
+    : sharesUrl
+      ? undefined
+      : contentType;
+
   return {
-    url: contentUrl,
-    fileHint: name || undefined,
-    contentTypeHint: contentType,
-    placeholder: inferPlaceholder({ contentType, fileName: name }),
+    kind: "remote",
+    mediaKind: resolveMSTeamsMediaKind({ contentType, fileName: name }),
+    url: resolvedUrl,
+    fileHint: graphReference ? (att.name ?? undefined) : name || undefined,
+    contentTypeHint: resolvedContentTypeHint,
+    sourceId: att.id?.trim() || undefined,
+    graphReference,
   };
 }
 
 function scopeCandidatesForUrl(url: string): string[] {
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    const looksLikeGraph =
-      host.endsWith("graph.microsoft.com") ||
-      host.endsWith("sharepoint.com") ||
-      host.endsWith("1drv.ms") ||
-      host.includes("sharepoint");
-    return looksLikeGraph
-      ? ["https://graph.microsoft.com", "https://api.botframework.com"]
-      : ["https://api.botframework.com", "https://graph.microsoft.com"];
-  } catch {
-    return ["https://api.botframework.com", "https://graph.microsoft.com"];
-  }
+  const host = normalizeLowercaseStringOrEmpty(URL.parse(url)?.hostname);
+  const looksLikeGraph =
+    host.endsWith("graph.microsoft.com") ||
+    host.endsWith("sharepoint.com") ||
+    host.endsWith("1drv.ms") ||
+    host.includes("sharepoint");
+  return looksLikeGraph
+    ? ["https://graph.microsoft.com", "https://api.botframework.com"]
+    : ["https://api.botframework.com", "https://graph.microsoft.com"];
 }
 
-function isRedirectStatus(status: number): boolean {
-  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
-}
-
-async function fetchWithAuthFallback(params: {
-  url: string;
-  tokenProvider?: MSTeamsAccessTokenProvider;
-  fetchFn?: typeof fetch;
-  requestInit?: RequestInit;
-  policy: MSTeamsAttachmentFetchPolicy;
-}): Promise<Response> {
-  const firstAttempt = await safeFetchWithPolicy({
-    url: params.url,
-    policy: params.policy,
-    fetchFn: params.fetchFn,
-    requestInit: params.requestInit,
-  });
-  if (firstAttempt.ok) {
-    return firstAttempt;
-  }
-  if (!params.tokenProvider) {
-    return firstAttempt;
-  }
-  if (firstAttempt.status !== 401 && firstAttempt.status !== 403) {
-    return firstAttempt;
-  }
-  if (!isUrlAllowed(params.url, params.policy.authAllowHosts)) {
-    return firstAttempt;
-  }
-
-  const scopes = scopeCandidatesForUrl(params.url);
-  const fetchFn = params.fetchFn ?? fetch;
-  for (const scope of scopes) {
-    try {
-      const token = await params.tokenProvider.getAccessToken(scope);
-      const authHeaders = new Headers(params.requestInit?.headers);
-      authHeaders.set("Authorization", `Bearer ${token}`);
-      const authAttempt = await safeFetchWithPolicy({
-        url: params.url,
-        policy: params.policy,
-        fetchFn,
-        requestInit: {
-          ...params.requestInit,
-          headers: authHeaders,
-        },
-      });
-      if (authAttempt.ok) {
-        return authAttempt;
-      }
-      if (isRedirectStatus(authAttempt.status)) {
-        // Redirects in guarded fetch mode must propagate to the outer guard.
-        return authAttempt;
-      }
-      if (authAttempt.status !== 401 && authAttempt.status !== 403) {
-        // Preserve scope fallback semantics for non-auth failures.
-        continue;
-      }
-    } catch {
-      // Try the next scope.
+function canonicalizeInlineBase64Payload(value: string): string | undefined {
+  let cleaned = "";
+  for (const char of value) {
+    if (char.charCodeAt(0) > 0x20) {
+      cleaned += char;
     }
   }
-
-  return firstAttempt;
+  return cleaned.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(cleaned) ? cleaned : undefined;
 }
 
-/**
- * Download all file attachments from a Teams message (images, documents, etc.).
- * Renamed from downloadMSTeamsImageAttachments to support all file types.
- */
+async function resolveInlineDataImageMime(inline: {
+  data: Buffer;
+  contentType?: string;
+}): Promise<string | undefined> {
+  const detectedMime = await getMSTeamsRuntime().media.detectMime({
+    buffer: inline.data,
+    headerMime: inline.contentType,
+  });
+  const mime = normalizeOptionalLowercaseString(detectedMime ?? inline.contentType);
+  return mime?.startsWith("image/") ? mime : undefined;
+}
+
 export async function downloadMSTeamsAttachments(params: {
   attachments: MSTeamsAttachmentLike[] | undefined;
   maxBytes: number;
   tokenProvider?: MSTeamsAccessTokenProvider;
   allowHosts?: string[];
   authAllowHosts?: string[];
-  fetchFn?: typeof fetch;
-  /** When true, embeds original filename in stored path for later extraction. */
-  preserveFilenames?: boolean;
+  deadline?: MSTeamsRequestDeadline;
+  logger?: MSTeamsAttachmentDownloadLogger;
+  /** Already-acquired Graph token for reference attachments from a Graph message. */
+  graphReferenceToken?: string;
 }): Promise<MSTeamsInboundMedia[]> {
-  const list = Array.isArray(params.attachments) ? params.attachments : [];
+  const list = params.attachments ?? [];
   if (list.length === 0) {
     return [];
   }
@@ -174,94 +179,210 @@ export async function downloadMSTeamsAttachments(params: {
     authAllowHosts: params.authAllowHosts,
   });
   const allowHosts = policy.allowHosts;
-  const ssrfPolicy = resolveMediaSsrfPolicy(allowHosts);
 
-  // Download ANY downloadable attachment (not just images)
-  const downloadable = list.filter(isDownloadableAttachment);
-  const candidates: DownloadCandidate[] = downloadable
-    .map(resolveDownloadCandidate)
-    .filter(Boolean) as DownloadCandidate[];
-
-  const inlineCandidates = extractInlineImageCandidates(list);
-
-  const seenUrls = new Set<string>();
-  for (const inline of inlineCandidates) {
-    if (inline.kind === "url") {
-      if (!isUrlAllowed(inline.url, allowHosts)) {
-        continue;
+  const candidates: DownloadCandidate[] = list
+    .filter(isAdvertisedFileAttachment)
+    .map((attachment) => {
+      const candidate = isDownloadableAttachment(attachment)
+        ? resolveDownloadCandidate(attachment, params.graphReferenceToken)
+        : null;
+      return (
+        candidate ?? {
+          kind: "unavailable",
+          mediaKind: resolveMSTeamsMediaKind({
+            contentType: normalizeContentType(attachment.contentType),
+            fileName: attachment.name ?? undefined,
+          }),
+          sourceId: attachment.id?.trim() || undefined,
+        }
+      );
+    });
+  const maxInlineBytes = params.maxBytes;
+  candidates.push(
+    ...extractInlineImageReferences(list).map((candidate): DownloadCandidate => {
+      if (candidate.kind === "url") {
+        return {
+          kind: "remote",
+          mediaKind: "image",
+          url: candidate.url,
+          fileHint: candidate.fileHint,
+          contentTypeHint: candidate.contentType,
+          sourceId: candidate.sourceId,
+        };
       }
-      if (seenUrls.has(inline.url)) {
-        continue;
-      }
-      seenUrls.add(inline.url);
-      candidates.push({
-        url: inline.url,
-        fileHint: inline.fileHint,
-        contentTypeHint: inline.contentType,
-        placeholder: inline.placeholder,
-      });
-    }
+      return Object.assign(candidate, { mediaKind: "image" as const });
+    }),
+  );
+  for (const sourceId of resolveUnrepresentedHtmlAttachmentIds(list)) {
+    candidates.push({
+      kind: "unavailable",
+      mediaKind: "document",
+      sourceId,
+    });
   }
-  if (candidates.length === 0 && inlineCandidates.length === 0) {
+  if (candidates.length === 0) {
     return [];
   }
 
-  const out: MSTeamsInboundMedia[] = [];
-  for (const inline of inlineCandidates) {
-    if (inline.kind !== "data") {
-      continue;
+  let totalInlineBytes = 0;
+  const downloadCandidate = async (
+    candidate: DownloadCandidate,
+  ): Promise<MSTeamsInboundMedia | undefined> => {
+    if (candidate.kind === "unavailable") {
+      return undefined;
     }
-    if (inline.data.byteLength > params.maxBytes) {
-      continue;
+    if (candidate.kind === "data") {
+      const match = /^data:(image\/[a-z0-9.+-]+)?(;base64)?,(.*)$/i.exec(candidate.src);
+      if (!match) {
+        return undefined;
+      }
+      const declaredContentType = normalizeLowercaseStringOrEmpty(match[1] ?? "");
+      const isBase64 = Boolean(match[2]);
+      if (!isBase64) {
+        return undefined;
+      }
+      const payload = match[3] ?? "";
+      const canonicalPayload = canonicalizeInlineBase64Payload(payload);
+      if (!canonicalPayload) {
+        return undefined;
+      }
+
+      // Validation above guarantees whitespace-free base64 for this allocation-free size check.
+      const estimatedBytes = Buffer.byteLength(canonicalPayload, "base64");
+      if (
+        estimatedBytes <= 0 ||
+        estimatedBytes > maxInlineBytes ||
+        totalInlineBytes + estimatedBytes > maxInlineBytes
+      ) {
+        return undefined;
+      }
+      const decoded = {
+        data: Buffer.from(canonicalPayload, "base64"),
+        contentType: declaredContentType,
+        estimatedBytes,
+      };
+      // Accepted bytes still consume the message budget when MIME detection or saving fails.
+      totalInlineBytes += decoded.estimatedBytes;
+      try {
+        const contentType = await resolveInlineDataImageMime(decoded);
+        if (!contentType) {
+          return undefined;
+        }
+        const saved = await getMSTeamsRuntime().channel.media.saveMediaBuffer(
+          decoded.data,
+          contentType,
+          "inbound",
+          params.maxBytes,
+        );
+        return { path: saved.path, contentType: saved.contentType, kind: "image" };
+      } catch (err) {
+        params.logger?.warn?.("msteams inline attachment decode failed", {
+          error: coerceErrorMessage(err),
+        });
+      }
+      return undefined;
     }
-    try {
-      // Data inline candidates (base64 data URLs) don't have original filenames
-      const saved = await getMSTeamsRuntime().channel.media.saveMediaBuffer(
-        inline.data,
-        inline.contentType,
-        "inbound",
-        params.maxBytes,
-      );
-      out.push({
-        path: saved.path,
-        contentType: saved.contentType,
-        placeholder: inline.placeholder,
-      });
-    } catch {
-      // Ignore decode failures and continue.
-    }
-  }
-  for (const candidate of candidates) {
     if (!isUrlAllowed(candidate.url, allowHosts)) {
-      continue;
+      return undefined;
     }
     try {
-      const media = await downloadAndStoreMSTeamsRemoteMedia({
+      return await downloadAndStoreMSTeamsRemoteMedia({
         url: candidate.url,
         filePathHint: candidate.fileHint ?? candidate.url,
         maxBytes: params.maxBytes,
         contentTypeHint: candidate.contentTypeHint,
-        placeholder: candidate.placeholder,
-        preserveFilenames: params.preserveFilenames,
-        ssrfPolicy,
-        fetchImpl: (input, init) =>
-          fetchWithAuthFallback({
-            url: resolveRequestUrl(input),
-            tokenProvider: params.tokenProvider,
-            fetchFn: params.fetchFn,
-            requestInit: init,
-            policy,
-          }),
+        kind: candidate.graphReference ? undefined : candidate.mediaKind,
+        // `fetchImpl` below owns Teams auth fallback and enforces the
+        // attachment fetch policy through `safeFetchWithPolicy`.
+        fetchImpl: async (input, init) => {
+          const url = resolveRequestUrl(input);
+          const providedTokenProvider = params.tokenProvider;
+          const deadline = params.deadline;
+          const bearerToken = candidate.graphReference ? params.graphReferenceToken : undefined;
+          const fetchAttempt = (requestInit?: RequestInit) =>
+            safeFetchWithPolicy({
+              url,
+              policy,
+              resolveFn: lookup,
+              requestInit,
+              timeoutMs: resolveMSTeamsRequestTimeoutMs(deadline),
+            });
+          if (bearerToken !== undefined) {
+            const headers = ensureUserAgentHeader(init?.headers);
+            applyAuthorizationHeaderForUrl({
+              headers,
+              url,
+              authAllowHosts: policy.authAllowHosts,
+              bearerToken,
+            });
+            return fetchAttempt({ ...init, headers });
+          }
+          const firstAttempt = await fetchAttempt(init);
+          if (firstAttempt.ok) {
+            return firstAttempt;
+          }
+          if (!providedTokenProvider) {
+            return firstAttempt;
+          }
+          const tokenProvider = providedTokenProvider;
+          if (firstAttempt.status !== 401 && firstAttempt.status !== 403) {
+            return firstAttempt;
+          }
+          if (!isUrlAllowed(url, policy.authAllowHosts)) {
+            return firstAttempt;
+          }
+          let fallbackAttempt = firstAttempt;
+          const scopes = scopeCandidatesForUrl(url);
+          for (const scope of scopes) {
+            try {
+              const token = await withMSTeamsRequestDeadline({
+                deadline,
+                label: "MS Teams attachment token",
+                work: () => tokenProvider.getAccessToken(scope),
+              });
+              const authHeaders = new Headers(init?.headers);
+              authHeaders.set("Authorization", `Bearer ${token}`);
+              const authAttempt = await fetchAttempt({
+                ...init,
+                headers: authHeaders,
+              });
+              await fallbackAttempt.body?.cancel().catch(() => undefined);
+              if (authAttempt.ok || isRedirectStatus(authAttempt.status)) {
+                // Redirects in guarded fetch mode must propagate to the outer guard.
+                return authAttempt;
+              }
+              fallbackAttempt = authAttempt;
+            } catch {
+              // Try the next scope.
+            }
+          }
+
+          return fallbackAttempt;
+        },
       });
-      out.push(media);
-    } catch {
-      // Ignore download failures and continue with next candidate.
+    } catch (err) {
+      if (candidate.graphReference) {
+        params.logger?.warn?.("msteams SharePoint reference download failed", {
+          error: coerceErrorMessage(err),
+          name: candidate.fileHint,
+        });
+        return undefined;
+      }
+      const msg = coerceErrorMessage(err);
+      params.logger?.warn?.(
+        `msteams attachment download failed host=${safeHostForLog(candidate.url)} error=${msg}`,
+      );
     }
+    return undefined;
+  };
+  const out: MSTeamsInboundMedia[] = [];
+  for (const candidate of candidates) {
+    const media = (await downloadCandidate(candidate)) ?? { kind: candidate.mediaKind };
+    out.push(candidate.sourceId ? { ...media, sourceId: candidate.sourceId } : media);
   }
   return out;
 }
 
-/**
- * @deprecated Use `downloadMSTeamsAttachments` instead (supports all file types).
- */
-export const downloadMSTeamsImageAttachments = downloadMSTeamsAttachments;
+function safeHostForLog(url: string): string {
+  return URL.parse(url)?.host ?? "invalid-url";
+}

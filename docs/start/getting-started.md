@@ -1,36 +1,57 @@
 ---
 summary: "Get OpenClaw installed and run your first chat in minutes."
 read_when:
-  - First time setup from zero
+  - First-time setup from zero
   - You want the fastest path to a working chat
-title: "Getting Started"
+title: "Getting started"
 ---
 
-# Getting Started
+Install OpenClaw, run onboarding, and chat with your AI assistant in about 5
+minutes. By the end you will have a running Gateway, configured auth, and a
+working chat session.
 
-Goal: go from zero to a first working chat with minimal setup.
+## What you need
 
-<Info>
-Fastest chat: open the Control UI (no channel setup needed). Run `openclaw dashboard`
-and chat in the browser, or open `http://127.0.0.1:18789/` on the
-<Tooltip headline="Gateway host" tip="The machine running the OpenClaw gateway service.">gateway host</Tooltip>.
-Docs: [Dashboard](/web/dashboard) and [Control UI](/web/control-ui).
-</Info>
-
-## Prereqs
-
-- Node 22 or newer
+- **Node.js 24.16.0+ on 24.x, or 26.1.0+** (Node 26 is recommended; use 24.22.1+/26.12.1+ for the security fixes)
+- **An existing Claude Code or Codex CLI login, or a provider API key** — onboarding can reuse it
 
 <Tip>
-Check your Node version with `node --version` if you are unsure.
+Check your Node version with `node --version`.
+**Windows users:** the native Windows Hub app is the easiest desktop path. The
+PowerShell installer and WSL2 Gateway paths are also supported. See [Windows](/platforms/windows).
+Need to install Node? See [Node setup](/install/node).
 </Tip>
 
-## Quick setup (CLI)
+## Try it in one command
+
+```bash
+npx openclaw@latest
+```
+
+On a fresh install, choose **Quick start** after a one-line pointer to the
+[security guide](/gateway/security). That is the only onboarding prompt when
+usable AI access is already available: OpenClaw
+finds an existing Claude Code or Codex CLI login or API key, verifies it with a
+real completion, saves the config, and opens the web dashboard.
+
+Quick start then asks **Keep OpenClaw running in the background?** Yes installs
+a copy of the same OpenClaw version under `~/.openclaw` and runs the Gateway as a
+background service from it, so clearing the npx cache does not stop it. No keeps
+the Gateway in this terminal until you press **Ctrl+C**; your config stays
+saved. If no detected route works, onboarding opens manual provider setup.
+Choose **Custom setup** to walk through all guided options instead.
+
+To keep the Gateway running in the background later, install the CLI below and
+run `openclaw gateway install`, then `openclaw gateway start` to wait until it
+is ready. Run `openclaw` for the TUI or
+`openclaw dashboard` to reopen the web UI.
+
+## Quick setup
 
 <Steps>
-  <Step title="Install OpenClaw (recommended)">
+  <Step title="Install OpenClaw">
     <Tabs>
-      <Tab title="macOS/Linux">
+      <Tab title="macOS / Linux">
         ```bash
         curl -fsSL https://openclaw.ai/install.sh | bash
         ```
@@ -48,88 +69,161 @@ Check your Node version with `node --version` if you are unsure.
     </Tabs>
 
     <Note>
-    Other install methods and requirements: [Install](/install).
+    Other install methods (Docker, Nix, npm): [Install](/install).
     </Note>
 
   </Step>
-  <Step title="Run the onboarding wizard">
-    ```bash
-    openclaw onboard --install-daemon
-    ```
+  <Step title="Complete onboarding">
+    The installer starts the guided onboarding wizard automatically. Choose
+    **Quick start** to reuse detected AI access and open the dashboard, or
+    **Custom setup** for the full guided flow. Provider sign-in and optional
+    setup can take longer. Return later with `openclaw configure` for
+    additional settings. `openclaw onboard --classic` opens the classic
+    step-by-step wizard instead.
 
-    The wizard configures auth, gateway settings, and optional channels.
-    See [Onboarding Wizard](/start/wizard) for details.
+    See [Onboarding (CLI)](/start/wizard) for the full reference.
 
   </Step>
-  <Step title="Check the Gateway">
-    If you installed the service, it should already be running:
+  <Step title="Install the Gateway service">
+    Quick start asks **Keep OpenClaw running in the background?** and installs
+    the service when you accept, so skip this step in that case. Otherwise, press
+    **Ctrl+C** to stop the foreground Gateway, then install the service and wait
+    for it to be ready:
 
+    ```bash
+    openclaw gateway install
+    openclaw gateway start
+    ```
+
+    This installs a LaunchAgent on macOS, a systemd user unit on Linux and
+    WSL2, or a Scheduled Task on native Windows (with a per-user
+    Startup-folder login item as the fallback if task creation is denied).
+    Your config stays saved across the stop and the install.
+
+    `gateway install` returns once the service is registered, while the
+    Gateway may still be starting. `gateway start` waits until the Gateway
+    passes its health and readiness checks; it does not restart a Gateway that
+    is already running.
+
+  </Step>
+  <Step title="Verify the Gateway is running">
     ```bash
     openclaw gateway status
     ```
 
+    You should see the Gateway listening on port 18789.
+
   </Step>
-  <Step title="Open the Control UI">
+  <Step title="Open the dashboard">
     ```bash
     openclaw dashboard
     ```
+
+    This opens the Control UI in your browser. If it loads, everything is working.
+
+  </Step>
+  <Step title="Send your first message">
+    Type a message in the Control UI chat and you should get an AI reply.
+
+    Want to chat from your phone instead? The fastest channel to set up is
+    [Telegram](/channels/telegram) (just a bot token). See [Channels](/channels)
+    for all options.
+
   </Step>
 </Steps>
 
-<Check>
-If the Control UI loads, your Gateway is ready for use.
-</Check>
+<Accordion title="Advanced: mount a custom Control UI build">
+  If you maintain a localized or customized dashboard build, point
+  `gateway.controlUi.root` to a directory that contains your built static
+  assets and `index.html`.
 
-## Optional checks and extras
+```bash
+mkdir -p "$HOME/.openclaw/control-ui-custom"
+# Copy your built static files into that directory.
+```
 
-<AccordionGroup>
-  <Accordion title="Run the Gateway in the foreground">
-    Useful for quick tests or troubleshooting.
+Then set:
 
-    ```bash
-    openclaw gateway --port 18789
-    ```
+```json
+{
+  "gateway": {
+    "controlUi": {
+      "enabled": true,
+      "root": "${HOME}/.openclaw/control-ui-custom"
+    }
+  }
+}
+```
 
-  </Accordion>
-  <Accordion title="Send a test message">
-    Requires a configured channel.
+Restart the gateway and reopen the dashboard:
 
-    ```bash
-    openclaw message send --target +15555550123 --message "Hello from OpenClaw"
-    ```
+```bash
+openclaw gateway restart
+openclaw dashboard
+```
 
-  </Accordion>
-</AccordionGroup>
+</Accordion>
 
-## Useful environment variables
+## Pair your iPhone or iPad
 
-If you run OpenClaw as a service account or want custom config/state locations:
+If you opened this guide from the iOS app, complete [Quick setup](#quick-setup)
+on your computer first. Then:
 
-- `OPENCLAW_HOME` sets the home directory used for internal path resolution.
-- `OPENCLAW_STATE_DIR` overrides the state directory.
-- `OPENCLAW_CONFIG_PATH` overrides the config file path.
+1. [Set up secure access for your phone](/platforms/ios#quick-start-pair-+-connect).
+   A default Gateway listens only on its own computer, so it cannot create a
+   mobile setup code until your phone has a route to it.
+2. Once the Gateway is running and the Dashboard is connected, open **Nodes**.
+   On the **Devices** page, choose **Connect a device**, then **Create setup code**.
+3. Return to the OpenClaw app on your iPhone or iPad and tap **Scan QR**.
 
-Full environment variable reference: [Environment vars](/help/environment).
+## If setup does not work
 
-## Go deeper
+One command turns the current state of your install into a diagnosis you can act on:
+
+```bash
+openclaw triage
+```
+
+It runs read-only health checks, writes a sanitized prompt describing what it found, and then offers to hand that prompt to a coding agent it detects on your machine — Claude Code, Codex CLI, or the built-in OpenClaw agent — so the agent starts with the diagnosis already loaded. Pick "just print the commands" if you would rather run the handoff yourself.
+
+Nothing leaves your machine until you choose an agent, and secrets, tokens, raw chat payloads, and raw logs are excluded from the prompt.
+
+To read the findings yourself instead, run [`openclaw doctor`](/cli/doctor). For symptom-first routes, see [Troubleshooting](/help/troubleshooting).
+
+## What to do next
 
 <Columns>
-  <Card title="Onboarding Wizard (details)" href="/start/wizard">
-    Full CLI wizard reference and advanced options.
+  <Card title="Connect a channel" href="/channels" icon="message-square">
+    Discord, Feishu, iMessage, Matrix, Microsoft Teams, Signal, Slack, Telegram, WhatsApp, Zalo, and more.
   </Card>
-  <Card title="macOS app onboarding" href="/start/onboarding">
-    First run flow for the macOS app.
+  <Card title="Pairing and safety" href="/channels/pairing" icon="shield">
+    Control who can message your agent.
+  </Card>
+  <Card title="Configure the Gateway" href="/gateway/configuration" icon="settings">
+    Models, tools, sandbox, and advanced settings.
+  </Card>
+  <Card title="Browse tools" href="/tools" icon="wrench">
+    Browser, exec, web search, skills, and plugins.
   </Card>
 </Columns>
 
-## What you will have
+<Accordion title="Advanced: environment variables">
+  If you run OpenClaw as a service account or want custom paths:
 
-- A running Gateway
-- Auth configured
-- Control UI access or a connected channel
+- `OPENCLAW_HOME` — home directory for internal path resolution
+- `OPENCLAW_STATE_DIR` — override the state directory
+- `OPENCLAW_CONFIG_PATH` — override the config file path
 
-## Next steps
+Full reference: [Environment variables](/help/environment).
+</Accordion>
 
-- DM safety and approvals: [Pairing](/channels/pairing)
-- Connect more channels: [Channels](/channels)
-- Advanced workflows and from source: [Setup](/start/setup)
+## Related
+
+- [Install overview](/install)
+- [Channels overview](/channels)
+- [Setup](/start/setup)
+- [Personal assistant setup](/start/openclaw) - end-to-end guide to a dedicated number that behaves like an always-on assistant
+- [Agents and Templates](/concepts/agents-and-templates) - when to give a job its own agent and how to share that agent as a Template
+- [Triage](/cli/triage)
+- [Troubleshooting](/help/troubleshooting)
+- [Get support](/help/support) - official OpenClaw support and reporting routes

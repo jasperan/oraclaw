@@ -1,129 +1,136 @@
-import { parseDurationMs } from "../../cli/parse-duration.js";
-import { isRestartEnabled } from "../../config/commands.js";
 import {
-  formatThreadBindingDurationLabel,
-  getThreadBindingManager,
-  resolveThreadBindingIdleTimeoutMs,
-  resolveThreadBindingInactivityExpiresAt,
-  resolveThreadBindingMaxAgeExpiresAt,
-  resolveThreadBindingMaxAgeMs,
-  setThreadBindingIdleTimeoutBySessionKey,
-  setThreadBindingMaxAgeBySessionKey,
-} from "../../discord/monitor/thread-bindings.js";
+  asDateTimestampMs,
+  resolveExpiresAtMsFromDurationMs,
+  resolveNonNegativeIntegerOption,
+  timestampMsToIsoString,
+} from "@openclaw/normalization-core/number-coercion";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalLowercaseString,
+  normalizeOptionalString,
+} from "@openclaw/normalization-core/string-coerce";
+import { formatFastModeCurrentStatus, resolveFastModeState } from "../../agents/fast-mode.js";
+import { NO_MODEL_CONFIGURED_MESSAGE } from "../../agents/model-selection-config.js";
+import {
+  setChannelConversationBindingIdleTimeoutBySessionKeyAsync,
+  setChannelConversationBindingMaxAgeBySessionKeyAsync,
+} from "../../channels/plugins/conversation-bindings.js";
+import { getChannelPlugin } from "../../channels/plugins/index.js";
+import { formatThreadBindingDurationLabel } from "../../channels/thread-bindings-messages.js";
+import { parseDurationMs } from "../../cli/parse-duration.js";
+import { extractDeliveryInfo } from "../../config/sessions.js";
 import { logVerbose } from "../../globals.js";
 import { getSessionBindingService } from "../../infra/outbound/session-binding-service.js";
 import type { SessionBindingRecord } from "../../infra/outbound/session-binding-service.js";
-import { scheduleGatewaySigusr1Restart, triggerOpenClawRestart } from "../../infra/restart.js";
-import { loadCostUsageSummary, loadSessionCostSummary } from "../../infra/session-cost-usage.js";
 import {
-  setTelegramThreadBindingIdleTimeoutBySessionKey,
-  setTelegramThreadBindingMaxAgeBySessionKey,
-} from "../../telegram/thread-bindings.js";
-import { formatTokenCount, formatUsd } from "../../utils/usage-format.js";
+  clearRestartSentinelIfRevision,
+  formatDoctorNonInteractiveHint,
+  type RestartSentinelPayload,
+  writeRestartSentinel,
+} from "../../infra/restart-sentinel.js";
+import { scheduleGatewayRestart, triggerOpenClawRestart } from "../../infra/restart.js";
+import { formatFastModeConfirmation } from "../../shared/fast-mode.js";
+import { normalizeCommandBody } from "../commands-registry.js";
 import { parseActivationCommand } from "../group-activation.js";
-import { parseSendPolicyCommand } from "../send-policy.js";
-import { normalizeUsageDisplay, resolveResponseUsageMode } from "../thinking.js";
-import { isDiscordSurface, isTelegramSurface, resolveChannelAccountId } from "./channel-context.js";
-import { handleAbortTrigger, handleStopCommand } from "./commands-session-abort.js";
-import { persistSessionEntry } from "./commands-session-store.js";
-import type { CommandHandler } from "./commands-types.js";
-import { resolveTelegramConversationId } from "./telegram-context.js";
+import {
+  isSessionDefaultDirectiveValue,
+  normalizeFastMode,
+  normalizeUsageDisplay,
+  resolveEffectiveResponseUsage,
+} from "../thinking.js";
+import {
+  commandReply as sessionCommandReply,
+  defineAuthorizedTextCommand,
+  defineGatewayControlCommand,
+  matchCommandPrefix,
+  rejectNonOwnerCommand,
+  rejectUnauthorizedCommand,
+} from "./command-gates.js";
+import { handleStopCommand } from "./commands-session-abort.js";
+import {
+  persistCommandSession,
+  sessionEntryPersistenceConflictReply,
+} from "./commands-session-store.js";
+import { parseSendPolicyCommandBody } from "./commands-slash-parse.js";
+import type { CommandHandler, HandleCommandsParams } from "./commands-types.js";
+import { resolveConversationBindingContextFromAcpCommand } from "./conversation-binding-input.js";
+import { stripInboundMetadata } from "./strip-inbound-meta.js";
 
 const SESSION_COMMAND_PREFIX = "/session";
 const SESSION_DURATION_OFF_VALUES = new Set(["off", "disable", "disabled", "none", "0"]);
 const SESSION_ACTION_IDLE = "idle";
 const SESSION_ACTION_MAX_AGE = "max-age";
+const SESSION_ACTION_UNBIND = "unbind";
+const SESSION_COMMAND_USAGE =
+  "Usage: /session idle <duration|off> | /session max-age <duration|off> | /session unbind (example: /session idle 24h)";
 
-function resolveSessionCommandUsage() {
-  return "Usage: /session idle <duration|off> | /session max-age <duration|off> (example: /session idle 24h)";
+async function buildRestartCommandSentinel(
+  params: HandleCommandsParams,
+): Promise<RestartSentinelPayload | null> {
+  const sessionKey = normalizeOptionalString(params.sessionKey);
+  if (!sessionKey) {
+    return null;
+  }
+  const { deliveryContext, threadId } = await extractDeliveryInfo(sessionKey);
+  return {
+    kind: "restart",
+    status: "ok",
+    ts: Date.now(),
+    sessionKey,
+    deliveryContext,
+    threadId,
+    message: "/restart",
+    continuation: null,
+    doctorHint: formatDoctorNonInteractiveHint(),
+    stats: {
+      mode: "gateway.restart",
+      reason: "/restart",
+    },
+  };
 }
 
 function parseSessionDurationMs(raw: string): number {
-  const normalized = raw.trim().toLowerCase();
+  const normalized = normalizeOptionalLowercaseString(raw);
   if (!normalized) {
     throw new Error("missing duration");
   }
   if (SESSION_DURATION_OFF_VALUES.has(normalized)) {
     return 0;
   }
-  if (/^\d+(?:\.\d+)?$/.test(normalized)) {
-    const hours = Number(normalized);
-    if (!Number.isFinite(hours) || hours < 0) {
-      throw new Error("invalid duration");
-    }
-    return Math.round(hours * 60 * 60 * 1000);
-  }
   return parseDurationMs(normalized, { defaultUnit: "h" });
 }
 
 function formatSessionExpiry(expiresAt: number) {
-  return new Date(expiresAt).toISOString();
+  return timestampMsToIsoString(expiresAt) ?? "n/a";
 }
 
-function resolveTelegramBindingDurationMs(
-  binding: SessionBindingRecord,
-  key: "idleTimeoutMs" | "maxAgeMs",
-  fallbackMs: number,
-): number {
-  const raw = binding.metadata?.[key];
-  if (typeof raw !== "number" || !Number.isFinite(raw)) {
-    return fallbackMs;
-  }
-  return Math.max(0, Math.floor(raw));
-}
-
-function resolveTelegramBindingLastActivityAt(binding: SessionBindingRecord): number {
-  const raw = binding.metadata?.lastActivityAt;
-  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+function resolveSessionBindingLastActivityAt(binding: SessionBindingRecord): number {
+  const raw = asDateTimestampMs(binding.metadata?.lastActivityAt);
+  if (raw === undefined) {
     return binding.boundAt;
   }
   return Math.max(Math.floor(raw), binding.boundAt);
 }
 
-function resolveTelegramBindingBoundBy(binding: SessionBindingRecord): string {
-  const raw = binding.metadata?.boundBy;
-  return typeof raw === "string" ? raw.trim() : "";
-}
-
-type UpdatedLifecycleBinding = {
-  boundAt: number;
-  lastActivityAt: number;
-  idleTimeoutMs?: number;
-  maxAgeMs?: number;
-};
-
-function resolveUpdatedBindingExpiry(params: {
-  action: typeof SESSION_ACTION_IDLE | typeof SESSION_ACTION_MAX_AGE;
-  bindings: UpdatedLifecycleBinding[];
-}): number | undefined {
-  const expiries = params.bindings
-    .map((binding) => {
-      if (params.action === SESSION_ACTION_IDLE) {
-        const idleTimeoutMs =
-          typeof binding.idleTimeoutMs === "number" && Number.isFinite(binding.idleTimeoutMs)
-            ? Math.max(0, Math.floor(binding.idleTimeoutMs))
-            : 0;
-        if (idleTimeoutMs <= 0) {
-          return undefined;
-        }
-        return Math.max(binding.lastActivityAt, binding.boundAt) + idleTimeoutMs;
-      }
-
-      const maxAgeMs =
-        typeof binding.maxAgeMs === "number" && Number.isFinite(binding.maxAgeMs)
-          ? Math.max(0, Math.floor(binding.maxAgeMs))
-          : 0;
-      if (maxAgeMs <= 0) {
-        return undefined;
-      }
-      return binding.boundAt + maxAgeMs;
-    })
-    .filter((expiresAt): expiresAt is number => typeof expiresAt === "number");
-
-  if (expiries.length === 0) {
-    return undefined;
+async function persistSessionCommandSetting<
+  Key extends "sendPolicy" | "responseUsage" | "fastMode",
+>(
+  params: HandleCommandsParams,
+  field: Key,
+  value: NonNullable<HandleCommandsParams["sessionEntry"]>[Key],
+  text: string,
+) {
+  if (params.sessionEntry && params.sessionStore && params.sessionKey) {
+    if (value === undefined) {
+      delete params.sessionEntry[field];
+    } else {
+      params.sessionEntry[field] = value;
+    }
+    if (!(await persistCommandSession({ ...params, touchedFields: [field] }))) {
+      return sessionEntryPersistenceConflictReply();
+    }
   }
-  return Math.min(...expiries);
+  return sessionCommandReply(text);
 }
 
 export const handleActivationCommand: CommandHandler = async (params, allowTextCommands) => {
@@ -135,460 +142,351 @@ export const handleActivationCommand: CommandHandler = async (params, allowTextC
     return null;
   }
   if (!params.isGroup) {
-    return {
-      shouldContinue: false,
-      reply: { text: "⚙️ Group activation only applies to group chats." },
-    };
+    return sessionCommandReply("⚙️ Group activation only applies to group chats.");
   }
-  if (!params.command.isAuthorizedSender) {
-    logVerbose(
-      `Ignoring /activation from unauthorized sender in group: ${params.command.senderId || "<unknown>"}`,
-    );
-    return { shouldContinue: false };
+  const unauthorizedResult = rejectUnauthorizedCommand(params, "/activation");
+  if (unauthorizedResult) {
+    return unauthorizedResult;
+  }
+  const nonOwnerResult = rejectNonOwnerCommand(params, "/activation");
+  if (nonOwnerResult) {
+    return nonOwnerResult;
   }
   if (!activationCommand.mode) {
-    return {
-      shouldContinue: false,
-      reply: { text: "⚙️ Usage: /activation mention|always" },
-    };
+    return sessionCommandReply("⚙️ Usage: /activation mention|always");
   }
   if (params.sessionEntry && params.sessionStore && params.sessionKey) {
     params.sessionEntry.groupActivation = activationCommand.mode;
     params.sessionEntry.groupActivationNeedsSystemIntro = true;
-    await persistSessionEntry(params);
-  }
-  return {
-    shouldContinue: false,
-    reply: {
-      text: `⚙️ Group activation set to ${activationCommand.mode}.`,
-    },
-  };
-};
-
-export const handleSendPolicyCommand: CommandHandler = async (params, allowTextCommands) => {
-  if (!allowTextCommands) {
-    return null;
-  }
-  const sendPolicyCommand = parseSendPolicyCommand(params.command.commandBodyNormalized);
-  if (!sendPolicyCommand.hasCommand) {
-    return null;
-  }
-  if (!params.command.isAuthorizedSender) {
-    logVerbose(
-      `Ignoring /send from unauthorized sender: ${params.command.senderId || "<unknown>"}`,
-    );
-    return { shouldContinue: false };
-  }
-  if (!sendPolicyCommand.mode) {
-    return {
-      shouldContinue: false,
-      reply: { text: "⚙️ Usage: /send on|off|inherit" },
-    };
-  }
-  if (params.sessionEntry && params.sessionStore && params.sessionKey) {
-    if (sendPolicyCommand.mode === "inherit") {
-      delete params.sessionEntry.sendPolicy;
-    } else {
-      params.sessionEntry.sendPolicy = sendPolicyCommand.mode;
-    }
-    await persistSessionEntry(params);
-  }
-  const label =
-    sendPolicyCommand.mode === "inherit"
-      ? "inherit"
-      : sendPolicyCommand.mode === "allow"
-        ? "on"
-        : "off";
-  return {
-    shouldContinue: false,
-    reply: { text: `⚙️ Send policy set to ${label}.` },
-  };
-};
-
-export const handleUsageCommand: CommandHandler = async (params, allowTextCommands) => {
-  if (!allowTextCommands) {
-    return null;
-  }
-  const normalized = params.command.commandBodyNormalized;
-  if (normalized !== "/usage" && !normalized.startsWith("/usage ")) {
-    return null;
-  }
-  if (!params.command.isAuthorizedSender) {
-    logVerbose(
-      `Ignoring /usage from unauthorized sender: ${params.command.senderId || "<unknown>"}`,
-    );
-    return { shouldContinue: false };
-  }
-
-  const rawArgs = normalized === "/usage" ? "" : normalized.slice("/usage".length).trim();
-  const requested = rawArgs ? normalizeUsageDisplay(rawArgs) : undefined;
-  if (rawArgs.toLowerCase().startsWith("cost")) {
-    const sessionSummary = await loadSessionCostSummary({
-      sessionId: params.sessionEntry?.sessionId,
-      sessionEntry: params.sessionEntry,
-      sessionFile: params.sessionEntry?.sessionFile,
-      config: params.cfg,
-      agentId: params.agentId,
-    });
-    const summary = await loadCostUsageSummary({ days: 30, config: params.cfg });
-
-    const sessionCost = formatUsd(sessionSummary?.totalCost);
-    const sessionTokens = sessionSummary?.totalTokens
-      ? formatTokenCount(sessionSummary.totalTokens)
-      : undefined;
-    const sessionMissing = sessionSummary?.missingCostEntries ?? 0;
-    const sessionSuffix = sessionMissing > 0 ? " (partial)" : "";
-    const sessionLine =
-      sessionCost || sessionTokens
-        ? `Session ${sessionCost ?? "n/a"}${sessionSuffix}${sessionTokens ? ` · ${sessionTokens} tokens` : ""}`
-        : "Session n/a";
-
-    const todayKey = new Date().toLocaleDateString("en-CA");
-    const todayEntry = summary.daily.find((entry) => entry.date === todayKey);
-    const todayCost = formatUsd(todayEntry?.totalCost);
-    const todayMissing = todayEntry?.missingCostEntries ?? 0;
-    const todaySuffix = todayMissing > 0 ? " (partial)" : "";
-    const todayLine = `Today ${todayCost ?? "n/a"}${todaySuffix}`;
-
-    const last30Cost = formatUsd(summary.totals.totalCost);
-    const last30Missing = summary.totals.missingCostEntries;
-    const last30Suffix = last30Missing > 0 ? " (partial)" : "";
-    const last30Line = `Last 30d ${last30Cost ?? "n/a"}${last30Suffix}`;
-
-    return {
-      shouldContinue: false,
-      reply: { text: `💸 Usage cost\n${sessionLine}\n${todayLine}\n${last30Line}` },
-    };
-  }
-
-  if (rawArgs && !requested) {
-    return {
-      shouldContinue: false,
-      reply: { text: "⚙️ Usage: /usage off|tokens|full|cost" },
-    };
-  }
-
-  const currentRaw =
-    params.sessionEntry?.responseUsage ??
-    (params.sessionKey ? params.sessionStore?.[params.sessionKey]?.responseUsage : undefined);
-  const current = resolveResponseUsageMode(currentRaw);
-  const next = requested ?? (current === "off" ? "tokens" : current === "tokens" ? "full" : "off");
-
-  if (params.sessionEntry && params.sessionStore && params.sessionKey) {
-    if (next === "off") {
-      delete params.sessionEntry.responseUsage;
-    } else {
-      params.sessionEntry.responseUsage = next;
-    }
-    await persistSessionEntry(params);
-  }
-
-  return {
-    shouldContinue: false,
-    reply: {
-      text: `⚙️ Usage footer: ${next}.`,
-    },
-  };
-};
-
-export const handleSessionCommand: CommandHandler = async (params, allowTextCommands) => {
-  if (!allowTextCommands) {
-    return null;
-  }
-  const normalized = params.command.commandBodyNormalized;
-  if (!/^\/session(?:\s|$)/.test(normalized)) {
-    return null;
-  }
-  if (!params.command.isAuthorizedSender) {
-    logVerbose(
-      `Ignoring /session from unauthorized sender: ${params.command.senderId || "<unknown>"}`,
-    );
-    return { shouldContinue: false };
-  }
-
-  const rest = normalized.slice(SESSION_COMMAND_PREFIX.length).trim();
-  const tokens = rest.split(/\s+/).filter(Boolean);
-  const action = tokens[0]?.toLowerCase();
-  if (action !== SESSION_ACTION_IDLE && action !== SESSION_ACTION_MAX_AGE) {
-    return {
-      shouldContinue: false,
-      reply: { text: resolveSessionCommandUsage() },
-    };
-  }
-
-  const onDiscord = isDiscordSurface(params);
-  const onTelegram = isTelegramSurface(params);
-  if (!onDiscord && !onTelegram) {
-    return {
-      shouldContinue: false,
-      reply: {
-        text: "⚠️ /session idle and /session max-age are currently available for Discord and Telegram bound sessions.",
-      },
-    };
-  }
-
-  const accountId = resolveChannelAccountId(params);
-  const sessionBindingService = getSessionBindingService();
-  const threadId =
-    params.ctx.MessageThreadId != null ? String(params.ctx.MessageThreadId).trim() : "";
-  const telegramConversationId = onTelegram ? resolveTelegramConversationId(params) : undefined;
-
-  const discordManager = onDiscord ? getThreadBindingManager(accountId) : null;
-  if (onDiscord && !discordManager) {
-    return {
-      shouldContinue: false,
-      reply: { text: "⚠️ Discord thread bindings are unavailable for this account." },
-    };
-  }
-
-  const discordBinding =
-    onDiscord && threadId ? discordManager?.getByThreadId(threadId) : undefined;
-  const telegramBinding =
-    onTelegram && telegramConversationId
-      ? sessionBindingService.resolveByConversation({
-          channel: "telegram",
-          accountId,
-          conversationId: telegramConversationId,
-        })
-      : null;
-  if (onDiscord && !discordBinding) {
-    if (onDiscord && !threadId) {
-      return {
-        shouldContinue: false,
-        reply: {
-          text: "⚠️ /session idle and /session max-age must be run inside a focused Discord thread.",
-        },
-      };
-    }
-    return {
-      shouldContinue: false,
-      reply: { text: "ℹ️ This thread is not currently focused." },
-    };
-  }
-  if (onTelegram && !telegramBinding) {
-    if (!telegramConversationId) {
-      return {
-        shouldContinue: false,
-        reply: {
-          text: "⚠️ /session idle and /session max-age on Telegram require a topic context in groups, or a direct-message conversation.",
-        },
-      };
-    }
-    return {
-      shouldContinue: false,
-      reply: { text: "ℹ️ This conversation is not currently focused." },
-    };
-  }
-
-  const idleTimeoutMs = onDiscord
-    ? resolveThreadBindingIdleTimeoutMs({
-        record: discordBinding!,
-        defaultIdleTimeoutMs: discordManager!.getIdleTimeoutMs(),
-      })
-    : resolveTelegramBindingDurationMs(telegramBinding!, "idleTimeoutMs", 24 * 60 * 60 * 1000);
-  const idleExpiresAt = onDiscord
-    ? resolveThreadBindingInactivityExpiresAt({
-        record: discordBinding!,
-        defaultIdleTimeoutMs: discordManager!.getIdleTimeoutMs(),
-      })
-    : idleTimeoutMs > 0
-      ? resolveTelegramBindingLastActivityAt(telegramBinding!) + idleTimeoutMs
-      : undefined;
-  const maxAgeMs = onDiscord
-    ? resolveThreadBindingMaxAgeMs({
-        record: discordBinding!,
-        defaultMaxAgeMs: discordManager!.getMaxAgeMs(),
-      })
-    : resolveTelegramBindingDurationMs(telegramBinding!, "maxAgeMs", 0);
-  const maxAgeExpiresAt = onDiscord
-    ? resolveThreadBindingMaxAgeExpiresAt({
-        record: discordBinding!,
-        defaultMaxAgeMs: discordManager!.getMaxAgeMs(),
-      })
-    : maxAgeMs > 0
-      ? telegramBinding!.boundAt + maxAgeMs
-      : undefined;
-
-  const durationArgRaw = tokens.slice(1).join("");
-  if (!durationArgRaw) {
-    if (action === SESSION_ACTION_IDLE) {
-      if (
-        typeof idleExpiresAt === "number" &&
-        Number.isFinite(idleExpiresAt) &&
-        idleExpiresAt > Date.now()
-      ) {
-        return {
-          shouldContinue: false,
-          reply: {
-            text: `ℹ️ Idle timeout active (${formatThreadBindingDurationLabel(idleTimeoutMs)}, next auto-unfocus at ${formatSessionExpiry(idleExpiresAt)}).`,
-          },
-        };
-      }
-      return {
-        shouldContinue: false,
-        reply: { text: "ℹ️ Idle timeout is currently disabled for this focused session." },
-      };
-    }
-
     if (
-      typeof maxAgeExpiresAt === "number" &&
-      Number.isFinite(maxAgeExpiresAt) &&
-      maxAgeExpiresAt > Date.now()
+      !(await persistCommandSession({
+        ...params,
+        touchedFields: ["groupActivation", "groupActivationNeedsSystemIntro"],
+      }))
     ) {
-      return {
-        shouldContinue: false,
-        reply: {
-          text: `ℹ️ Max age active (${formatThreadBindingDurationLabel(maxAgeMs)}, hard auto-unfocus at ${formatSessionExpiry(maxAgeExpiresAt)}).`,
-        },
-      };
+      return sessionEntryPersistenceConflictReply();
     }
-    return {
-      shouldContinue: false,
-      reply: { text: "ℹ️ Max age is currently disabled for this focused session." },
-    };
   }
+  return sessionCommandReply(`⚙️ Group activation set to ${activationCommand.mode}.`);
+};
 
-  const senderId = params.command.senderId?.trim() || "";
-  const boundBy = onDiscord
-    ? discordBinding!.boundBy
-    : resolveTelegramBindingBoundBy(telegramBinding!);
-  if (boundBy && boundBy !== "system" && senderId && senderId !== boundBy) {
-    return {
-      shouldContinue: false,
-      reply: {
-        text: onDiscord
-          ? `⚠️ Only ${boundBy} can update session lifecycle settings for this thread.`
-          : `⚠️ Only ${boundBy} can update session lifecycle settings for this conversation.`,
-      },
-    };
-  }
+export const handleSendPolicyCommand: CommandHandler = defineAuthorizedTextCommand(
+  {
+    label: "/send",
+    match: (body) => {
+      const trimmed = body.trim();
+      if (!trimmed) {
+        return null;
+      }
+      const command = parseSendPolicyCommandBody(
+        normalizeCommandBody(stripInboundMetadata(trimmed)),
+      );
+      return command.hasCommand ? command : null;
+    },
+    ownerOnly: true,
+  },
+  async (params, sendPolicyCommand) => {
+    if (!sendPolicyCommand.mode) {
+      return sessionCommandReply("⚙️ Usage: /send on|off|inherit");
+    }
+    const label =
+      sendPolicyCommand.mode === "inherit"
+        ? "inherit"
+        : sendPolicyCommand.mode === "allow"
+          ? "on"
+          : "off";
+    return persistSessionCommandSetting(
+      params,
+      "sendPolicy",
+      sendPolicyCommand.mode === "inherit" ? undefined : sendPolicyCommand.mode,
+      `⚙️ Send policy set to ${label}.`,
+    );
+  },
+);
 
-  let durationMs: number;
-  try {
-    durationMs = parseSessionDurationMs(durationArgRaw);
-  } catch {
-    return {
-      shouldContinue: false,
-      reply: { text: resolveSessionCommandUsage() },
-    };
-  }
+export const handleUsageCommand: CommandHandler = defineAuthorizedTextCommand(
+  {
+    label: "/usage",
+    match: (body) => matchCommandPrefix(body, "/usage"),
+  },
+  async (params, rawArgs) => {
+    const requested = rawArgs ? normalizeUsageDisplay(rawArgs) : undefined;
+    if (normalizeLowercaseStringOrEmpty(rawArgs).startsWith("cost")) {
+      const { formatSessionUsageCostSummary } = await import("./commands-session-cost.runtime.js");
+      return sessionCommandReply(
+        await formatSessionUsageCostSummary({
+          cfg: params.cfg,
+          sessionKey: params.sessionKey,
+          agentId: params.agentId,
+          sessionEntry: params.sessionStore?.[params.sessionKey] ?? params.sessionEntry,
+          storePath: params.storePath,
+        }),
+      );
+    }
 
-  const updatedBindings = (() => {
-    if (onDiscord) {
-      return action === SESSION_ACTION_IDLE
-        ? setThreadBindingIdleTimeoutBySessionKey({
-            targetSessionKey: discordBinding!.targetSessionKey,
-            accountId,
+    const isReset = rawArgs ? isSessionDefaultDirectiveValue(rawArgs) : false;
+
+    if (rawArgs && !requested && !isReset) {
+      return sessionCommandReply("⚙️ Usage: /usage off|tokens|full|reset|cost");
+    }
+
+    const targetSessionEntry = params.sessionStore?.[params.sessionKey] ?? params.sessionEntry;
+
+    let next: ReturnType<typeof normalizeUsageDisplay>;
+    if (!isReset) {
+      const current = resolveEffectiveResponseUsage(
+        targetSessionEntry?.responseUsage,
+        params.cfg.messages?.responseUsage,
+        params.command.channel,
+      );
+      next = requested ?? (current === "off" ? "tokens" : current === "tokens" ? "full" : "off");
+    }
+
+    return persistSessionCommandSetting(
+      { ...params, sessionEntry: targetSessionEntry },
+      "responseUsage",
+      next,
+      isReset ? "⚙️ Usage footer: reset to default." : `⚙️ Usage footer: ${next}.`,
+    );
+  },
+);
+
+export const handleFastCommand: CommandHandler = defineAuthorizedTextCommand(
+  { label: "/fast", match: (body) => matchCommandPrefix(body, "/fast") },
+  async (params, rawArgs) => {
+    const rawMode = normalizeLowercaseStringOrEmpty(rawArgs);
+    if (!rawMode || rawMode === "status") {
+      if (!params.model) {
+        return sessionCommandReply(NO_MODEL_CONFIGURED_MESSAGE);
+      }
+      const targetSessionEntry = params.sessionStore?.[params.sessionKey] ?? params.sessionEntry;
+      const state = resolveFastModeState({
+        cfg: params.cfg,
+        provider: params.provider,
+        model: params.model,
+        agentId: params.agentId,
+        sessionEntry: targetSessionEntry,
+      });
+      return sessionCommandReply(
+        formatFastModeCurrentStatus({
+          mode: state.mode,
+          source: state.source,
+          fastAutoOnSeconds: state.fastAutoOnSeconds,
+          label: "⚙️ Current fast mode",
+        }),
+      );
+    }
+
+    const targetSessionEntry = params.sessionStore?.[params.sessionKey] ?? params.sessionEntry;
+    const resetsToDefault = isSessionDefaultDirectiveValue(rawMode);
+    const nextMode = resetsToDefault ? undefined : normalizeFastMode(rawMode);
+    if (nextMode === undefined && !resetsToDefault) {
+      return sessionCommandReply("⚙️ Usage: /fast status|auto|on|off|ultrafast|default");
+    }
+
+    return persistSessionCommandSetting(
+      { ...params, sessionEntry: targetSessionEntry },
+      "fastMode",
+      nextMode,
+      resetsToDefault
+        ? "⚙️ Fast mode reset to default."
+        : `⚙️ ${formatFastModeConfirmation(nextMode)}`,
+    );
+  },
+);
+
+export const handleSessionCommand: CommandHandler = defineAuthorizedTextCommand(
+  {
+    label: SESSION_COMMAND_PREFIX,
+    match: (body) =>
+      /^\/session(?:\s|$)/.test(body) ? body.slice(SESSION_COMMAND_PREFIX.length).trim() : null,
+  },
+  async (params, rest) => {
+    const tokens = rest.split(/\s+/).filter(Boolean);
+    const action = normalizeOptionalLowercaseString(tokens[0]);
+    if (
+      (action !== SESSION_ACTION_IDLE &&
+        action !== SESSION_ACTION_MAX_AGE &&
+        action !== SESSION_ACTION_UNBIND) ||
+      (action === SESSION_ACTION_UNBIND && tokens.length > 1)
+    ) {
+      return sessionCommandReply(SESSION_COMMAND_USAGE);
+    }
+
+    const bindingContext = resolveConversationBindingContextFromAcpCommand(params);
+    if (!bindingContext) {
+      return sessionCommandReply("OpenClaw can’t use /session in this chat.");
+    }
+    // Detaching only needs the binding service; not every binding adapter offers
+    // lifecycle updates (for example, generic current-conversation bindings).
+    if (action !== SESSION_ACTION_UNBIND) {
+      const conversationBindings = getChannelPlugin(bindingContext.channel)?.conversationBindings;
+      const supportsLifecycleUpdate =
+        action === SESSION_ACTION_IDLE
+          ? typeof conversationBindings?.setIdleTimeoutBySessionKeyAsync === "function" ||
+            typeof conversationBindings?.setIdleTimeoutBySessionKey === "function"
+          : typeof conversationBindings?.setMaxAgeBySessionKeyAsync === "function" ||
+            typeof conversationBindings?.setMaxAgeBySessionKey === "function";
+      if (!conversationBindings?.supportsCurrentConversationBinding || !supportsLifecycleUpdate) {
+        return sessionCommandReply(`This channel doesn’t support /session ${action}.`);
+      }
+    }
+
+    const sessionBindingService = getSessionBindingService();
+
+    const activeBinding = await sessionBindingService.resolveByConversationAsync(bindingContext);
+    params.opts?.abortSignal?.throwIfAborted();
+    if (!activeBinding) {
+      return sessionCommandReply("This chat isn’t linked to a session.");
+    }
+
+    const durationArgRaw = tokens.slice(1).join("");
+    if (action === SESSION_ACTION_UNBIND || durationArgRaw) {
+      const senderId = normalizeOptionalString(params.command.senderId) ?? "";
+      const boundBy = normalizeOptionalString(activeBinding.metadata?.boundBy) ?? "";
+      if (boundBy && boundBy !== "system" && senderId && senderId !== boundBy) {
+        return sessionCommandReply(
+          action === SESSION_ACTION_UNBIND
+            ? `Only ${boundBy} can unlink this chat from its session.`
+            : `Only ${boundBy} can change when this chat unlinks from its session.`,
+        );
+      }
+      if (action === SESSION_ACTION_UNBIND) {
+        const removed = await sessionBindingService.unbind({
+          bindingId: activeBinding.bindingId,
+          scope: activeBinding.conversation,
+          reason: "manual",
+        });
+        return sessionCommandReply(
+          removed.length > 0
+            ? "✅ Conversation unbound."
+            : "OpenClaw couldn’t confirm that this chat is unlinked from its session.",
+        );
+      }
+    }
+
+    const isIdle = action === SESSION_ACTION_IDLE;
+    const settingLabel = isIdle ? "Idle timeout" : "Max age";
+    const expiryDescription = isIdle ? "next auto-unbind" : "hard auto-unbind";
+
+    if (!durationArgRaw) {
+      const durationMs = resolveNonNegativeIntegerOption(
+        isIdle ? activeBinding.metadata?.idleTimeoutMs : activeBinding.metadata?.maxAgeMs,
+        isIdle ? 24 * 60 * 60 * 1000 : 0,
+      );
+      const expiresAt = resolveExpiresAtMsFromDurationMs(durationMs, {
+        nowMs: isIdle ? resolveSessionBindingLastActivityAt(activeBinding) : activeBinding.boundAt,
+      });
+      if (expiresAt !== undefined && expiresAt > Date.now()) {
+        return sessionCommandReply(
+          `ℹ️ ${settingLabel} active (${formatThreadBindingDurationLabel(durationMs)}, ${expiryDescription} at ${formatSessionExpiry(expiresAt)}).`,
+        );
+      }
+      return sessionCommandReply(
+        `ℹ️ ${settingLabel} is currently disabled for this bound session.`,
+      );
+    }
+
+    let durationMs: number;
+    try {
+      durationMs = parseSessionDurationMs(durationArgRaw);
+    } catch {
+      return sessionCommandReply(SESSION_COMMAND_USAGE);
+    }
+
+    const updatedBindings =
+      action === SESSION_ACTION_IDLE
+        ? await setChannelConversationBindingIdleTimeoutBySessionKeyAsync({
+            channelId: bindingContext.channel,
+            targetSessionKey: activeBinding.targetSessionKey,
+            accountId: bindingContext.accountId,
             idleTimeoutMs: durationMs,
           })
-        : setThreadBindingMaxAgeBySessionKey({
-            targetSessionKey: discordBinding!.targetSessionKey,
-            accountId,
+        : await setChannelConversationBindingMaxAgeBySessionKeyAsync({
+            channelId: bindingContext.channel,
+            targetSessionKey: activeBinding.targetSessionKey,
+            accountId: bindingContext.accountId,
             maxAgeMs: durationMs,
           });
+    if (updatedBindings.length === 0) {
+      return sessionCommandReply(
+        `⚠️ Failed to update ${settingLabel.toLowerCase()} for the current binding.`,
+      );
     }
-    return action === SESSION_ACTION_IDLE
-      ? setTelegramThreadBindingIdleTimeoutBySessionKey({
-          targetSessionKey: telegramBinding!.targetSessionKey,
-          accountId,
-          idleTimeoutMs: durationMs,
-        })
-      : setTelegramThreadBindingMaxAgeBySessionKey({
-          targetSessionKey: telegramBinding!.targetSessionKey,
-          accountId,
-          maxAgeMs: durationMs,
-        });
-  })();
-  if (updatedBindings.length === 0) {
-    return {
-      shouldContinue: false,
-      reply: {
-        text:
-          action === SESSION_ACTION_IDLE
-            ? "⚠️ Failed to update idle timeout for the current binding."
-            : "⚠️ Failed to update max age for the current binding.",
-      },
-    };
-  }
 
-  if (durationMs <= 0) {
-    return {
-      shouldContinue: false,
-      reply: {
-        text:
-          action === SESSION_ACTION_IDLE
-            ? `✅ Idle timeout disabled for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"}.`
-            : `✅ Max age disabled for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"}.`,
-      },
-    };
-  }
+    if (durationMs <= 0) {
+      return sessionCommandReply(
+        `✅ ${settingLabel} disabled for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"}.`,
+      );
+    }
 
-  const nextExpiry = resolveUpdatedBindingExpiry({
-    action,
-    bindings: updatedBindings,
-  });
-  const expiryLabel =
-    typeof nextExpiry === "number" && Number.isFinite(nextExpiry)
-      ? formatSessionExpiry(nextExpiry)
-      : "n/a";
+    const expiries = updatedBindings.flatMap((binding) => {
+      const expiresAt = resolveExpiresAtMsFromDurationMs(
+        (isIdle ? binding.idleTimeoutMs : binding.maxAgeMs) ?? 0,
+        { nowMs: isIdle ? Math.max(binding.lastActivityAt, binding.boundAt) : binding.boundAt },
+      );
+      return expiresAt === undefined ? [] : [expiresAt];
+    });
+    const expiryLabel = formatSessionExpiry(Math.min(...expiries));
 
-  return {
-    shouldContinue: false,
-    reply: {
-      text:
-        action === SESSION_ACTION_IDLE
-          ? `✅ Idle timeout set to ${formatThreadBindingDurationLabel(durationMs)} for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"} (next auto-unfocus at ${expiryLabel}).`
-          : `✅ Max age set to ${formatThreadBindingDurationLabel(durationMs)} for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"} (hard auto-unfocus at ${expiryLabel}).`,
-    },
-  };
-};
-export const handleRestartCommand: CommandHandler = async (params, allowTextCommands) => {
-  if (!allowTextCommands) {
-    return null;
-  }
-  if (params.command.commandBodyNormalized !== "/restart") {
-    return null;
-  }
-  if (!params.command.isAuthorizedSender) {
-    logVerbose(
-      `Ignoring /restart from unauthorized sender: ${params.command.senderId || "<unknown>"}`,
+    return sessionCommandReply(
+      `✅ ${settingLabel} set to ${formatThreadBindingDurationLabel(durationMs)} for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"} (${expiryDescription} at ${expiryLabel}).`,
     );
-    return { shouldContinue: false };
-  }
-  if (!isRestartEnabled(params.cfg)) {
-    return {
-      shouldContinue: false,
-      reply: {
-        text: "⚠️ /restart is disabled (commands.restart=false).",
-      },
+  },
+);
+export const handleRestartCommand: CommandHandler = defineGatewayControlCommand(
+  "/restart",
+  async (params) => {
+    const sentinelPayload = await buildRestartCommandSentinel(params);
+    let sentinelRevision: number | undefined;
+    const prepareSentinel = async () => {
+      if (sentinelPayload) {
+        sentinelRevision = (await writeRestartSentinel(sentinelPayload)).revision;
+      }
     };
-  }
-  const hasSigusr1Listener = process.listenerCount("SIGUSR1") > 0;
-  if (hasSigusr1Listener) {
-    scheduleGatewaySigusr1Restart({ reason: "/restart" });
-    return {
-      shouldContinue: false,
-      reply: {
-        text: "⚙️ Restarting OpenClaw in-process (SIGUSR1); back in a few seconds.",
-      },
+    const clearSentinel = async () => {
+      if (sentinelRevision !== undefined) {
+        await clearRestartSentinelIfRevision(sentinelRevision);
+      }
     };
-  }
-  const restartMethod = triggerOpenClawRestart();
-  if (!restartMethod.ok) {
-    const detail = restartMethod.detail ? ` Details: ${restartMethod.detail}` : "";
-    return {
-      shouldContinue: false,
-      reply: {
-        text: `⚠️ Restart failed (${restartMethod.method}).${detail}`,
-      },
-    };
-  }
-  return {
-    shouldContinue: false,
-    reply: {
-      text: `⚙️ Restarting OpenClaw via ${restartMethod.method}; give me a few seconds to come back online.`,
-    },
-  };
-};
+    if (process.listenerCount("SIGUSR2") > 0) {
+      scheduleGatewayRestart({
+        reason: "/restart",
+        // The routed restart acknowledgement and scheduler must own the same
+        // pending session key to avoid cross-session overwrite.
+        sessionKey: sentinelPayload?.sessionKey,
+        emitHooks: {
+          beforeEmit: prepareSentinel,
+          afterEmitRejected: clearSentinel,
+        },
+      });
+      return sessionCommandReply(
+        "⚙️ Restarting OpenClaw in-process (SIGUSR2); back in a few seconds.",
+      );
+    }
+    try {
+      await prepareSentinel();
+    } catch (err) {
+      logVerbose(`failed to write /restart sentinel: ${String(err)}`);
+      return sessionCommandReply(
+        "⚠️ Restart failed: could not persist the post-restart acknowledgement.",
+      );
+    }
+    const nonOwner = rejectNonOwnerCommand(params, "/restart");
+    if (nonOwner) {
+      await clearSentinel();
+      return nonOwner;
+    }
+    const restartMethod = triggerOpenClawRestart();
+    if (!restartMethod.ok) {
+      await clearSentinel();
+      const detail = restartMethod.detail ? ` Details: ${restartMethod.detail}` : "";
+      return sessionCommandReply(`⚠️ Restart failed (${restartMethod.method}).${detail}`);
+    }
+    return sessionCommandReply(
+      `⚙️ Restarting OpenClaw via ${restartMethod.method}; give me a few seconds to come back online.`,
+    );
+  },
+);
 
-export { handleAbortTrigger, handleStopCommand };
+export { handleStopCommand };

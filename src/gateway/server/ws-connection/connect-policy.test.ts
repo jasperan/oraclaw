@@ -1,191 +1,178 @@
+// WebSocket connect-policy tests cover Control UI pairing, trusted proxy auth, and device identity policy.
 import { describe, expect, test } from "vitest";
 import {
   evaluateMissingDeviceIdentity,
   isTrustedProxyControlUiOperatorAuth,
-  resolveControlUiAuthPolicy,
+  shouldClearUnboundScopesForMissingDeviceIdentity,
   shouldSkipControlUiPairing,
 } from "./connect-policy.js";
 
+type SkipPairingInput = Parameters<typeof shouldSkipControlUiPairing>[0];
+type DeviceRaw = NonNullable<SkipPairingInput["device"]>;
+type MissingDeviceIdentityInput = Parameters<typeof evaluateMissingDeviceIdentity>[0];
+type MissingDeviceDecisionKind = ReturnType<typeof evaluateMissingDeviceIdentity>["kind"];
+type ClearUnboundScopesInput = Parameters<
+  typeof shouldClearUnboundScopesForMissingDeviceIdentity
+>[0];
+
+function deviceRaw(id: string): DeviceRaw {
+  return {
+    id,
+    publicKey: "pk",
+    signature: "sig",
+    signedAt: Date.now(),
+    nonce: `${id}-nonce`,
+  };
+}
+
+function expectMissingDeviceDecision(
+  overrides: Partial<MissingDeviceIdentityInput>,
+  expected: MissingDeviceDecisionKind,
+) {
+  const params: MissingDeviceIdentityInput = {
+    hasDeviceIdentity: false,
+    role: "operator",
+    isControlUi: false,
+    trustedProxyAuthOk: false,
+    sharedAuthOk: true,
+    authOk: true,
+    hasSharedAuth: true,
+    ...overrides,
+  };
+  expect(evaluateMissingDeviceIdentity(params).kind).toBe(expected);
+}
+
+function expectSkipPairing(
+  overrides: Partial<SkipPairingInput>,
+  expected: ReturnType<typeof shouldSkipControlUiPairing>,
+) {
+  expect(
+    shouldSkipControlUiPairing({
+      isControlUi: false,
+      device: null,
+      role: "operator",
+      ...overrides,
+    }),
+  ).toBe(expected);
+}
+
+function expectClearsUnboundScopes(overrides: Partial<ClearUnboundScopesInput>, expected: boolean) {
+  const params: ClearUnboundScopesInput = {
+    decision: { kind: "allow" },
+    authMethod: "token",
+    ...overrides,
+  };
+  expect(shouldClearUnboundScopesForMissingDeviceIdentity(params)).toBe(expected);
+}
+
 describe("ws connect policy", () => {
-  test("resolves control-ui auth policy", () => {
-    const bypass = resolveControlUiAuthPolicy({
-      isControlUi: true,
-      controlUiConfig: { dangerouslyDisableDeviceAuth: true },
-      deviceRaw: {
-        id: "dev-1",
-        publicKey: "pk",
-        signature: "sig",
-        signedAt: Date.now(),
-        nonce: "nonce-1",
-      },
-    });
-    expect(bypass.allowBypass).toBe(true);
-    expect(bypass.device).toBeNull();
-
-    const regular = resolveControlUiAuthPolicy({
-      isControlUi: false,
-      controlUiConfig: { dangerouslyDisableDeviceAuth: true },
-      deviceRaw: {
-        id: "dev-2",
-        publicKey: "pk",
-        signature: "sig",
-        signedAt: Date.now(),
-        nonce: "nonce-2",
-      },
-    });
-    expect(regular.allowBypass).toBe(false);
-    expect(regular.device?.id).toBe("dev-2");
-  });
-
   test("evaluates missing-device decisions", () => {
-    const policy = resolveControlUiAuthPolicy({
-      isControlUi: false,
-      controlUiConfig: undefined,
-      deviceRaw: null,
-    });
+    expectMissingDeviceDecision({ hasDeviceIdentity: true, role: "node" }, "allow");
 
-    expect(
-      evaluateMissingDeviceIdentity({
-        hasDeviceIdentity: true,
-        role: "node",
-        isControlUi: false,
-        controlUiAuthPolicy: policy,
-        trustedProxyAuthOk: false,
-        sharedAuthOk: true,
-        authOk: true,
-        hasSharedAuth: true,
-        isLocalClient: false,
-      }).kind,
-    ).toBe("allow");
+    expectMissingDeviceDecision(
+      { role: "operator", isControlUi: true },
+      "reject-control-ui-insecure-auth",
+    );
 
-    const controlUiStrict = resolveControlUiAuthPolicy({
-      isControlUi: true,
-      controlUiConfig: { allowInsecureAuth: true, dangerouslyDisableDeviceAuth: false },
-      deviceRaw: null,
-    });
-    // Remote Control UI with allowInsecureAuth -> still rejected.
-    expect(
-      evaluateMissingDeviceIdentity({
-        hasDeviceIdentity: false,
-        role: "operator",
-        isControlUi: true,
-        controlUiAuthPolicy: controlUiStrict,
-        trustedProxyAuthOk: false,
-        sharedAuthOk: true,
-        authOk: true,
-        hasSharedAuth: true,
-        isLocalClient: false,
-      }).kind,
-    ).toBe("reject-control-ui-insecure-auth");
+    expectMissingDeviceDecision({}, "allow");
 
-    // Local Control UI with allowInsecureAuth -> allowed.
-    expect(
-      evaluateMissingDeviceIdentity({
-        hasDeviceIdentity: false,
-        role: "operator",
-        isControlUi: true,
-        controlUiAuthPolicy: controlUiStrict,
-        trustedProxyAuthOk: false,
-        sharedAuthOk: true,
-        authOk: true,
-        hasSharedAuth: true,
-        isLocalClient: true,
-      }).kind,
-    ).toBe("allow");
-
-    // Control UI without allowInsecureAuth, even on localhost -> rejected.
-    const controlUiNoInsecure = resolveControlUiAuthPolicy({
-      isControlUi: true,
-      controlUiConfig: { dangerouslyDisableDeviceAuth: false },
-      deviceRaw: null,
-    });
-    expect(
-      evaluateMissingDeviceIdentity({
-        hasDeviceIdentity: false,
-        role: "operator",
-        isControlUi: true,
-        controlUiAuthPolicy: controlUiNoInsecure,
-        trustedProxyAuthOk: false,
-        sharedAuthOk: true,
-        authOk: true,
-        hasSharedAuth: true,
-        isLocalClient: true,
-      }).kind,
-    ).toBe("reject-control-ui-insecure-auth");
-
-    expect(
-      evaluateMissingDeviceIdentity({
-        hasDeviceIdentity: false,
-        role: "operator",
-        isControlUi: false,
-        controlUiAuthPolicy: policy,
-        trustedProxyAuthOk: false,
-        sharedAuthOk: true,
-        authOk: true,
-        hasSharedAuth: true,
-        isLocalClient: false,
-      }).kind,
-    ).toBe("allow");
-
-    expect(
-      evaluateMissingDeviceIdentity({
-        hasDeviceIdentity: false,
-        role: "operator",
-        isControlUi: false,
-        controlUiAuthPolicy: policy,
-        trustedProxyAuthOk: false,
+    expectMissingDeviceDecision(
+      {
+        localBackendSelfPairingOk: true,
         sharedAuthOk: false,
-        authOk: false,
-        hasSharedAuth: true,
-        isLocalClient: false,
-      }).kind,
-    ).toBe("reject-unauthorized");
+        hasSharedAuth: false,
+      },
+      "allow",
+    );
 
-    expect(
-      evaluateMissingDeviceIdentity({
-        hasDeviceIdentity: false,
+    expectMissingDeviceDecision(
+      {
         role: "node",
-        isControlUi: false,
-        controlUiAuthPolicy: policy,
-        trustedProxyAuthOk: false,
-        sharedAuthOk: true,
-        authOk: true,
-        hasSharedAuth: true,
-        isLocalClient: false,
-      }).kind,
-    ).toBe("reject-device-required");
+        localBackendSelfPairingOk: true,
+        sharedAuthOk: false,
+        hasSharedAuth: false,
+      },
+      "reject-device-required",
+    );
+
+    expectMissingDeviceDecision(
+      { sharedAuthOk: false, authOk: false, hasSharedAuth: true },
+      "reject-unauthorized",
+    );
+
+    expectMissingDeviceDecision({ role: "node" }, "reject-device-required");
 
     // Trusted-proxy authenticated Control UI should bypass device-identity gating.
-    expect(
-      evaluateMissingDeviceIdentity({
-        hasDeviceIdentity: false,
+    expectMissingDeviceDecision(
+      {
         role: "operator",
         isControlUi: true,
-        controlUiAuthPolicy: controlUiNoInsecure,
         trustedProxyAuthOk: true,
         sharedAuthOk: false,
-        authOk: true,
         hasSharedAuth: false,
-        isLocalClient: false,
-      }).kind,
-    ).toBe("allow");
+      },
+      "allow",
+    );
+
+    expectMissingDeviceDecision(
+      {
+        role: "operator",
+        isControlUi: true,
+        sharedAuthOk: false,
+        authOk: false,
+        hasSharedAuth: false,
+      },
+      "reject-control-ui-insecure-auth",
+    );
+
+    expectMissingDeviceDecision(
+      {
+        role: "node",
+        isControlUi: true,
+        sharedAuthOk: false,
+        authOk: false,
+        hasSharedAuth: false,
+      },
+      "reject-control-ui-insecure-auth",
+    );
   });
 
-  test("pairing bypass requires control-ui bypass + shared auth (or trusted-proxy auth)", () => {
-    const bypass = resolveControlUiAuthPolicy({
-      isControlUi: true,
-      controlUiConfig: { dangerouslyDisableDeviceAuth: true },
-      deviceRaw: null,
-    });
-    const strict = resolveControlUiAuthPolicy({
-      isControlUi: true,
-      controlUiConfig: undefined,
-      deviceRaw: null,
-    });
-    expect(shouldSkipControlUiPairing(bypass, true, false)).toBe(true);
-    expect(shouldSkipControlUiPairing(bypass, false, false)).toBe(false);
-    expect(shouldSkipControlUiPairing(strict, true, false)).toBe(false);
-    expect(shouldSkipControlUiPairing(strict, false, true)).toBe(true);
+  test("auth.mode=none skips pairing for operator control-ui only", () => {
+    // Control UI + operator + auth.mode=none: skip pairing
+    expectSkipPairing({ isControlUi: true, role: "operator", authMode: "none" }, "auth-none");
+    // Control UI + node role + auth.mode=none: still require pairing
+    expectSkipPairing({ isControlUi: true, role: "node", authMode: "none" }, null);
+    // Non-Control-UI + operator + auth.mode=none: still require pairing
+    expectSkipPairing({ role: "operator", authMode: "none" }, null);
+    // Control UI + operator + auth.mode=shared-key: no change
+    expectSkipPairing({ isControlUi: true, role: "operator", authMode: "shared-key" }, null);
+    // Control UI + operator + no authMode: no change
+    expectSkipPairing({ isControlUi: true, role: "operator" }, null);
+  });
+
+  test("tailscale auth skips pairing only for operator control-ui with device identity", () => {
+    const device = deviceRaw("dev-1");
+
+    expectSkipPairing(
+      { isControlUi: true, device, role: "operator", authMode: "token", authMethod: "tailscale" },
+      "tailscale-device",
+    );
+    expectSkipPairing(
+      { isControlUi: true, role: "operator", authMode: "token", authMethod: "tailscale" },
+      null,
+    );
+    expectSkipPairing(
+      { isControlUi: true, device, role: "node", authMode: "token", authMethod: "tailscale" },
+      null,
+    );
+    expectSkipPairing(
+      { device, role: "operator", authMode: "token", authMethod: "tailscale" },
+      null,
+    );
+    expectSkipPairing(
+      { isControlUi: true, device, role: "operator", authMode: "token", authMethod: "token" },
+      null,
+    );
   });
 
   test("trusted-proxy control-ui bypass only applies to operator + trusted-proxy auth", () => {
@@ -237,5 +224,16 @@ describe("ws connect policy", () => {
         }),
       ).toBe(tc.expected);
     }
+  });
+
+  test("clears unbound scopes for device-less shared auth outside explicit preservation cases", () => {
+    expectClearsUnboundScopes({}, true);
+    expectClearsUnboundScopes({ authMethod: "password" }, true);
+    expectClearsUnboundScopes({ authMethod: "trusted-proxy" }, true);
+    expectClearsUnboundScopes({ authMethod: undefined }, false);
+    expectClearsUnboundScopes(
+      { decision: { kind: "reject-device-required" }, authMethod: undefined },
+      true,
+    );
   });
 });

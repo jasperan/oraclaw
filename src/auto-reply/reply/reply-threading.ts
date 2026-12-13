@@ -1,9 +1,60 @@
-import { getChannelDock } from "../../channels/dock.js";
-import { normalizeChannelId } from "../../channels/plugins/index.js";
-import type { OpenClawConfig } from "../../config/config.js";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { normalizeChatType } from "../../channels/chat-type.js";
+import { getChannelPlugin } from "../../channels/plugins/index.js";
+import { normalizeAnyChannelId } from "../../channels/registry.js";
+import { getLoadedChannelThreadingAdapter } from "../../channels/thread-addressing.js";
 import type { ReplyToMode } from "../../config/types.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "../../routing/account-id.js";
+import { resolveChannelAccountEntry } from "../../routing/account-lookup.js";
+import {
+  copyReplyPayloadMetadata,
+  isReplyPayloadStatusNotice,
+  setReplyPayloadMetadata,
+  type ReplyDeliveryContext,
+} from "../reply-payload.js";
 import type { OriginatingChannelType } from "../templating.js";
-import type { ReplyPayload } from "../types.js";
+import type { ReplyPayload, ReplyThreadingPolicy } from "../types.js";
+import { isSingleUseReplyToMode } from "./reply-reference.js";
+
+type ReplyToModeChannelConfig = {
+  replyToMode?: ReplyToMode;
+  replyToModeByChatType?: Partial<Record<"direct" | "group" | "channel", ReplyToMode>>;
+  accounts?: Record<string, ReplyToModeChannelConfig | undefined>;
+};
+
+function resolveConfiguredReplyToMode(
+  cfg: OpenClawConfig,
+  provider?: string,
+  chatType?: string | null,
+  accountId?: string,
+): ReplyToMode {
+  if (!provider) {
+    return "all";
+  }
+  const channelConfig = (cfg.channels as Record<string, ReplyToModeChannelConfig> | undefined)?.[
+    provider
+  ];
+  const accountConfig = accountId
+    ? resolveChannelAccountEntry(
+        channelConfig?.accounts,
+        normalizeAccountId(accountId),
+        provider,
+        normalizeAccountId,
+      )
+    : undefined;
+  if (chatType === "direct" || chatType === "group" || chatType === "channel") {
+    // Exhaust account policy before channel defaults so a routed account cannot silently inherit.
+    return (
+      accountConfig?.replyToModeByChatType?.[chatType] ??
+      accountConfig?.replyToMode ??
+      channelConfig?.replyToModeByChatType?.[chatType] ??
+      channelConfig?.replyToMode ??
+      "all"
+    );
+  }
+  return accountConfig?.replyToMode ?? channelConfig?.replyToMode ?? "all";
+}
 
 export function resolveReplyToMode(
   cfg: OpenClawConfig,
@@ -11,42 +62,61 @@ export function resolveReplyToMode(
   accountId?: string | null,
   chatType?: string | null,
 ): ReplyToMode {
-  const provider = normalizeChannelId(channel);
-  if (!provider) {
-    return "all";
-  }
-  const resolved = getChannelDock(provider)?.threading?.resolveReplyToMode?.({
-    cfg,
-    accountId,
-    chatType,
-  });
-  return resolved ?? "all";
+  const normalizedAccountId = normalizeOptionalLowercaseString(accountId);
+  const provider = normalizeAnyChannelId(channel) ?? normalizeOptionalLowercaseString(channel);
+  const threading =
+    normalizedAccountId && provider ? getChannelPlugin(provider)?.threading : undefined;
+  return (
+    threading?.resolveReplyToMode?.({ cfg, accountId: normalizedAccountId, chatType }) ??
+    resolveConfiguredReplyToMode(cfg, provider, chatType, normalizedAccountId)
+  );
 }
 
-export function createReplyToModeFilter(
-  mode: ReplyToMode,
-  opts: { allowExplicitReplyTagsWhenOff?: boolean } = {},
-) {
-  let hasThreaded = false;
-  return (payload: ReplyPayload): ReplyPayload => {
-    if (!payload.replyToId) {
-      return payload;
-    }
-    if (mode === "off") {
-      const isExplicit = Boolean(payload.replyToTag) || Boolean(payload.replyToCurrent);
-      if (opts.allowExplicitReplyTagsWhenOff && isExplicit) {
-        return payload;
-      }
-      return { ...payload, replyToId: undefined };
-    }
-    if (mode === "all") {
-      return payload;
-    }
-    if (hasThreaded) {
-      return { ...payload, replyToId: undefined };
-    }
-    hasThreaded = true;
-    return payload;
+/** Resolve the account that routed reply delivery will use when none is explicit. */
+export function resolveReplyDeliveryAccountId(
+  cfg: OpenClawConfig,
+  channel?: OriginatingChannelType,
+  accountId?: string | null,
+): string | undefined {
+  const explicitAccountId = normalizeOptionalLowercaseString(accountId);
+  if (explicitAccountId) {
+    return explicitAccountId;
+  }
+  const provider = normalizeAnyChannelId(channel) ?? normalizeOptionalLowercaseString(channel);
+  if (!provider) {
+    return undefined;
+  }
+  const plugin = getChannelPlugin(provider);
+  if (!plugin) {
+    return undefined;
+  }
+  const configuredDefault = normalizeOptionalLowercaseString(plugin.config.defaultAccountId?.(cfg));
+  if (configuredDefault) {
+    return configuredDefault;
+  }
+  const channelConfiguredDefault = normalizeOptionalLowercaseString(
+    (cfg.channels as Record<string, { defaultAccount?: string | null } | undefined> | undefined)?.[
+      provider
+    ]?.defaultAccount,
+  );
+  if (channelConfiguredDefault) {
+    return channelConfiguredDefault;
+  }
+  const listedDefault = plugin.config
+    .listAccountIds(cfg)
+    .map((listedAccountId) => normalizeOptionalLowercaseString(listedAccountId))
+    .find((listedAccountId): listedAccountId is string => Boolean(listedAccountId));
+  return listedDefault ?? DEFAULT_ACCOUNT_ID;
+}
+
+export function createReplyDeliveryContext(
+  replyToMode: ReplyToMode,
+  chatType?: string | null,
+): ReplyDeliveryContext {
+  const normalizedChatType = normalizeChatType(chatType ?? undefined);
+  return {
+    ...(normalizedChatType ? { chatType: normalizedChatType } : {}),
+    replyToMode,
   };
 }
 
@@ -54,16 +124,75 @@ export function createReplyToModeFilterForChannel(
   mode: ReplyToMode,
   channel?: OriginatingChannelType,
 ) {
-  const provider = normalizeChannelId(channel);
-  const normalized = typeof channel === "string" ? channel.trim().toLowerCase() : undefined;
-  const isWebchat = normalized === "webchat";
-  // Default: allow explicit reply tags/directives even when replyToMode is "off".
-  // Unknown channels fail closed; internal webchat stays allowed.
-  const dock = provider ? getChannelDock(provider) : undefined;
-  const allowExplicitReplyTagsWhenOff = provider
-    ? (dock?.threading?.allowExplicitReplyTagsWhenOff ?? dock?.threading?.allowTagsWhenOff ?? true)
-    : isWebchat;
-  return createReplyToModeFilter(mode, {
-    allowExplicitReplyTagsWhenOff,
+  const normalized = normalizeOptionalLowercaseString(channel);
+  const adapter = getLoadedChannelThreadingAdapter(normalized);
+  // Named channels allow explicit tags even when their plugin is not loaded.
+  const allowExplicitReplyTagsWhenOff =
+    adapter?.allowExplicitReplyTagsWhenOff ?? adapter?.allowTagsWhenOff ?? Boolean(normalized);
+  let hasThreaded = false;
+  const apply = (payload: ReplyPayload, preview = false): ReplyPayload => {
+    const isStatusNotice = isReplyPayloadStatusNotice(payload);
+    if (!payload.replyToId) {
+      return payload;
+    }
+    if (mode === "off") {
+      const isExplicit = Boolean(payload.replyToTag) || Boolean(payload.replyToCurrent);
+      // Explicit tags cannot override off-mode for transient status notices.
+      if (allowExplicitReplyTagsWhenOff && isExplicit && !isStatusNotice) {
+        return payload;
+      }
+      return copyReplyPayloadMetadata(payload, {
+        ...payload,
+        replyToId: undefined,
+        replyToCurrent: payload.replyToCurrent === true ? false : payload.replyToCurrent,
+      });
+    }
+    if (mode === "all") {
+      return payload;
+    }
+    // Status notices keep their target without consuming the first-reply slot.
+    if (isSingleUseReplyToMode(mode) && !isStatusNotice) {
+      if (hasThreaded) {
+        return setReplyPayloadMetadata(
+          copyReplyPayloadMetadata(payload, {
+            ...payload,
+            replyToId: undefined,
+            replyToCurrent: false,
+            replyToTag: false,
+          }),
+          { replyTargetSuppressed: true },
+        );
+      }
+      if (!preview) {
+        hasThreaded = true;
+      }
+    }
+    return payload;
+  };
+  // Dedupe must inspect the actual transport route without spending a first-reply slot.
+  return Object.assign((payload: ReplyPayload) => apply(payload), {
+    preview: (payload: ReplyPayload) => apply(payload, true),
   });
+}
+
+export function resolveImplicitCurrentMessageReplyAllowance(
+  mode: ReplyToMode | undefined,
+  policy?: ReplyThreadingPolicy,
+): boolean {
+  const implicitCurrentMessage = policy?.implicitCurrentMessage ?? "default";
+  return (
+    implicitCurrentMessage === "allow" || (implicitCurrentMessage !== "deny" && mode !== "batched")
+  );
+}
+
+export function resolveBatchedReplyThreadingPolicy(
+  mode: ReplyToMode,
+  isBatched: boolean,
+): ReplyThreadingPolicy | undefined {
+  if (mode !== "batched") {
+    return undefined;
+  }
+  return {
+    implicitCurrentMessage: isBatched ? "allow" : "deny",
+  };
 }

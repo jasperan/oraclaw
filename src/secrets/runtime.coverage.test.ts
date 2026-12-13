@@ -1,179 +1,131 @@
-import { afterEach, describe, expect, it } from "vitest";
-import type { AuthProfileStore } from "../agents/auth-profiles.js";
+/** Remaining credential paths not covered by the dedicated runtime owner suites. */
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
+import { loadBundledPluginFacade } from "../test-utils/bundled-plugin-public-surface.js";
 import { getPath, setPathCreateStrict } from "./path-utils.js";
-import { clearSecretsRuntimeSnapshot, prepareSecretsRuntimeSnapshot } from "./runtime.js";
-import { listSecretTargetRegistryEntries } from "./target-registry.js";
+import { resolveSecretRefValues } from "./resolve.js";
 
-type SecretRegistryEntry = ReturnType<typeof listSecretTargetRegistryEntries>[number];
+const contracts = vi.hoisted(() => new Map<string, object>());
+// mock-isolation: no installed-plugin records, so host install state cannot change web-provider risk.
+vi.mock("../plugins/installed-plugin-index-records.js", () => ({
+  loadInstalledPluginIndexInstallRecords: () => ({}),
+}));
+// mock-isolation: collector fixtures use explicit channel contracts without loading plugin runtimes.
+vi.mock("./channel-contract-api.js", () => ({
+  loadChannelSecretContractApi: ({ channelId }: { channelId: string }) => contracts.get(channelId),
+}));
 
-function toConcretePathSegments(pathPattern: string): string[] {
-  const segments = pathPattern.split(".").filter(Boolean);
-  const out: string[] = [];
-  for (const segment of segments) {
-    if (segment === "*") {
-      out.push("sample");
-      continue;
-    }
-    if (segment.endsWith("[]")) {
-      out.push(segment.slice(0, -2), "0");
-      continue;
-    }
-    out.push(segment);
-  }
-  return out;
-}
-
-function buildConfigForOpenClawTarget(entry: SecretRegistryEntry, envId: string): OpenClawConfig {
-  const config = {} as OpenClawConfig;
-  const refTargetPath =
-    entry.secretShape === "sibling_ref" && entry.refPathPattern // pragma: allowlist secret
-      ? entry.refPathPattern
-      : entry.pathPattern;
-  setPathCreateStrict(config, toConcretePathSegments(refTargetPath), {
-    source: "env",
-    provider: "default",
-    id: envId,
-  });
-  if (entry.id === "gateway.auth.password") {
-    setPathCreateStrict(config, ["gateway", "auth", "mode"], "password");
-  }
-  if (entry.id === "gateway.remote.token" || entry.id === "gateway.remote.password") {
-    setPathCreateStrict(config, ["gateway", "mode"], "remote");
-    setPathCreateStrict(config, ["gateway", "remote", "url"], "wss://gateway.example");
-  }
-  if (entry.id === "channels.telegram.webhookSecret") {
-    setPathCreateStrict(config, ["channels", "telegram", "webhookUrl"], "https://example.com/hook");
-  }
-  if (entry.id === "channels.telegram.accounts.*.webhookSecret") {
-    setPathCreateStrict(
-      config,
-      ["channels", "telegram", "accounts", "sample", "webhookUrl"],
-      "https://example.com/hook",
-    );
-  }
-  if (entry.id === "channels.slack.signingSecret") {
-    setPathCreateStrict(config, ["channels", "slack", "mode"], "http");
-  }
-  if (entry.id === "channels.slack.accounts.*.signingSecret") {
-    setPathCreateStrict(config, ["channels", "slack", "accounts", "sample", "mode"], "http");
-  }
-  if (entry.id === "channels.zalo.webhookSecret") {
-    setPathCreateStrict(config, ["channels", "zalo", "webhookUrl"], "https://example.com/hook");
-  }
-  if (entry.id === "channels.zalo.accounts.*.webhookSecret") {
-    setPathCreateStrict(
-      config,
-      ["channels", "zalo", "accounts", "sample", "webhookUrl"],
-      "https://example.com/hook",
-    );
-  }
-  if (entry.id === "channels.feishu.verificationToken") {
-    setPathCreateStrict(config, ["channels", "feishu", "connectionMode"], "webhook");
-  }
-  if (entry.id === "channels.feishu.accounts.*.verificationToken") {
-    setPathCreateStrict(
-      config,
-      ["channels", "feishu", "accounts", "sample", "connectionMode"],
-      "webhook",
-    );
-  }
-  if (entry.id === "tools.web.search.gemini.apiKey") {
-    setPathCreateStrict(config, ["tools", "web", "search", "provider"], "gemini");
-  }
-  if (entry.id === "tools.web.search.grok.apiKey") {
-    setPathCreateStrict(config, ["tools", "web", "search", "provider"], "grok");
-  }
-  if (entry.id === "tools.web.search.kimi.apiKey") {
-    setPathCreateStrict(config, ["tools", "web", "search", "provider"], "kimi");
-  }
-  if (entry.id === "tools.web.search.perplexity.apiKey") {
-    setPathCreateStrict(config, ["tools", "web", "search", "provider"], "perplexity");
-  }
-  return config;
-}
-
-function buildAuthStoreForTarget(entry: SecretRegistryEntry, envId: string): AuthProfileStore {
-  if (entry.authProfileType === "token") {
-    return {
-      version: 1 as const,
-      profiles: {
-        sample: {
-          type: "token" as const,
-          provider: "sample-provider",
-          token: "legacy-token",
-          tokenRef: {
-            source: "env" as const,
-            provider: "default",
-            id: envId,
-          },
-        },
-      },
-    };
-  }
-  return {
-    version: 1 as const,
-    profiles: {
-      sample: {
-        type: "api_key" as const,
-        provider: "sample-provider",
-        key: "legacy-key",
-        keyRef: {
-          source: "env" as const,
-          provider: "default",
-          id: envId,
-        },
-      },
-    },
-  };
-}
-
-describe("secrets runtime target coverage", () => {
-  afterEach(() => {
-    clearSecretsRuntimeSnapshot();
-  });
-
-  it("handles every openclaw.json registry target when configured as active", async () => {
-    const entries = listSecretTargetRegistryEntries().filter(
-      (entry) => entry.configFile === "openclaw.json",
-    );
-    for (const [index, entry] of entries.entries()) {
-      const envId = `OPENCLAW_SECRET_TARGET_${index}`;
-      const expectedValue = `resolved-${entry.id}`;
-      const snapshot = await prepareSecretsRuntimeSnapshot({
-        config: buildConfigForOpenClawTarget(entry, envId),
-        env: { [envId]: expectedValue },
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => ({ version: 1, profiles: {} }),
-      });
-      const resolved = getPath(snapshot.config, toConcretePathSegments(entry.pathPattern));
-      if (entry.expectedResolvedValue === "string") {
-        expect(resolved).toBe(expectedValue);
-      } else {
-        expect(typeof resolved === "string" || (resolved && typeof resolved === "object")).toBe(
-          true,
-        );
-      }
-    }
-  });
-
-  it("handles every auth-profiles registry target", async () => {
-    const entries = listSecretTargetRegistryEntries().filter(
-      (entry) => entry.configFile === "auth-profiles.json",
-    );
-    for (const [index, entry] of entries.entries()) {
-      const envId = `OPENCLAW_AUTH_SECRET_TARGET_${index}`;
-      const expectedValue = `resolved-${entry.id}`;
-      const snapshot = await prepareSecretsRuntimeSnapshot({
-        config: {} as OpenClawConfig,
-        env: { [envId]: expectedValue },
-        agentDirs: ["/tmp/openclaw-agent-main"],
-        loadAuthStore: () => buildAuthStoreForTarget(entry, envId),
-      });
-      const store = snapshot.authStores[0]?.store;
-      expect(store).toBeDefined();
-      const resolved = getPath(store, toConcretePathSegments(entry.pathPattern));
-      expect(resolved).toBe(expectedValue);
-    }
-  });
+let applyResolvedAssignments: typeof import("./runtime-shared.js").applyResolvedAssignments;
+let collectConfigAssignments: typeof import("./runtime-config-collectors.js").collectConfigAssignments;
+let createResolverContext: typeof import("./runtime-shared.js").createResolverContext;
+const savedEnv = (
+  [
+    ["OPENCLAW_BUNDLED_PLUGINS_DIR", "extensions"],
+    ["OPENCLAW_TEST_TRUST_BUNDLED_PLUGINS_DIR", "1"],
+  ] as const
+).map(([key, fallback]) => {
+  const previous = process.env[key];
+  process.env[key] ??= fallback;
+  return { key, previous };
 });
+afterAll(() => {
+  for (const { key, previous } of savedEnv) {
+    if (previous === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = previous;
+    }
+  }
+});
+beforeAll(async () => {
+  await Promise.all([
+    import("./runtime-shared.js").then((runtime) => {
+      ({ applyResolvedAssignments, createResolverContext } = runtime);
+    }),
+    import("./runtime-config-collectors.js").then((runtime) => {
+      ({ collectConfigAssignments } = runtime);
+    }),
+    loadBundledPluginFacade<object>({
+      pluginId: "mattermost",
+      artifactBasename: "secret-contract-api.js",
+    }).then((contract) => {
+      contracts.set("mattermost", contract);
+    }),
+  ]);
+});
+
+const cases: Array<[string, string[], Record<string, unknown>]> = [
+  [
+    "models.providers.sample.request",
+    [
+      "headers.sample",
+      "tls.ca",
+      "tls.cert",
+      "tls.key",
+      "tls.passphrase",
+      "proxy.tls.ca",
+      "proxy.tls.cert",
+      "proxy.tls.key",
+      "proxy.tls.passphrase",
+    ],
+    {
+      "models.providers.sample.baseUrl": "https://api.example/v1",
+      "models.providers.sample.models": [],
+      "models.providers.sample.request.proxy.mode": "explicit-proxy",
+      "models.providers.sample.request.proxy.url": "http://proxy.example:8080",
+    },
+  ],
+  ["channels.mattermost.accounts.sample", ["botToken"], {}],
+  ["plugins.entries.typesafe.config", ["apiKey"], { "plugins.entries.typesafe.enabled": true }],
+  ["gateway.auth", ["password"], { "gateway.auth.mode": "password" }],
+  [
+    "gateway.remote",
+    ["token"],
+    {
+      "gateway.mode": "remote",
+      "gateway.remote.url": "wss://gateway.example",
+    },
+  ],
+];
+
+test.each(cases)(
+  "materializes %s credentials",
+  async (prefix, fields, setup) => {
+    const config: OpenClawConfig = {};
+    const env: NodeJS.ProcessEnv = { OPENCLAW_STATE_DIR: process.env.OPENCLAW_TEST_HOME };
+    for (const [field, value] of Object.entries(setup)) {
+      setPathCreateStrict(config, field.split("."), value);
+    }
+    for (const [index, field] of fields.entries()) {
+      const id = `CREDENTIAL_${index}`;
+      env[id] = `resolved-${field}`;
+      setPathCreateStrict(config, `${prefix}.${field}`.split("."), {
+        source: "env",
+        provider: "default",
+        id,
+      });
+    }
+    const resolvedConfig = structuredClone(config);
+    const context = createResolverContext({ sourceConfig: config, env });
+    await collectConfigAssignments({
+      config: resolvedConfig,
+      context,
+      loadablePluginOrigins: prefix.startsWith("plugins.")
+        ? new Map([["typesafe", "bundled" as const]])
+        : undefined,
+    });
+    const resolved = await resolveSecretRefValues(
+      context.assignments.map(({ ref }) => ref),
+      {
+        config,
+        env: context.env,
+        cache: context.cache,
+      },
+    );
+    applyResolvedAssignments({ assignments: context.assignments, resolved });
+    for (const field of fields) {
+      expect(getPath(resolvedConfig, `${prefix}.${field}`.split("."))).toBe(`resolved-${field}`);
+    }
+  },
+  240_000,
+);

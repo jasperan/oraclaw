@@ -1,13 +1,28 @@
-import { getChannelPlugin } from "../../channels/plugins/index.js";
-import type { ChannelResolveKind, ChannelResolveResult } from "../../channels/plugins/types.js";
-import { resolveCommandSecretRefsViaGateway } from "../../cli/command-secret-gateway.js";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalLowercaseString,
+} from "@openclaw/normalization-core/string-coerce";
+import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import { resolveConfiguredAgentId } from "../../agents/agent-scope-config.js";
+import type {
+  ChannelResolveKind,
+  ChannelResolveResult,
+} from "../../channels/plugins/types.adapters.js";
+import type { AnyChannelPlugin as ChannelPlugin } from "../../channels/plugins/types.plugin.js";
+import { resolveCommandConfigWithSecrets } from "../../cli/command-config-resolution.js";
+import { formatCliCommand } from "../../cli/command-format.js";
 import { getChannelsCommandSecretTargetIds } from "../../cli/command-secret-targets.js";
-import { loadConfig } from "../../config/config.js";
+import { formatUnsupportedChannelActionMessage } from "../../cli/error-format.js";
+import { throwExpectedCliError } from "../../cli/expected-cli-error.js";
+import { captureRuntimeConfigAsyncReader } from "../../config/config.js";
 import { danger } from "../../globals.js";
 import { resolveMessageChannelSelection } from "../../infra/outbound/channel-selection.js";
-import type { RuntimeEnv } from "../../runtime.js";
+import { groupPluginRecords as groupRecords } from "../../plugins/record-groups.js";
+import { type RuntimeEnv, writeRuntimeJson } from "../../runtime.js";
+import { resolveInstallableChannelPlugin } from "../channel-setup/channel-plugin-resolution.js";
 
-export type ChannelsResolveOptions = {
+type ChannelsResolveOptions = {
+  agent?: string;
   channel?: string;
   account?: string;
   kind?: "auto" | "user" | "group" | "channel";
@@ -15,145 +30,154 @@ export type ChannelsResolveOptions = {
   entries?: string[];
 };
 
-type ResolveResult = {
-  input: string;
-  resolved: boolean;
-  id?: string;
-  name?: string;
-  error?: string;
-  note?: string;
-};
-
-function resolvePreferredKind(
-  kind?: ChannelsResolveOptions["kind"],
-): ChannelResolveKind | undefined {
-  if (!kind || kind === "auto") {
-    return undefined;
-  }
-  if (kind === "user") {
-    return "user";
-  }
-  return "group";
-}
-
-function detectAutoKind(input: string): ChannelResolveKind {
+function detectAutoKindForPlugin(input: string, plugin: ChannelPlugin): ChannelResolveKind {
   const trimmed = input.trim();
-  if (!trimmed) {
-    return "group";
-  }
-  if (trimmed.startsWith("@")) {
-    return "user";
-  }
-  if (/^<@!?/.test(trimmed)) {
-    return "user";
-  }
-  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
-    return "user";
-  }
   if (
-    /^(user|discord|slack|matrix|msteams|teams|zalo|zalouser|googlechat|google-chat|gchat):/i.test(
-      trimmed,
-    )
+    trimmed.startsWith("@") ||
+    /^<@!?/.test(trimmed) ||
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed) ||
+    /^user:/i.test(trimmed)
   ) {
     return "user";
   }
+  try {
+    const chatType = plugin.messaging?.inferTargetChatType?.({ to: trimmed });
+    if (chatType === "direct") {
+      return "user";
+    }
+    if (chatType === "group" || chatType === "channel") {
+      return "group";
+    }
+  } catch {
+    // Some plugins only accept resolved IDs here; names still need directory lookup.
+  }
+  const lowered = normalizeLowercaseStringOrEmpty(trimmed);
+  const prefixes = [plugin.id, ...(plugin.meta?.aliases ?? [])]
+    .map((entry) => normalizeOptionalLowercaseString(entry))
+    .filter((entry): entry is string => Boolean(entry));
+  for (const prefix of prefixes) {
+    if (!lowered.startsWith(`${prefix}:`)) {
+      continue;
+    }
+    const remainder = lowered.slice(prefix.length + 1);
+    if (
+      remainder.startsWith("group:") ||
+      remainder.startsWith("channel:") ||
+      remainder.startsWith("room:") ||
+      remainder.startsWith("conversation:") ||
+      remainder.startsWith("spaces/") ||
+      remainder.startsWith("channels/")
+    ) {
+      return "group";
+    }
+    return "user";
+  }
   return "group";
 }
 
-function formatResolveResult(result: ResolveResult): string {
-  if (!result.resolved || !result.id) {
-    return `${result.input} -> unresolved`;
-  }
-  const name = result.name ? ` (${result.name})` : "";
-  const note = result.note ? ` [${result.note}]` : "";
-  return `${result.input} -> ${result.id}${name}${note}`;
-}
-
 export async function channelsResolveCommand(opts: ChannelsResolveOptions, runtime: RuntimeEnv) {
-  const loadedRaw = loadConfig();
-  const { resolvedConfig: cfg, diagnostics } = await resolveCommandSecretRefsViaGateway({
+  const entries = normalizeStringEntries(opts.entries);
+  if (entries.length === 0) {
+    throwExpectedCliError(
+      `At least one entry is required. Example: ${formatCliCommand("openclaw channels resolve --channel discord <name-or-id>")}.`,
+    );
+  }
+
+  const loadedRaw = await captureRuntimeConfigAsyncReader()();
+  const requestedAgent = opts.agent?.trim();
+  if (opts.agent !== undefined && !requestedAgent) {
+    throwExpectedCliError("--agent must not be blank");
+  }
+  const agentId = requestedAgent ? resolveConfiguredAgentId(loadedRaw, requestedAgent) : undefined;
+  const { effectiveConfig: cfg } = await resolveCommandConfigWithSecrets({
     config: loadedRaw,
     commandName: "channels resolve",
     targetIds: getChannelsCommandSecretTargetIds(),
-    mode: "operational_readonly",
+    agentId,
+    mode: "read_only_operational",
+    runtime,
+    autoEnable: true,
   });
-  for (const entry of diagnostics) {
-    runtime.log(`[secrets] ${entry}`);
-  }
-  const entries = (opts.entries ?? []).map((entry) => entry.trim()).filter(Boolean);
-  if (entries.length === 0) {
-    throw new Error("At least one entry is required.");
-  }
 
-  const selection = await resolveMessageChannelSelection({
-    cfg,
-    channel: opts.channel ?? null,
-  });
-  const plugin = getChannelPlugin(selection.channel);
+  const explicitChannel = opts.channel?.trim();
+  const resolvedExplicit = explicitChannel
+    ? await resolveInstallableChannelPlugin({
+        cfg,
+        runtime,
+        agentId,
+        rawChannel: explicitChannel,
+        allowInstall: false,
+        supports: (plugin) => Boolean(plugin.resolver?.resolveTargets),
+      })
+    : null;
+  if (explicitChannel && resolvedExplicit?.catalogEntry && !resolvedExplicit.plugin) {
+    throwExpectedCliError(
+      `Channel plugin "${resolvedExplicit.catalogEntry.id}" is not installed. Run ${formatCliCommand(`openclaw channels add --channel ${resolvedExplicit.catalogEntry.id}`)} first.`,
+    );
+  }
+  const selection = explicitChannel
+    ? {
+        channel: resolvedExplicit?.channelId,
+        plugin: resolvedExplicit?.plugin,
+      }
+    : await resolveMessageChannelSelection({
+        cfg,
+        channel: opts.channel ?? null,
+        agentId,
+      });
+  const plugin = selection.plugin;
   if (!plugin?.resolver?.resolveTargets) {
-    throw new Error(`Channel ${selection.channel} does not support resolve.`);
+    const channelText = selection.channel ?? explicitChannel ?? "";
+    throw new Error(
+      formatUnsupportedChannelActionMessage({
+        channel: channelText,
+        action: "resolve",
+      }),
+    );
   }
-  const preferredKind = resolvePreferredKind(opts.kind);
+  const preferredKind =
+    !opts.kind || opts.kind === "auto" ? undefined : opts.kind === "user" ? "user" : "group";
 
-  let results: ResolveResult[] = [];
-  if (preferredKind) {
-    const resolved = await plugin.resolver.resolveTargets({
-      cfg,
-      accountId: opts.account ?? null,
-      inputs: entries,
-      kind: preferredKind,
-      runtime,
-    });
-    results = resolved.map((entry) => ({
-      input: entry.input,
-      resolved: entry.resolved,
-      id: entry.id,
-      name: entry.name,
-      note: entry.note,
-    }));
-  } else {
-    const byKind = new Map<ChannelResolveKind, string[]>();
-    for (const entry of entries) {
-      const kind = detectAutoKind(entry);
-      byKind.set(kind, [...(byKind.get(kind) ?? []), entry]);
-    }
-    const resolved: ChannelResolveResult[] = [];
-    for (const [kind, inputs] of byKind.entries()) {
-      const batch = await plugin.resolver.resolveTargets({
+  const byKind: Map<ChannelResolveKind, string[]> = preferredKind
+    ? new Map([[preferredKind, entries]])
+    : groupRecords(entries, (entry) => detectAutoKindForPlugin(entry, plugin));
+  const resolved: ChannelResolveResult[] = [];
+  for (const [kind, inputs] of byKind) {
+    resolved.push(
+      ...(await plugin.resolver.resolveTargets({
         cfg,
         accountId: opts.account ?? null,
         inputs,
         kind,
         runtime,
-      });
-      resolved.push(...batch);
-    }
-    const byInput = new Map(resolved.map((entry) => [entry.input, entry]));
-    results = entries.map((input) => {
-      const entry = byInput.get(input);
-      return {
-        input,
-        resolved: entry?.resolved ?? false,
-        id: entry?.id,
-        name: entry?.name,
-        note: entry?.note,
-      };
-    });
+      })),
+    );
   }
+  const byInput = new Map(resolved.map((entry) => [entry.input, entry]));
+  const orderedResults: ChannelResolveResult[] = preferredKind
+    ? resolved
+    : entries.map((input) => byInput.get(input) ?? { input, resolved: false });
+  const results = orderedResults.map(({ input, resolved: isResolved, id, name, note }) => ({
+    input,
+    resolved: preferredKind ? isResolved : (isResolved ?? false),
+    id,
+    name,
+    note,
+  }));
 
   if (opts.json) {
-    runtime.log(JSON.stringify(results, null, 2));
+    writeRuntimeJson(runtime, results);
     return;
   }
 
   for (const result of results) {
     if (result.resolved && result.id) {
-      runtime.log(formatResolveResult(result));
+      const name = result.name ? ` (${result.name})` : "";
+      const note = result.note ? ` [${result.note}]` : "";
+      runtime.log(`${result.input} -> ${result.id}${name}${note}`);
     } else {
       runtime.error(
-        danger(
-          `${result.input} -> unresolved${result.error ? ` (${result.error})` : result.note ? ` (${result.note})` : ""}`,
-        ),
+        danger(`${result.input} -> unresolved${result.note ? ` (${result.note})` : ""}`),
       );
     }
   }

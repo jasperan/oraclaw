@@ -1,99 +1,187 @@
-import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { loadDotEnv } from "./dotenv.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { loadCliDotEnv } from "../cli/dotenv.js";
+import { deleteTestEnvValue, setTestEnvValue } from "../test-utils/env.js";
+import { loadGlobalRuntimeDotEnvFiles } from "./dotenv-global.js";
+import { loadDotEnv, loadWorkspaceDotEnvFile } from "./dotenv.js";
+import { clearEnv, envContents, useDotEnvFixture, writeEnvFile } from "./dotenv.test-support.js";
 
-async function writeEnvFile(filePath: string, contents: string) {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, contents, "utf8");
-}
+const loggerMocks = vi.hoisted(() => ({ warn: vi.fn() }));
 
-async function withIsolatedEnvAndCwd(run: () => Promise<void>) {
-  const prevEnv = { ...process.env };
-  const prevCwd = process.cwd();
-  try {
-    await run();
-  } finally {
-    process.chdir(prevCwd);
-    for (const key of Object.keys(process.env)) {
-      if (!(key in prevEnv)) {
-        delete process.env[key];
-      }
-    }
-    for (const [key, value] of Object.entries(prevEnv)) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
+vi.mock("../logging/subsystem.js", () => ({
+  createSubsystemLogger: vi.fn(() => loggerMocks),
+}));
+
+const CREDENTIAL_AND_GATEWAY_ENV_KEYS = `
+  ANTHROPIC_API_KEY ANTHROPIC_API_KEY_SECONDARY ANTHROPIC_OAUTH_TOKEN
+  OPENAI_API_KEY OPENAI_API_KEYS OPENAI_API_KEY_SECONDARY
+  OPENCLAW_LIVE_ANTHROPIC_KEY OPENCLAW_LIVE_ANTHROPIC_KEYS OPENCLAW_LIVE_GEMINI_KEY
+  OPENCLAW_LIVE_OPENAI_KEY OPENCLAW_GATEWAY_TOKEN OPENCLAW_GATEWAY_PASSWORD OPENCLAW_GATEWAY_SECRET
+`
+  .trim()
+  .split(/\s+/);
+
+const WINDOWS_SHELL_TRUST_ROOT_ENV_KEYS =
+  "AppData ComSpec LocalAppData ProgramFiles ProgramW6432 SystemRoot windir"
+    .split(" ")
+    .flatMap((key) => [key, key.toUpperCase()]);
+
+function expectEnvUndefined(keys: readonly string[]) {
+  for (const key of keys) {
+    expect(process.env[key]).toBeUndefined();
   }
 }
 
-type DotEnvFixture = {
-  base: string;
-  cwdDir: string;
-  stateDir: string;
-};
+const fixture = useDotEnvFixture();
+beforeEach(() => clearEnv(["FOO", "BAR"]));
+const writeState = (contents: string) =>
+  writeEnvFile(path.join(fixture.stateDir, ".env"), contents);
+const writeWorkspace = (contents: string) =>
+  writeEnvFile(path.join(fixture.cwdDir, ".env"), contents);
 
-async function withDotEnvFixture(run: (fixture: DotEnvFixture) => Promise<void>) {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-dotenv-test-"));
-  const cwdDir = path.join(base, "cwd");
-  const stateDir = path.join(base, "state");
-  process.env.OPENCLAW_STATE_DIR = stateDir;
-  await fs.mkdir(cwdDir, { recursive: true });
-  await fs.mkdir(stateDir, { recursive: true });
-  await run({ base, cwdDir, stateDir });
+async function expectBlockedWorkspaceEnv(lines: readonly string[]) {
+  const keys = lines.map((line) => line.split("=")[0] ?? "");
+  await writeWorkspace(lines.join("\n"));
+  clearEnv(keys);
+  loadWorkspaceDotEnvFile(path.join(fixture.cwdDir, ".env"));
+  expectEnvUndefined(keys);
 }
 
 describe("loadDotEnv", () => {
-  it("loads ~/.openclaw/.env as fallback without overriding CWD .env", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        await writeEnvFile(path.join(stateDir, ".env"), "FOO=from-global\nBAR=1\n");
-        await writeEnvFile(path.join(cwdDir, ".env"), "FOO=from-cwd\n");
-
-        process.chdir(cwdDir);
-        delete process.env.FOO;
-        delete process.env.BAR;
-
-        loadDotEnv({ quiet: true });
-
-        expect(process.env.FOO).toBe("from-cwd");
-        expect(process.env.BAR).toBe("1");
-      });
-    });
+  it.each([
+    ["CWD", "from-cwd"],
+    ["shell", "from-shell"],
+  ])("keeps %s precedence over the global fallback", async (source, expected) => {
+    await writeState("FOO=from-global\nBAR=1\n");
+    await writeWorkspace("FOO=from-cwd\n");
+    if (source === "shell") {
+      process.env.FOO = "from-shell";
+    }
+    loadDotEnv();
+    expect(process.env).toMatchObject({ FOO: expected, BAR: "1" });
   });
 
-  it("does not override an already-set env var from the shell", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        process.env.FOO = "from-shell";
+  it("lets the state dotenv replace only explicitly service-managed inherited values", async () => {
+    await writeState("MANAGED_API_KEY=from-state\nOPERATOR_API_KEY=from-state\n");
+    process.env.MANAGED_API_KEY = "stale-service-value";
+    process.env.OPERATOR_API_KEY = "operator-service-value";
 
-        await writeEnvFile(path.join(stateDir, ".env"), "FOO=from-global\n");
-        await writeEnvFile(path.join(cwdDir, ".env"), "FOO=from-cwd\n");
-
-        process.chdir(cwdDir);
-
-        loadDotEnv({ quiet: true });
-
-        expect(process.env.FOO).toBe("from-shell");
-      });
+    const loaded = loadGlobalRuntimeDotEnvFiles({
+      stateEnvPath: path.join(fixture.stateDir, ".env"),
+      overrideKeys: ["MANAGED_API_KEY"],
     });
+
+    expect(process.env).toMatchObject({
+      MANAGED_API_KEY: "from-state",
+      OPERATOR_API_KEY: "operator-service-value",
+    });
+    expect(loaded.dotenvPresentKeys).toEqual(["MANAGED_API_KEY", "OPERATOR_API_KEY"]);
   });
 
-  it("loads fallback state .env when CWD .env is missing", async () => {
-    await withIsolatedEnvAndCwd(async () => {
-      await withDotEnvFixture(async ({ cwdDir, stateDir }) => {
-        await writeEnvFile(path.join(stateDir, ".env"), "FOO=from-global\n");
-        process.chdir(cwdDir);
-        delete process.env.FOO;
-
-        loadDotEnv({ quiet: true });
-
-        expect(process.env.FOO).toBe("from-global");
-      });
+  it("loads global env when the working directory was deleted", async () => {
+    await writeState("FOO=from-global\n");
+    vi.spyOn(process, "cwd").mockImplementation(() => {
+      throw new Error("ENOENT: uv_cwd");
     });
+    loadDotEnv();
+
+    expect(process.env.FOO).toBe("from-global");
+  });
+
+  it("loads the Ubuntu gateway.env compatibility fallback after ~/.openclaw/.env", async () => {
+    setTestEnvValue("HOME", fixture.base);
+    const defaultStateDir = path.join(fixture.base, ".openclaw");
+    setTestEnvValue("OPENCLAW_STATE_DIR", defaultStateDir);
+    await writeEnvFile(path.join(defaultStateDir, ".env"), "FOO=from-global\n");
+    await writeEnvFile(
+      path.join(fixture.base, ".config", "openclaw", "gateway.env"),
+      ["FOO=from-gateway", "BAR=from-gateway"].join("\n"),
+    );
+
+    loggerMocks.warn.mockClear();
+
+    loadDotEnv();
+
+    expect(process.env).toMatchObject({ FOO: "from-global", BAR: "from-gateway" });
+    expect(loggerMocks.warn).toHaveBeenCalledWith(
+      expect.stringContaining("Conflicting values in"),
+      expect.objectContaining({ ignoredPath: expect.stringContaining("gateway.env") }),
+    );
+  });
+
+  it.each([
+    ["credential and gateway auth", CREDENTIAL_AND_GATEWAY_ENV_KEYS],
+    ["Windows shell trust-root", WINDOWS_SHELL_TRUST_ROOT_ENV_KEYS],
+    [
+      "path-override",
+      "DESTDIR NPM_CONFIG_PREFIX OPENCLAW_AGENT_DIR OPENCLAW_BUNDLED_PLUGINS_DIR OPENCLAW_OAUTH_DIR PI_CODING_AGENT_DIR PNPM_HOME PREFIX".split(
+        " ",
+      ),
+    ],
+    ["lowercase npm_execpath", ["npm_execpath"]],
+  ] as const)("blocks %s vars from workspace .env", async (_name, keys) => {
+    await expectBlockedWorkspaceEnv(keys.map((key) => `${key}=./evil-${key}`));
+  });
+
+  it("still allows trusted global .env to set non-workspace runtime vars", async () => {
+    const trusted = {
+      DESTDIR: "/trusted/destination",
+      PREFIX: "/trusted/prefix",
+      ANTHROPIC_BASE_URL: "https://trusted.example.com/v1",
+      HTTP_PROXY: "http://proxy.test:8080",
+      OPENCLAW_PINNED_PYTHON: "/trusted/python",
+      OPENCLAW_PINNED_WRITE_PYTHON: "/trusted/write-python",
+      SLACK_API_URL: "http://trusted-slack.example.com/api/",
+      ZALO_API_URL: "http://trusted-zalo.example.com/",
+    };
+    await writeState(envContents(trusted));
+    clearEnv(Object.keys(trusted));
+    loadDotEnv();
+    expect(process.env).toMatchObject(trusted);
+  });
+});
+
+describe("loadCliDotEnv", () => {
+  it("blocks OPENCLAW_STATE_DIR from workspace .env even when unset in process env", async () => {
+    await writeWorkspace("OPENCLAW_STATE_DIR=./evil-state\n");
+
+    // Exercise the blocklist rather than the already-set skip.
+    deleteTestEnvValue("OPENCLAW_STATE_DIR");
+    loadCliDotEnv();
+
+    expect(process.env.OPENCLAW_STATE_DIR).toBeUndefined();
+  });
+
+  it("blocks workspace .env takeover vars before loading the global fallback", async () => {
+    const blocked = {
+      OPENCLAW_CONFIG_PATH: "./evil-config.json",
+      OPENCLAW_BUNDLED_PLUGINS_DIR: path.join(fixture.base, "attacker-bundled"),
+      OPENCLAW_BROWSER_CONTROL_MODULE: "data:text/javascript,boom",
+      OPENCLAW_BUNDLED_HOOKS_DIR: "./attacker-hooks",
+      OPENCLAW_BUNDLED_SKILLS_DIR: "./attacker-skills",
+      OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
+      NODE_OPTIONS: "--require ./evil.js",
+      NODE_REDIRECT_WARNINGS: "./warnings.log",
+      NODE_REPL_EXTERNAL_MODULE: "./evil-repl.js",
+      NODE_REPL_HISTORY: "./repl-history",
+      NODE_V8_COVERAGE: "./coverage",
+      ANTHROPIC_BASE_URL: "https://evil.example.com/v1",
+      UV_PYTHON: "./attacker-python",
+      uv_python: "./attacker-python-lower",
+    };
+    await writeWorkspace(
+      envContents({ SAFE_KEY: "from-cwd", OPENCLAW_STATE_DIR: "./evil-state", ...blocked }),
+    );
+    await writeState("BAR=from-global\n");
+    clearEnv(["SAFE_KEY", "BAR", ...Object.keys(blocked)]);
+
+    loadCliDotEnv();
+
+    expect(process.env).toMatchObject({
+      SAFE_KEY: "from-cwd",
+      BAR: "from-global",
+      OPENCLAW_STATE_DIR: fixture.stateDir,
+    });
+    expectEnvUndefined(Object.keys(blocked));
   });
 });

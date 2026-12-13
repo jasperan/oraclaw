@@ -1,188 +1,94 @@
-import { describe, expect, it } from "vitest";
-import { withEnv } from "../test-utils/env.js";
+import { expect, it } from "vitest";
 import {
   formatAgentEnvelope,
+  formatAgentEnvelopeTimestamp as stamp,
   formatInboundEnvelope,
   resolveEnvelopeFormatOptions,
 } from "./envelope.js";
 
-describe("formatAgentEnvelope", () => {
-  it("includes channel, from, ip, host, and timestamp", () => {
-    withEnv({ TZ: "UTC" }, () => {
-      const ts = Date.UTC(2025, 0, 2, 3, 4); // 2025-01-02T03:04:00Z
-      const body = formatAgentEnvelope({
-        channel: "WebChat",
-        from: "user1",
-        host: "mac-mini",
-        ip: "10.0.0.5",
-        timestamp: ts,
-        envelope: { timezone: "utc" },
-        body: "hello",
-      });
-
-      expect(body).toBe("[WebChat user1 mac-mini 10.0.0.5 Thu 2025-01-02T03:04Z] hello");
-    });
+const timestamp = Date.UTC(2025, 0, 2, 3, 4, 5);
+const optionsFor = (userTimezone: string) =>
+  resolveEnvelopeFormatOptions({ agents: { defaults: { userTimezone } } });
+type AgentOptions = Partial<Parameters<typeof formatAgentEnvelope>[0]>;
+function agentEnvelope(options: AgentOptions) {
+  return formatAgentEnvelope({ channel: "WebChat", body: "hello", timestamp, ...options });
+}
+type InboundOptions = Partial<Parameters<typeof formatInboundEnvelope>[0]>;
+function inboundEnvelope(options: InboundOptions) {
+  return formatInboundEnvelope({
+    channel: "Telegram",
+    from: "Alice",
+    body: "hello",
+    chatType: "direct",
+    ...options,
   });
+}
 
-  it("formats timestamps in local timezone by default", () => {
-    withEnv({ TZ: "America/Los_Angeles" }, () => {
-      const ts = Date.UTC(2025, 0, 2, 3, 4); // 2025-01-02T03:04:00Z
-      const body = formatAgentEnvelope({
-        channel: "WebChat",
-        timestamp: ts,
-        body: "hello",
-      });
-
-      expect(body).toMatch(/\[WebChat Wed 2025-01-01 19:04 [^\]]+\] hello/);
-    });
-  });
-
-  it("formats timestamps in UTC when configured", () => {
-    withEnv({ TZ: "America/Los_Angeles" }, () => {
-      const ts = Date.UTC(2025, 0, 2, 3, 4); // 2025-01-02T03:04:00Z (19:04 PST)
-      const body = formatAgentEnvelope({
-        channel: "WebChat",
-        timestamp: ts,
-        envelope: { timezone: "utc" },
-        body: "hello",
-      });
-
-      expect(body).toBe("[WebChat Thu 2025-01-02T03:04Z] hello");
-    });
-  });
-
-  it("formats timestamps in user timezone when configured", () => {
-    const ts = Date.UTC(2025, 0, 2, 3, 4); // 2025-01-02T03:04:00Z (04:04 CET)
-    const body = formatAgentEnvelope({
-      channel: "WebChat",
-      timestamp: ts,
-      envelope: { timezone: "user", userTimezone: "Europe/Vienna" },
-      body: "hello",
-    });
-
-    expect(body).toMatch(/\[WebChat Thu 2025-01-02 04:04 [^\]]+\] hello/);
-  });
-
-  it("omits timestamps when configured", () => {
-    const ts = Date.UTC(2025, 0, 2, 3, 4);
-    const body = formatAgentEnvelope({
-      channel: "WebChat",
-      timestamp: ts,
-      envelope: { includeTimestamp: false },
-      body: "hello",
-    });
-    expect(body).toBe("[WebChat] hello");
-  });
-
-  it("handles missing optional fields", () => {
-    const body = formatAgentEnvelope({ channel: "Telegram", body: "hi" });
-    expect(body).toBe("[Telegram] hi");
-  });
+it.each<[AgentOptions, string | RegExp]>([
+  [
+    { from: "user1", host: "mac-mini", ip: "10.0.0.5", envelope: { timezone: "utc" } },
+    "[WebChat user1 mac-mini 10.0.0.5 Thu 2025-01-02T03:04:05Z] hello",
+  ],
+  [{}, `[WebChat ${stamp(timestamp, { timezone: "local" })}] hello`],
+  [
+    { envelope: { timezone: "user", userTimezone: "Europe/Vienna" } },
+    /\[WebChat Thu 2025-01-02 04:04:05 [^\]]+\] hello/,
+  ],
+  [
+    { timestamp: new Date("2025-01-01T00:00:00Z"), envelope: { timezone: "gmt" } },
+    "[WebChat Wed 2025-01-01T00:00:00Z] hello",
+  ],
+])("formats agent envelope %j", (options, expected) => {
+  expect(agentEnvelope(options)).toEqual(
+    typeof expected === "string" ? expected : expect.stringMatching(expected),
+  );
 });
 
-describe("formatInboundEnvelope", () => {
-  it("prefixes sender for non-direct chats", () => {
-    const body = formatInboundEnvelope({
-      channel: "Discord",
-      from: "Guild #general",
-      body: "hi",
-      chatType: "channel",
-      senderLabel: "Alice",
-    });
-    expect(body).toBe("[Discord Guild #general] Alice: hi");
-  });
+it("falls back to the host timezone for an invalid configured user timezone", () => {
+  const options = optionsFor("Not/A_Timezone");
+  expect(options.timezone).toBe("local");
+  expect(stamp(timestamp, options)).toBe(stamp(timestamp, { timezone: "local" }));
+});
 
-  it("uses sender fields when senderLabel is missing", () => {
-    const body = formatInboundEnvelope({
-      channel: "Signal",
-      from: "Signal Group id:123",
-      body: "ping",
-      chatType: "group",
-      sender: { name: "Bob", id: "42" },
-    });
-    expect(body).toBe("[Signal Signal Group id:123] Bob (42): ping");
-  });
+it("keeps the UTC fallback for an invalid explicit timezone option", () => {
+  expect(stamp(timestamp, { timezone: "Not/A_Timezone" })).toBe(
+    stamp(timestamp, { timezone: "utc" }),
+  );
+});
+it.each<[InboundOptions, string]>([
+  [
+    { channel: "Signal", from: "Group", chatType: "group", sender: { name: "Bob", id: "42" } },
+    "[Signal Group] Bob (42): hello",
+  ],
+  [{ from: "Alice id:123" }, "[Telegram Alice id:123] Alice: hello"],
+  [
+    { from: "Ops: Alice id:123", body: "/status" },
+    "[Telegram Ops: Alice id:123] (sender): /status",
+  ],
+  [{ channel: "WhatsApp", from: "+1555", fromMe: true }, "[WhatsApp +1555] (self): hello"],
+  [
+    { from: "Room", chatType: "group", senderLabel: "Alice", fromMe: true },
+    "[Telegram Room] Alice: hello",
+  ],
+])("labels the inbound sender: %j", (options, expected) => {
+  expect(inboundEnvelope(options)).toBe(expected);
+});
 
-  it("keeps direct messages unprefixed", () => {
-    const body = formatInboundEnvelope({
-      channel: "iMessage",
-      from: "+1555",
-      body: "hello",
-      chatType: "direct",
-      senderLabel: "Alice",
-    });
-    expect(body).toBe("[iMessage +1555] hello");
+it.each([undefined, false])("formats elapsed time (enabled: %s)", (includeElapsed) => {
+  const body = inboundEnvelope({
+    timestamp,
+    previousTimestamp: timestamp - 2 * 60 * 1000,
+    envelope: { includeElapsed, includeTimestamp: false },
   });
+  const elapsed = includeElapsed === false ? "" : " +2m";
+  expect(body).toBe(`[Telegram Alice${elapsed}] Alice: hello`);
+});
 
-  it("includes elapsed time when previousTimestamp is provided", () => {
-    const now = Date.now();
-    const twoMinutesAgo = now - 2 * 60 * 1000;
-    const body = formatInboundEnvelope({
-      channel: "Telegram",
-      from: "Alice",
-      body: "follow-up message",
-      timestamp: now,
-      previousTimestamp: twoMinutesAgo,
-      chatType: "direct",
-      envelope: { includeTimestamp: false },
-    });
-    expect(body).toContain("Alice +2m");
-    expect(body).toContain("follow-up message");
-  });
-
-  it("omits elapsed time when disabled", () => {
-    const now = Date.now();
-    const body = formatInboundEnvelope({
-      channel: "Telegram",
-      from: "Alice",
-      body: "follow-up message",
-      timestamp: now,
-      previousTimestamp: now - 2 * 60 * 1000,
-      chatType: "direct",
-      envelope: { includeElapsed: false, includeTimestamp: false },
-    });
-    expect(body).toBe("[Telegram Alice] follow-up message");
-  });
-
-  it("prefixes DM body with (self) when fromMe is true", () => {
-    const body = formatInboundEnvelope({
-      channel: "WhatsApp",
-      from: "+1555",
-      body: "outbound msg",
-      chatType: "direct",
-      fromMe: true,
-    });
-    expect(body).toBe("[WhatsApp +1555] (self): outbound msg");
-  });
-
-  it("does not prefix group messages with (self) when fromMe is true", () => {
-    const body = formatInboundEnvelope({
-      channel: "WhatsApp",
-      from: "Family Chat",
-      body: "hello",
-      chatType: "group",
-      senderLabel: "Alice",
-      fromMe: true,
-    });
-    expect(body).toBe("[WhatsApp Family Chat] Alice: hello");
-  });
-
-  it("resolves envelope options from config", () => {
-    const options = resolveEnvelopeFormatOptions({
-      agents: {
-        defaults: {
-          envelopeTimezone: "user",
-          envelopeTimestamp: "off",
-          envelopeElapsed: "off",
-          userTimezone: "Europe/Vienna",
-        },
-      },
-    });
-    expect(options).toEqual({
-      timezone: "user",
-      includeTimestamp: false,
-      includeElapsed: false,
-      userTimezone: "Europe/Vienna",
-    });
+it("uses fixed envelope options while preserving the user timezone", () => {
+  expect(optionsFor("Europe/Vienna")).toEqual({
+    timezone: "Europe/Vienna",
+    includeTimestamp: true,
+    includeElapsed: true,
+    userTimezone: "Europe/Vienna",
   });
 });

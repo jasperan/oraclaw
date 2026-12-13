@@ -1,52 +1,97 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import "./test-helpers/fast-core-tools.js";
+import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import {
-  findGatewayRequest,
-  getCallGatewayMock,
-  getGatewayMethods,
-  getSessionsSpawnTool,
-  setSessionsSpawnConfigOverride,
-} from "./openclaw-tools.subagents.sessions-spawn.test-harness.js";
-import { resetSubagentRegistryForTests } from "./subagent-registry.js";
+  createSubagentSpawnTestConfig,
+  installSessionStoreCaptureMock,
+  loadSubagentSpawnModuleForTest,
+  setupAcceptedSubagentGatewayMock,
+} from "./subagents/spawn/subagent-spawn.test-helpers.js";
+
+type GatewayRequest = { method?: string; params?: Record<string, unknown> };
+type LoadOptions = Parameters<typeof loadSubagentSpawnModuleForTest>[0];
+type BindingService = ReturnType<NonNullable<LoadOptions["getSessionBindingService"]>>;
+type TestBindingRequest = Parameters<NonNullable<BindingService["bind"]>>[0];
+
+const hoisted = vi.hoisted(() => ({
+  callGatewayMock: vi.fn(),
+  configOverride: {} as Record<string, unknown>,
+  updateSessionStoreMock: vi.fn(),
+}));
 
 const hookRunnerMocks = vi.hoisted(() => ({
   hasSubagentEndedHook: true,
-  runSubagentSpawning: vi.fn(async (event: unknown) => {
-    const input = event as {
-      threadRequested?: boolean;
-      requester?: { channel?: string };
-    };
-    if (!input.threadRequested) {
-      return undefined;
-    }
-    const channel = input.requester?.channel?.trim().toLowerCase();
-    if (channel !== "discord") {
-      const channelLabel = input.requester?.channel?.trim() || "unknown";
-      return {
-        status: "error" as const,
-        error: `thread=true is not supported for channel "${channelLabel}". Only Discord thread-bound subagent sessions are supported right now.`,
-      };
-    }
-    return {
-      status: "ok" as const,
-      threadBindingReady: true,
-    };
-  }),
   runSubagentSpawned: vi.fn(async () => {}),
+  runSubagentProgress: vi.fn(async () => {}),
   runSubagentEnded: vi.fn(async () => {}),
 }));
 
-vi.mock("../plugins/hook-runner-global.js", () => ({
-  getGlobalHookRunner: vi.fn(() => ({
-    hasHooks: (hookName: string) =>
-      hookName === "subagent_spawning" ||
-      hookName === "subagent_spawned" ||
-      (hookName === "subagent_ended" && hookRunnerMocks.hasSubagentEndedHook),
-    runSubagentSpawning: hookRunnerMocks.runSubagentSpawning,
-    runSubagentSpawned: hookRunnerMocks.runSubagentSpawned,
-    runSubagentEnded: hookRunnerMocks.runSubagentEnded,
-  })),
-}));
+const bindingMocks = vi.hoisted(() => {
+  const bind = async (request: TestBindingRequest) => ({
+    targetSessionKey: request.targetSessionKey,
+    targetKind: request.targetKind,
+    status: "active",
+    conversation: {
+      channel: request.conversation.channel,
+      accountId: request.conversation.accountId ?? "default",
+      conversationId: "456",
+      parentConversationId: request.conversation.conversationId,
+    },
+  });
+  return {
+    bindDefault: bind,
+    getCapabilities: vi.fn(() => ({
+      adapterAvailable: true,
+      bindSupported: true,
+      placements: ["child"] as Array<"current" | "child">,
+    })),
+    bind: vi.fn(bind),
+    listBySession: vi.fn(() => []),
+  };
+});
+
+let resetSubagentRegistryForTests: typeof import("./subagents/registry/subagent-registry.test-helpers.js").resetSubagentRegistryForTests;
+let spawnSubagentDirect: typeof import("./subagents/spawn/subagent-spawn.js").spawnSubagentDirect;
+
+function getGatewayRequests(): GatewayRequest[] {
+  return hoisted.callGatewayMock.mock.calls.map((call) => call[0] as GatewayRequest);
+}
+
+function getGatewayMethods() {
+  return getGatewayRequests().map((request) => request.method);
+}
+
+function findGatewayRequest(method: string): GatewayRequest | undefined {
+  return getGatewayRequests().find((request) => request.method === method);
+}
+
+const requireRecord = createRequireRecord("object", "expected-label");
+
+async function spawn(
+  params: Partial<Parameters<typeof spawnSubagentDirect>[0]> &
+    Partial<Parameters<typeof spawnSubagentDirect>[1]>,
+) {
+  const {
+    task = "do thing",
+    context = "isolated",
+    label,
+    model,
+    runTimeoutSeconds,
+    thread,
+    mode,
+    ...requester
+  } = params;
+  return await spawnSubagentDirect(
+    { task, context, label, model, runTimeoutSeconds, thread, mode },
+    { agentSessionKey: "main", agentChannel: "discord", ...requester },
+  );
+}
+const threadRequest = {
+  thread: true,
+  mode: "session",
+  agentAccountId: "work",
+  agentTo: "channel:123",
+  context: "isolated",
+} as const;
 
 function expectSessionsDeleteWithoutAgentStart() {
   const methods = getGatewayMethods();
@@ -55,8 +100,7 @@ function expectSessionsDeleteWithoutAgentStart() {
 }
 
 function mockAgentStartFailure() {
-  const callGatewayMock = getCallGatewayMock();
-  callGatewayMock.mockImplementation(async (opts: unknown) => {
+  hoisted.callGatewayMock.mockImplementation(async (opts: unknown) => {
     const request = opts as { method?: string };
     if (request.method === "agent") {
       throw new Error("spawn failed");
@@ -65,319 +109,262 @@ function mockAgentStartFailure() {
   });
 }
 
-async function runSessionThreadSpawnAndGetError(params: {
-  toolCallId: string;
-  spawningResult: { status: "error"; error: string } | { status: "ok"; threadBindingReady: false };
-}): Promise<{ error?: string; childSessionKey?: string }> {
-  hookRunnerMocks.runSubagentSpawning.mockResolvedValueOnce(params.spawningResult);
-  const tool = await getSessionsSpawnTool({
-    agentSessionKey: "main",
-    agentChannel: "discord",
-    agentAccountId: "work",
-    agentTo: "channel:123",
-  });
-
-  const result = await tool.execute(params.toolCallId, {
-    task: "do thing",
-    runTimeoutSeconds: 1,
-    thread: true,
-    mode: "session",
-  });
-  expect(result.details).toMatchObject({ status: "error" });
-  return result.details as { error?: string; childSessionKey?: string };
-}
-
-async function getDiscordThreadSessionTool() {
-  return await getSessionsSpawnTool({
-    agentSessionKey: "main",
-    agentChannel: "discord",
-    agentAccountId: "work",
-    agentTo: "channel:123",
-    agentThreadId: "456",
-  });
-}
-
-async function executeDiscordThreadSessionSpawn(toolCallId: string) {
-  const tool = await getDiscordThreadSessionTool();
-  return await tool.execute(toolCallId, {
-    task: "do thing",
-    thread: true,
-    mode: "session",
-  });
-}
-
-function getSpawnedEventCall(): Record<string, unknown> {
-  const [event] = (hookRunnerMocks.runSubagentSpawned.mock.calls[0] ?? []) as unknown as [
-    Record<string, unknown>,
-  ];
-  return event;
-}
-
-function expectErrorResultMessage(result: { details: unknown }, pattern: RegExp): void {
-  expect(result.details).toMatchObject({ status: "error" });
-  const details = result.details as { error?: string };
-  expect(details.error).toMatch(pattern);
+function hookArg(mock: { mock: { calls: readonly (readonly unknown[])[] } }, index = 0) {
+  return requireRecord(mock.mock.calls[0]?.[index], "hook argument");
 }
 
 function expectThreadBindFailureCleanup(
-  details: { childSessionKey?: string; error?: string },
+  result: { childSessionKey?: string; error?: string },
   pattern: RegExp,
 ): void {
-  expect(details.error).toMatch(pattern);
+  expect(result.error).toMatch(pattern);
   expect(hookRunnerMocks.runSubagentSpawned).not.toHaveBeenCalled();
   expectSessionsDeleteWithoutAgentStart();
   const deleteCall = findGatewayRequest("sessions.delete");
   expect(deleteCall?.params).toMatchObject({
-    key: details.childSessionKey,
+    key: result.childSessionKey,
     emitLifecycleHooks: false,
   });
 }
 
-describe("sessions_spawn subagent lifecycle hooks", () => {
-  beforeEach(() => {
-    resetSubagentRegistryForTests();
-    hookRunnerMocks.hasSubagentEndedHook = true;
-    hookRunnerMocks.runSubagentSpawning.mockClear();
-    hookRunnerMocks.runSubagentSpawned.mockClear();
-    hookRunnerMocks.runSubagentEnded.mockClear();
-    const callGatewayMock = getCallGatewayMock();
-    callGatewayMock.mockClear();
-    setSessionsSpawnConfigOverride({
-      session: {
-        mainKey: "main",
-        scope: "per-sender",
+beforeAll(async () => {
+  ({ resetSubagentRegistryForTests, spawnSubagentDirect } = await loadSubagentSpawnModuleForTest({
+    callGatewayMock: hoisted.callGatewayMock,
+    getRuntimeConfig: () => hoisted.configOverride,
+    updateSessionStoreMock: hoisted.updateSessionStoreMock,
+    hookRunner: {
+      hasHooks: (hookName: string) =>
+        hookName === "subagent_spawned" ||
+        hookName === "subagent_progress" ||
+        (hookName === "subagent_ended" && hookRunnerMocks.hasSubagentEndedHook),
+      runSubagentSpawned: hookRunnerMocks.runSubagentSpawned,
+      runSubagentProgress: hookRunnerMocks.runSubagentProgress,
+      runSubagentEnded: hookRunnerMocks.runSubagentEnded,
+    },
+    getSessionBindingService: () => bindingMocks,
+    resetModules: false,
+    sessionStorePath: "/tmp/subagent-spawn-hooks-session-store.json",
+  }));
+});
+
+beforeEach(async () => {
+  await resetSubagentRegistryForTests();
+  hoisted.callGatewayMock.mockReset();
+  hoisted.updateSessionStoreMock.mockReset();
+  hookRunnerMocks.hasSubagentEndedHook = true;
+  hookRunnerMocks.runSubagentSpawned.mockClear();
+  hookRunnerMocks.runSubagentProgress.mockClear();
+  hookRunnerMocks.runSubagentEnded.mockClear();
+  bindingMocks.getCapabilities.mockClear();
+  bindingMocks.getCapabilities.mockReturnValue({
+    adapterAvailable: true,
+    bindSupported: true,
+    placements: ["child"],
+  });
+  bindingMocks.bind.mockClear();
+  bindingMocks.bind.mockImplementation(bindingMocks.bindDefault);
+  bindingMocks.listBySession.mockClear();
+  hoisted.configOverride = createSubagentSpawnTestConfig(undefined, {
+    session: {
+      mainKey: "main",
+      scope: "per-sender",
+      threadBindings: {
+        defaultSpawnContext: "isolated",
       },
-    });
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
-      if (request.method === "agent") {
-        return { runId: "run-1", status: "accepted", acceptedAt: 1 };
-      }
-      if (request.method === "agent.wait") {
-        return { runId: "run-1", status: "running" };
-      }
-      return {};
-    });
+    },
+  });
+  installSessionStoreCaptureMock(hoisted.updateSessionStoreMock);
+  setupAcceptedSubagentGatewayMock(hoisted.callGatewayMock);
+});
+
+afterEach(() => resetSubagentRegistryForTests());
+
+it("binds the subagent thread in core and emits subagent_spawned with requester metadata", async () => {
+  const requester = { channel: "discord", accountId: "work", to: "channel:123", threadId: 456 };
+  const result = await spawn({
+    label: "research",
+    model: "openai/gpt-5.4",
+    runTimeoutSeconds: 1,
+    thread: true,
+    agentAccountId: "work",
+    agentTo: "channel:123",
+    agentThreadId: 456,
+    currentMessagingTarget: "channel:source",
+    currentChannelId: "source-native",
+    currentMessageId: "message-789",
+    context: "isolated",
   });
 
-  afterEach(() => {
-    resetSubagentRegistryForTests();
+  expect(result).toMatchObject({
+    status: "accepted",
+    runId: "run-1",
+    resolvedModel: "openai/gpt-5.4",
+    resolvedProvider: "openai",
   });
-
-  it("runs subagent_spawning and emits subagent_spawned with requester metadata", async () => {
-    const tool = await getSessionsSpawnTool({
-      agentSessionKey: "main",
-      agentChannel: "discord",
-      agentAccountId: "work",
-      agentTo: "channel:123",
-      agentThreadId: 456,
-    });
-
-    const result = await tool.execute("call", {
-      task: "do thing",
-      label: "research",
-      runTimeoutSeconds: 1,
-      thread: true,
-    });
-
-    expect(result.details).toMatchObject({ status: "accepted", runId: "run-1" });
-    expect(hookRunnerMocks.runSubagentSpawning).toHaveBeenCalledTimes(1);
-    expect(hookRunnerMocks.runSubagentSpawning).toHaveBeenCalledWith(
-      {
-        childSessionKey: expect.stringMatching(/^agent:main:subagent:/),
-        agentId: "main",
-        label: "research",
-        mode: "session",
-        requester: {
-          channel: "discord",
-          accountId: "work",
-          to: "channel:123",
-          threadId: 456,
-        },
-        threadRequested: true,
-      },
-      {
-        childSessionKey: expect.stringMatching(/^agent:main:subagent:/),
-        requesterSessionKey: "main",
-      },
-    );
-
-    expect(hookRunnerMocks.runSubagentSpawned).toHaveBeenCalledTimes(1);
-    const [event, ctx] = (hookRunnerMocks.runSubagentSpawned.mock.calls[0] ?? []) as unknown as [
-      Record<string, unknown>,
-      Record<string, unknown>,
-    ];
-    expect(event).toMatchObject({
-      runId: "run-1",
-      agentId: "main",
-      label: "research",
-      mode: "session",
-      requester: {
-        channel: "discord",
-        accountId: "work",
-        to: "channel:123",
-        threadId: 456,
-      },
-      threadRequested: true,
-    });
-    expect(event.childSessionKey).toEqual(expect.stringMatching(/^agent:main:subagent:/));
-    expect(ctx).toMatchObject({
-      runId: "run-1",
-      requesterSessionKey: "main",
-      childSessionKey: event.childSessionKey,
-    });
+  expect(bindingMocks.getCapabilities).toHaveBeenCalledWith({
+    channel: "discord",
+    accountId: "work",
   });
-
-  it("emits subagent_spawned with threadRequested=false when not requested", async () => {
-    const tool = await getSessionsSpawnTool({
-      agentSessionKey: "main",
-      agentChannel: "discord",
-      agentTo: "channel:123",
-    });
-
-    const result = await tool.execute("call2", {
-      task: "do thing",
-      runTimeoutSeconds: 1,
-    });
-
-    expect(result.details).toMatchObject({ status: "accepted", runId: "run-1" });
-    expect(hookRunnerMocks.runSubagentSpawning).not.toHaveBeenCalled();
-    expect(hookRunnerMocks.runSubagentSpawned).toHaveBeenCalledTimes(1);
-    const [event] = (hookRunnerMocks.runSubagentSpawned.mock.calls[0] ?? []) as unknown as [
-      Record<string, unknown>,
-    ];
-    expect(event).toMatchObject({
-      mode: "run",
-      threadRequested: false,
-      requester: {
-        channel: "discord",
-        to: "channel:123",
-      },
-    });
-  });
-
-  it("respects explicit mode=run when thread binding is requested", async () => {
-    const tool = await getSessionsSpawnTool({
-      agentSessionKey: "main",
-      agentChannel: "discord",
-      agentTo: "channel:123",
-    });
-
-    const result = await tool.execute("call3", {
-      task: "do thing",
-      runTimeoutSeconds: 1,
-      thread: true,
-      mode: "run",
-    });
-
-    expect(result.details).toMatchObject({ status: "accepted", runId: "run-1", mode: "run" });
-    expect(hookRunnerMocks.runSubagentSpawning).toHaveBeenCalledTimes(1);
-    const event = getSpawnedEventCall();
-    expect(event).toMatchObject({
-      mode: "run",
-      threadRequested: true,
-    });
-  });
-
-  it("returns error when thread binding cannot be created", async () => {
-    const details = await runSessionThreadSpawnAndGetError({
-      toolCallId: "call4",
-      spawningResult: {
-        status: "error",
-        error: "Unable to create or bind a Discord thread for this subagent session.",
-      },
-    });
-    expectThreadBindFailureCleanup(details, /thread/i);
-  });
-
-  it("returns error when thread binding is not marked ready", async () => {
-    const details = await runSessionThreadSpawnAndGetError({
-      toolCallId: "call4b",
-      spawningResult: {
-        status: "ok",
-        threadBindingReady: false,
-      },
-    });
-    expectThreadBindFailureCleanup(details, /unable to create or bind a thread/i);
-  });
-
-  it("rejects mode=session when thread=true is not requested", async () => {
-    const tool = await getSessionsSpawnTool({
-      agentSessionKey: "main",
-      agentChannel: "discord",
-      agentTo: "channel:123",
-    });
-
-    const result = await tool.execute("call6", {
-      task: "do thing",
-      mode: "session",
-    });
-
-    expectErrorResultMessage(result, /requires thread=true/i);
-    expect(hookRunnerMocks.runSubagentSpawning).not.toHaveBeenCalled();
-    expect(hookRunnerMocks.runSubagentSpawned).not.toHaveBeenCalled();
-    const callGatewayMock = getCallGatewayMock();
-    expect(callGatewayMock).not.toHaveBeenCalled();
-  });
-
-  it("rejects thread=true on channels without thread support", async () => {
-    const tool = await getSessionsSpawnTool({
-      agentSessionKey: "main",
-      agentChannel: "signal",
-      agentTo: "+123",
-    });
-
-    const result = await tool.execute("call5", {
-      task: "do thing",
-      thread: true,
-      mode: "session",
-    });
-
-    expectErrorResultMessage(result, /only discord/i);
-    expect(hookRunnerMocks.runSubagentSpawning).toHaveBeenCalledTimes(1);
-    expect(hookRunnerMocks.runSubagentSpawned).not.toHaveBeenCalled();
-    expectSessionsDeleteWithoutAgentStart();
-  });
-
-  it("runs subagent_ended cleanup hook when agent start fails after successful bind", async () => {
-    mockAgentStartFailure();
-    const result = await executeDiscordThreadSessionSpawn("call7");
-
-    expect(result.details).toMatchObject({ status: "error" });
-    expect(hookRunnerMocks.runSubagentEnded).toHaveBeenCalledTimes(1);
-    const [event] = (hookRunnerMocks.runSubagentEnded.mock.calls[0] ?? []) as unknown as [
-      Record<string, unknown>,
-    ];
-    expect(event).toMatchObject({
-      targetSessionKey: expect.stringMatching(/^agent:main:subagent:/),
+  expect(bindingMocks.bind).toHaveBeenCalledTimes(1);
+  const bindingRequest = requireRecord(bindingMocks.bind.mock.calls[0]?.[0], "binding request");
+  expect(bindingRequest).toMatchObject({
+    targetSessionKey: expect.stringMatching(/^agent:main:subagent:/),
+    targetKind: "subagent",
+    placement: "child",
+    conversation: {
+      channel: "discord",
       accountId: "work",
-      targetKind: "subagent",
-      reason: "spawn-failed",
-      sendFarewell: true,
-      outcome: "error",
-      error: "Session failed to start",
-    });
-    const deleteCall = findGatewayRequest("sessions.delete");
-    expect(deleteCall?.params).toMatchObject({
-      key: event.targetSessionKey,
-      deleteTranscript: true,
-      emitLifecycleHooks: false,
-    });
+      conversationId: "456",
+      parentConversationId: "123",
+    },
   });
 
-  it("falls back to sessions.delete cleanup when subagent_ended hook is unavailable", async () => {
-    hookRunnerMocks.hasSubagentEndedHook = false;
-    mockAgentStartFailure();
-    const result = await executeDiscordThreadSessionSpawn("call8");
+  expect(hookRunnerMocks.runSubagentSpawned).toHaveBeenCalledTimes(1);
+  const event = hookArg(hookRunnerMocks.runSubagentSpawned);
+  const ctx = hookArg(hookRunnerMocks.runSubagentSpawned, 1);
+  expect(event).toMatchObject({
+    runId: "run-1",
+    agentId: "main",
+    label: "research",
+    mode: "session",
+    threadRequested: true,
+    resolvedModel: "openai/gpt-5.4",
+    resolvedProvider: "openai",
+    requester,
+    childSessionKey: expect.stringMatching(/^agent:main:subagent:/),
+  });
+  expect(ctx).toMatchObject({
+    runId: "run-1",
+    requesterSessionKey: "main",
+    childSessionKey: event.childSessionKey,
+  });
+  expect(hookRunnerMocks.runSubagentProgress).toHaveBeenCalledWith(
+    {
+      phase: "started",
+      runId: "run-1",
+      childSessionKey: event.childSessionKey,
+      requester: {
+        ...requester,
+        to: "channel:source",
+        channelId: "source-native",
+        messageId: "message-789",
+      },
+    },
+    ctx,
+  );
+  expect(
+    hookRunnerMocks.runSubagentProgress.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+  ).toBeLessThan(
+    hookRunnerMocks.runSubagentSpawned.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+  );
+});
 
-    expect(result.details).toMatchObject({ status: "error" });
-    expect(hookRunnerMocks.runSubagentEnded).not.toHaveBeenCalled();
-    const methods = getGatewayMethods();
-    expect(methods).toContain("sessions.delete");
-    const deleteCall = findGatewayRequest("sessions.delete");
-    expect(deleteCall?.params).toMatchObject({
-      deleteTranscript: true,
-      emitLifecycleHooks: true,
-    });
+it("emits subagent_spawned with threadRequested=false when not requested", async () => {
+  const result = await spawn({
+    runTimeoutSeconds: 1,
+    agentTo: "channel:123",
+  });
+
+  expect(result).toMatchObject({ status: "accepted", runId: "run-1" });
+  expect(hookRunnerMocks.runSubagentSpawned).toHaveBeenCalledTimes(1);
+  const event = hookArg(hookRunnerMocks.runSubagentSpawned);
+  expect(event).toMatchObject({
+    mode: "run",
+    threadRequested: false,
+    requester: { channel: "discord", to: "channel:123" },
   });
 });
+
+it("returns error when thread binding cannot be created", async () => {
+  bindingMocks.bind.mockRejectedValueOnce(
+    new Error("Unable to create or bind a Discord thread for this subagent session."),
+  );
+  const result = await spawn({ ...threadRequest, runTimeoutSeconds: 1 });
+
+  expectThreadBindFailureCleanup(result, /thread/i);
+});
+
+it("returns error when thread binding does not produce a conversation", async () => {
+  bindingMocks.bind.mockResolvedValueOnce({
+    targetSessionKey: "agent:main:subagent:test",
+    targetKind: "subagent",
+    status: "active",
+    conversation: {
+      channel: "discord",
+      accountId: "work",
+      conversationId: "",
+      parentConversationId: "123",
+    },
+  });
+  const result = await spawn({ ...threadRequest, runTimeoutSeconds: 1 });
+
+  expectThreadBindFailureCleanup(result, /unable to create or bind a thread/i);
+});
+
+it("rejects mode=session when thread=true is not requested", async () => {
+  const result = await spawn({
+    mode: "session",
+    agentTo: "channel:123",
+  });
+
+  expect(result).toMatchObject({
+    status: "error",
+    error: expect.stringMatching(/requires thread=true/i),
+  });
+  expect(hookRunnerMocks.runSubagentSpawned).not.toHaveBeenCalled();
+  expect(hoisted.callGatewayMock).not.toHaveBeenCalled();
+});
+
+it("rejects thread=true on channels without thread support", async () => {
+  bindingMocks.getCapabilities.mockReturnValueOnce({
+    adapterAvailable: false,
+    bindSupported: false,
+    placements: [],
+  });
+  const result = await spawn({
+    thread: true,
+    mode: "session",
+    agentChannel: "signal",
+    agentTo: "+123",
+    context: "isolated",
+  });
+
+  expect(result).toMatchObject({
+    status: "error",
+    error: expect.stringMatching(
+      /only available on channels that open a separate thread for the worker/i,
+    ),
+  });
+  expect(hookRunnerMocks.runSubagentSpawned).not.toHaveBeenCalled();
+  expectSessionsDeleteWithoutAgentStart();
+});
+
+it.each([true, false])(
+  "cleans up a failed bound spawn (ended hook available: %s)",
+  async (hasEndedHook) => {
+    hookRunnerMocks.hasSubagentEndedHook = hasEndedHook;
+    mockAgentStartFailure();
+    const result = await spawn({ ...threadRequest, agentThreadId: "456" });
+    expect(result.status).toBe("error");
+    expect(hookRunnerMocks.runSubagentEnded).toHaveBeenCalledTimes(hasEndedHook ? 1 : 0);
+    expect(getGatewayMethods()).toContain("sessions.delete");
+    const deleteParams = findGatewayRequest("sessions.delete")?.params;
+    expect(deleteParams).toMatchObject({
+      deleteTranscript: true,
+      emitLifecycleHooks: !hasEndedHook,
+    });
+    if (hasEndedHook) {
+      const event = hookArg(hookRunnerMocks.runSubagentEnded);
+      expect(event).toMatchObject({
+        targetSessionKey: expect.stringMatching(/^agent:main:subagent:/),
+        accountId: "work",
+        targetKind: "subagent",
+        reason: "spawn-failed",
+        sendFarewell: true,
+        outcome: "error",
+        error: "Session failed to start",
+      });
+      expect(deleteParams).toMatchObject({ key: event.targetSessionKey });
+    }
+  },
+);

@@ -1,77 +1,140 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { beforeEach, expect, vi } from "vitest";
 
-vi.mock("./docker.js", () => ({
-  execDockerRaw: vi.fn(),
+type OpenRootFileFn = typeof import("../../infra/boundary-file-read.js").openRootFile;
+type BeforeAsyncRead = (fd: number) => Promise<void>;
+
+let actualOpenRootFile: OpenRootFileFn | undefined;
+let beforeAsyncRead: BeforeAsyncRead | undefined;
+
+const hoisted = vi.hoisted(() => ({
+  execDockerRaw: vi.fn<typeof import("./docker.js").execDockerRaw>(),
+  openRootFile: vi.fn<OpenRootFileFn>(),
 }));
 
-vi.mock("../../infra/boundary-file-read.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../infra/boundary-file-read.js")>();
+async function createPathSafetyRuntimeMock() {
+  const actual = await vi.importActual<typeof import("../../infra/boundary-file-read.js")>(
+    "../../infra/boundary-file-read.js",
+  );
+  actualOpenRootFile = actual.openRootFile;
+  const beforeRead = beforeAsyncRead;
   return {
     ...actual,
-    openBoundaryFile: vi.fn(actual.openBoundaryFile),
+    openRootFile: hoisted.openRootFile,
+    readFileDescriptorBounded: beforeRead
+      ? async (...args: Parameters<typeof actual.readFileDescriptorBounded>) => {
+          await beforeRead(args[0]);
+          return actual.readFileDescriptorBounded(...args);
+        }
+      : actual.readFileDescriptorBounded,
   };
-});
+}
 
-import { openBoundaryFile } from "../../infra/boundary-file-read.js";
-import { execDockerRaw } from "./docker.js";
-import * as fsBridgeModule from "./fs-bridge.js";
+vi.mock("../../infra/boundary-file-read.js", createPathSafetyRuntimeMock);
+
+import type {
+  SandboxBackendCommandParams,
+  SandboxFsBridgeContext,
+} from "./backend-handle.types.js";
 import { createSandboxTestContext } from "./test-fixtures.js";
 import type { SandboxContext } from "./types.js";
 
-export const createSandboxFsBridge = fsBridgeModule.createSandboxFsBridge;
+let createSandboxFsBridgeImpl: typeof import("./fs-bridge.js").createSandboxFsBridge;
 
-export const mockedExecDockerRaw = vi.mocked(execDockerRaw);
-export const mockedOpenBoundaryFile = vi.mocked(openBoundaryFile);
-const DOCKER_SCRIPT_INDEX = 5;
-const DOCKER_FIRST_SCRIPT_ARG_INDEX = 7;
-
-export function getDockerScript(args: string[]): string {
-  return String(args[DOCKER_SCRIPT_INDEX] ?? "");
+async function loadFreshFsBridgeModuleForTest(beforeRead?: BeforeAsyncRead) {
+  beforeAsyncRead = beforeRead;
+  vi.resetModules();
+  vi.doMock("../../infra/boundary-file-read.js", createPathSafetyRuntimeMock);
+  const descriptor = Object.getOwnPropertyDescriptor(fsSync.readFile, promisify.custom);
+  if (beforeRead) {
+    const readFileAsync = promisify(fsSync.readFile);
+    // Gate only the promise captured by the fresh bridge; keep native fs APIs intact.
+    Object.defineProperty(fsSync.readFile, promisify.custom, {
+      configurable: true,
+      value: async (...args: Parameters<typeof readFileAsync>) => {
+        if (typeof args[0] === "number") {
+          await beforeRead(args[0]);
+        }
+        return readFileAsync(...args);
+      },
+    });
+  }
+  try {
+    ({ createSandboxFsBridge: createSandboxFsBridgeImpl } = await import("./fs-bridge.js"));
+  } finally {
+    if (beforeRead && descriptor) {
+      Object.defineProperty(fsSync.readFile, promisify.custom, descriptor);
+    } else if (beforeRead) {
+      Reflect.deleteProperty(fsSync.readFile, promisify.custom);
+    }
+  }
 }
 
-export function getDockerArg(args: string[], position: number): string {
-  return String(args[DOCKER_FIRST_SCRIPT_ARG_INDEX + position - 1] ?? "");
+export function createSandboxFsBridge(
+  params: Omit<Parameters<typeof createSandboxFsBridgeImpl>[0], "sandbox"> & {
+    sandbox: SandboxFsBridgeContext;
+  },
+) {
+  const sandbox = params.sandbox;
+  const { containerName } = sandbox;
+  const runShellCommand = ({
+    script,
+    args = [],
+    stdin,
+    allowFailure,
+    signal,
+  }: SandboxBackendCommandParams) =>
+    hoisted.execDockerRaw(
+      ["exec", "-i", containerName, "sh", "-c", script, "openclaw-sandbox-fs", ...args],
+      { input: stdin, allowFailure, signal },
+    );
+  return createSandboxFsBridgeImpl({
+    ...params,
+    sandbox: { ...sandbox, backend: sandbox.backend ?? { runShellCommand } },
+  });
 }
 
-export function getDockerPathArg(args: string[]): string {
-  return getDockerArg(args, 1);
+export const mockedExecDockerRaw = hoisted.execDockerRaw;
+export const mockedOpenRootFile = hoisted.openRootFile;
+// docker exec -i <name> sh -c <script> <argv0> <script arguments...>
+export const getDockerScript = (args: string[]): string => args[5] ?? "";
+export const getDockerArg = (args: string[], position: number): string => args[6 + position] ?? "";
+export const getScriptsFromCalls = (): string[] =>
+  mockedExecDockerRaw.mock.calls.map(([args]) => getDockerScript(args));
+
+export function expectOnlyCanonicalPathCommands() {
+  for (const script of getScriptsFromCalls()) {
+    expect(script).toContain('readlink -n -f -- "$cursor"');
+  }
 }
 
-export function getScriptsFromCalls(): string[] {
-  return mockedExecDockerRaw.mock.calls.map(([args]) => getDockerScript(args));
+export function mockContainerCanonicalPaths(paths: Readonly<Record<string, string>>) {
+  const run = mockedExecDockerRaw.getMockImplementation()!;
+  mockedExecDockerRaw.mockImplementation(async (args, options) => {
+    const canonical = paths[getDockerArg(args, 1)];
+    if (canonical && getDockerScript(args).includes('readlink -n -f -- "$cursor"')) {
+      return dockerExecResult(`${canonical}\n`);
+    }
+    return run(args, options);
+  });
 }
 
-export function findCallByScriptFragment(fragment: string) {
-  return mockedExecDockerRaw.mock.calls.find(([args]) => getDockerScript(args).includes(fragment));
-}
-
-export function findCallsByScriptFragment(fragment: string) {
-  return mockedExecDockerRaw.mock.calls.filter(([args]) =>
-    getDockerScript(args).includes(fragment),
-  );
+export function findCallByDockerArg(position: number, value: string) {
+  return mockedExecDockerRaw.mock.calls.find(([args]) => getDockerArg(args, position) === value);
 }
 
 export function dockerExecResult(stdout: string) {
-  return {
-    stdout: Buffer.from(stdout),
-    stderr: Buffer.alloc(0),
-    code: 0,
-  };
+  return { stdout: Buffer.from(stdout), stderr: Buffer.alloc(0), code: 0 };
 }
 
 export function createSandbox(overrides?: Partial<SandboxContext>): SandboxContext {
   return createSandboxTestContext({
-    overrides: {
-      containerName: "moltbot-sbx-test",
-      ...overrides,
-    },
-    dockerOverrides: {
-      image: "moltbot-sandbox:bookworm-slim",
-      containerPrefix: "moltbot-sbx-",
-    },
+    overrides,
+    dockerOverrides: { image: "openclaw-sandbox:trixie-slim", containerPrefix: "openclaw-sbx-" },
   });
 }
 
@@ -79,7 +142,7 @@ export async function withTempDir<T>(
   prefix: string,
   run: (stateDir: string) => Promise<T>,
 ): Promise<T> {
-  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const stateDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
   try {
     return await run(stateDir);
   } finally {
@@ -87,23 +150,16 @@ export async function withTempDir<T>(
   }
 }
 
-export function installDockerReadMock(params?: { canonicalPath?: string }) {
-  const canonicalPath = params?.canonicalPath;
+function installDockerReadMock() {
   mockedExecDockerRaw.mockImplementation(async (args) => {
     const script = getDockerScript(args);
-    if (script.includes('readlink -f -- "$cursor"')) {
-      return dockerExecResult(`${canonicalPath ?? getDockerArg(args, 1)}\n`);
-    }
-    if (script.includes('stat -c "%F|%s|%Y"')) {
-      return dockerExecResult("regular file|1|2");
-    }
-    if (script.includes('cat -- "$1"')) {
-      return dockerExecResult("content");
-    }
-    if (script.includes("mktemp")) {
-      return dockerExecResult("/workspace/.openclaw-write-b.txt.ABC123\n");
-    }
-    return dockerExecResult("");
+    const responses: [string, string][] = [
+      ['readlink -n -f -- "$cursor"', `${getDockerArg(args, 1)}\n`],
+      ['stat -c "%F|%s|%y"', "regular file|1|2"],
+      ['cat -- "$1"', "content"],
+      ["mktemp", "/workspace/.openclaw-write-b.txt.ABC123\n"],
+    ];
+    return dockerExecResult(responses.find(([token]) => script.includes(token))?.[1] ?? "");
   });
 }
 
@@ -122,11 +178,10 @@ export async function expectMkdirpAllowsExistingDirectory(params?: {
 }) {
   await withTempDir("openclaw-fs-bridge-mkdirp-", async (stateDir) => {
     const workspaceDir = path.join(stateDir, "workspace");
-    const nestedDir = path.join(workspaceDir, "memory", "kemik");
-    await fs.mkdir(nestedDir, { recursive: true });
+    await fs.mkdir(path.join(workspaceDir, "memory/kemik"), { recursive: true });
 
     if (params?.forceBoundaryIoFallback) {
-      mockedOpenBoundaryFile.mockImplementationOnce(async () => ({
+      mockedOpenRootFile.mockImplementationOnce(async () => ({
         ok: false,
         reason: "io",
         error: Object.assign(new Error("EISDIR"), { code: "EISDIR" }),
@@ -134,27 +189,29 @@ export async function expectMkdirpAllowsExistingDirectory(params?: {
     }
 
     const bridge = createSandboxFsBridge({
-      sandbox: createSandbox({
-        workspaceDir,
-        agentWorkspaceDir: workspaceDir,
-      }),
+      sandbox: createSandbox({ workspaceDir, agentWorkspaceDir: workspaceDir }),
     });
 
     await expect(bridge.mkdirp({ filePath: "memory/kemik" })).resolves.toBeUndefined();
 
-    const mkdirCall = findCallByScriptFragment('mkdir -p -- "$2"');
+    const mkdirCall = mockedExecDockerRaw.mock.calls.find(
+      ([args]) =>
+        getDockerScript(args).includes("operation = sys.argv[1]") &&
+        getDockerArg(args, 1) === "mkdirp",
+    );
     expect(mkdirCall).toBeDefined();
-    const mkdirParent = mkdirCall ? getDockerArg(mkdirCall[0], 1) : "";
-    const mkdirBase = mkdirCall ? getDockerArg(mkdirCall[0], 2) : "";
-    expect(mkdirParent).toBe("/workspace/memory");
-    expect(mkdirBase).toBe("kemik");
+    expect(mkdirCall![0].slice(8, 10)).toEqual(["/workspace", "memory/kemik"]);
   });
 }
 
-export function installFsBridgeTestHarness() {
-  beforeEach(() => {
+export function installFsBridgeTestHarness(options?: { beforeAsyncRead?: BeforeAsyncRead }) {
+  beforeEach(async () => {
+    await loadFreshFsBridgeModuleForTest(options?.beforeAsyncRead);
     mockedExecDockerRaw.mockClear();
-    mockedOpenBoundaryFile.mockClear();
+    mockedOpenRootFile.mockClear();
+    if (actualOpenRootFile) {
+      mockedOpenRootFile.mockImplementation(actualOpenRootFile);
+    }
     installDockerReadMock();
   });
 }

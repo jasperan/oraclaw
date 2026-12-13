@@ -1,0 +1,126 @@
+openclaw-board-document {
+  position: fixed;
+  inset: 0;
+  display: block;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.board-document {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+openclaw-board-document > .board-document {
+  flex-direction: column;
+}
+
+/* Document dismissal stays outside the scrollport: a widget menu can occupy
+   the top corner on first paint or after scrolling a later card there. */
+.board-document__close {
+  align-self: flex-end;
+  flex: none;
+  margin: max(4px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 4px;
+}
+
+@media (pointer: coarse) {
+  .board-document__action {
+    min-height: 44px;
+  }
+}
+
+.board-document__content {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.board-document__state {
+  display: grid;
+  flex: 1 1 0;
+  place-items: center;
+  min-width: 0;
+  min-height: 0;
+  padding: 32px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.board-document__choices {
+  grid: auto auto minmax(0, auto) / fit-content(28rem);
+  place-content: safe center;
+  justify-items: start;
+  gap: var(--space-3);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  text-align: start;
+
+  h2,
+  p {
+    margin: 0;
+  }
+
+  > div {
+    display: grid;
+    place-self: stretch;
+    gap: var(--space-2);
+    overflow: auto;
+  }
+
+  > div p {
+    min-width: 0;
+  }
+
+  a {
+    display: grid;
+    align-content: center;
+    min-height: 44px;
+    padding-block: var(--space-1);
+
+    &:focus-visible {
+      outline-offset: -2px;
+    }
+  }
+
+  > div small {
+    display: flex;
+    align-items: baseline;
+    gap: 0.25em;
+
+    span {
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    :last-child {
+      flex: none;
+      max-width: 100%;
+    }
+  }
+
+  button {
+    margin-inline-start: -15px;
+
+    @media (pointer: coarse) {
+      min-height: 44px;
+    }
+  }
+}
+
+.board-document__state--error {
+  color: var(--danger);
+}
+
+.board-document__retry {
+  justify-self: center;
+  color: var(--text);
+}

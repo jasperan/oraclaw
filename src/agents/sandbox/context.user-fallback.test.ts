@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
-import { resolveSandboxDockerUser } from "./context.js";
+// Sandbox user fallback tests cover docker.user resolution from explicit config
+// or workspace ownership.
+import { describe, expect, it, vi } from "vitest";
+import { resolveSandboxDockerUser } from "./docker-user.js";
 import type { SandboxDockerConfig } from "./types.js";
+
+const stat = vi.hoisted(() => vi.fn());
+// mock-isolation: Workspace ownership fixtures must not read the host filesystem.
+vi.mock("node:fs/promises", () => ({ default: { stat } }));
 
 const baseDocker: SandboxDockerConfig = {
   image: "ghcr.io/example/sandbox:latest",
@@ -15,29 +21,44 @@ const baseDocker: SandboxDockerConfig = {
 describe("resolveSandboxDockerUser", () => {
   it("keeps configured docker.user", async () => {
     const resolved = await resolveSandboxDockerUser({
+      backend: "docker",
       docker: { ...baseDocker, user: "2000:2000" },
       workspaceDir: "/tmp/unused",
-      stat: async () => ({ uid: 1000, gid: 1000 }),
     });
     expect(resolved.user).toBe("2000:2000");
   });
 
-  it("falls back to workspace ownership when docker.user is unset", async () => {
+  it.each(["docker", "Docker", "podman"])(
+    "falls back to workspace ownership for %s",
+    async (backend) => {
+      stat.mockResolvedValue({ uid: 1001, gid: 1002 });
+      const resolved = await resolveSandboxDockerUser({
+        backend,
+        docker: baseDocker,
+        workspaceDir: "/tmp/workspace",
+      });
+      expect(resolved.user).toBe("1001:1002");
+    },
+  );
+
+  it("leaves Podman user unset when host ownership IDs are zero", async () => {
+    stat.mockResolvedValue({ uid: 0, gid: 0 });
+    const docker = { ...baseDocker };
     const resolved = await resolveSandboxDockerUser({
-      docker: baseDocker,
+      backend: "podman",
+      docker,
       workspaceDir: "/tmp/workspace",
-      stat: async () => ({ uid: 1001, gid: 1002 }),
     });
-    expect(resolved.user).toBe("1001:1002");
+
+    expect(resolved).toBe(docker);
   });
 
   it("leaves docker.user unset when workspace stat fails", async () => {
+    stat.mockRejectedValue(new Error("ENOENT"));
     const resolved = await resolveSandboxDockerUser({
+      backend: "docker",
       docker: baseDocker,
       workspaceDir: "/tmp/workspace",
-      stat: async () => {
-        throw new Error("ENOENT");
-      },
     });
     expect(resolved.user).toBeUndefined();
   });

@@ -1,0 +1,686 @@
+import type { Message } from "grammy/types";
+import { firstDefined, isSenderIdAllowed } from "openclaw/plugin-sdk/allow-from";
+import { resolveChannelContextVisibilityMode } from "openclaw/plugin-sdk/context-visibility-runtime";
+import { kindFromMime } from "openclaw/plugin-sdk/media-runtime";
+import { resolveChannelMediaLimit } from "openclaw/plugin-sdk/media-store";
+import type { ChannelReplayClaimHandle } from "openclaw/plugin-sdk/persistent-dedupe";
+import {
+  createRuntimeConfigReader,
+  readRuntimeConfig as getRuntimeConfig,
+} from "openclaw/plugin-sdk/runtime-config-snapshot";
+import { createSubsystemLogger, danger } from "openclaw/plugin-sdk/runtime-env";
+import { evaluateSupplementalContextVisibility } from "openclaw/plugin-sdk/security-runtime";
+import { expandTelegramAllowFromWithAccessGroups } from "./access-groups.js";
+import { resolveTelegramAccount, resolveTelegramMediaRuntimeOptions } from "./accounts.js";
+import { isTelegramCloudApiRoot } from "./api-root.js";
+import { normalizeAllowFrom } from "./bot-access.js";
+import { TELEGRAM_BOT_API_FILE_DOWNLOAD_LIMIT_MB } from "./bot-handlers.media.js";
+import {
+  createTelegramMessageContextRuntime,
+  createTelegramMessageSessionRuntime,
+  type TelegramPromptContextMessageSelection,
+} from "./bot-handlers.message-context.js";
+import type { RegisterTelegramHandlerParams } from "./bot-handlers.types.js";
+import type { TelegramMediaRef } from "./bot-message-context.js";
+import type { TelegramMessageContextOptions } from "./bot-message-context.types.js";
+import {
+  createTelegramSpooledReplayDeferredParticipant,
+  createTelegramSpooledReplayParticipant,
+  getTelegramSpooledReplayDeferredParticipant,
+  getTelegramSpooledReplayLifecycle,
+  isTelegramSpooledReplayUpdate,
+  recordTelegramMessageProcessingResult,
+  type TelegramMessageProcessingResult,
+  type TelegramSpooledReplayDeferredParticipant,
+  type TelegramSpooledReplaySettlementHold,
+} from "./bot-processing-outcome.js";
+import { resolveMedia } from "./bot/delivery.resolve-media.js";
+import {
+  describeReplyTarget,
+  resolveTelegramMessageThreadSpec,
+  resolveTelegramPrimaryMedia,
+} from "./bot/helpers.js";
+import type { TelegramContext } from "./bot/types.js";
+import { resolveTelegramScopedGroupConfig } from "./group-config-helpers.js";
+import { selectTelegramSenderMediaMessageIds } from "./group-history-window.js";
+import type { TelegramCachedMessageNode, TelegramReplyChainEntry } from "./message-cache-codec.js";
+import type { TelegramResolvedMedia } from "./message-cache-persistence.js";
+import {
+  claimTelegramMessageDispatchReplay,
+  commitTelegramMessageDispatchReplay,
+  createTelegramMessageDispatchReplayGuard,
+  releaseTelegramMessageDispatchReplay,
+} from "./message-dispatch-dedupe.js";
+import {
+  resolveTelegramInboundMediaUri,
+  resolveTelegramPromptMediaPath,
+} from "./prompt-media-path.js";
+
+// The child file logger never reaches stdout, where container operators look.
+const mediaLog = createSubsystemLogger("telegram/media");
+
+const HOUR_MS = 60 * 60_000;
+const SENDER_MEDIA_MAX_AGE_MS = 2 * 60_000;
+const SENDER_MEDIA_LIMIT = 4;
+// Two batches (attachments, then reply-chain media) fit inside the 5 min adoption watchdog.
+const TELEGRAM_MEDIA_BATCH_BUDGET_MS = 2 * 60_000;
+
+function createMediaBatchBudget(): AbortSignal {
+  const budget = new AbortController();
+  // Never cleared: the batch has no end hook, and an unref'd timer outliving it is harmless.
+  setTimeout(
+    () => budget.abort(new Error("Telegram media budget for this message ran out")),
+    TELEGRAM_MEDIA_BATCH_BUDGET_MS,
+  ).unref?.();
+  return budget.signal;
+}
+
+function resolveRetainedTelegramMedia(params: {
+  media?: TelegramResolvedMedia;
+  sourceMessage: Parameters<typeof resolveMedia>[0]["ctx"]["message"];
+  maxBytes: number;
+  ttlHours?: number;
+}): TelegramMediaRef | undefined {
+  const media = params.media;
+  if (!media || media.size > params.maxBytes) {
+    return undefined;
+  }
+  // The gateway's configured retention sweep owns file expiry. Mirror that
+  // deadline here so reply hydration never polls the filesystem for freshness.
+  if (params.ttlHours !== undefined && media.savedAt + params.ttlHours * HOUR_MS <= Date.now()) {
+    return undefined;
+  }
+  const path = resolveTelegramInboundMediaUri(media.id);
+  const fileName =
+    params.sourceMessage.document?.file_name ??
+    params.sourceMessage.audio?.file_name ??
+    params.sourceMessage.video?.file_name ??
+    params.sourceMessage.animation?.file_name;
+  return path
+    ? {
+        path,
+        kind: media.kind,
+        fileUniqueId: media.fileUniqueId,
+        ...(media.contentType ? { contentType: media.contentType } : {}),
+        ...(fileName ? { fileName } : {}),
+        ...(media.stickerMetadata ? { stickerMetadata: media.stickerMetadata } : {}),
+      }
+    : undefined;
+}
+
+export function createTelegramMessagePipeline({
+  cfg,
+  accountId,
+  ownerAgentId,
+  bot,
+  opts,
+  telegramTransport,
+  runtime,
+  telegramCfg,
+  resolveTelegramGroupConfig,
+  processMessage,
+}: RegisterTelegramHandlerParams) {
+  const { token } = opts;
+  const readConfig = createRuntimeConfigReader(cfg);
+  // Cloud Bot API getFile refuses files over 20 MB, whatever mediaMaxMb says. A local Bot API
+  // server has no download limit; it keeps the 100 MB local default.
+  const cloudApi = isTelegramCloudApiRoot(telegramCfg.apiRoot);
+  const defaultInboundMb = cloudApi ? TELEGRAM_BOT_API_FILE_DOWNLOAD_LIMIT_MB : 100;
+  const resolveInboundMediaLimit = () => {
+    const limit = resolveChannelMediaLimit({ cfg: readConfig(), channel: "telegram", accountId });
+    const defaultBytes = defaultInboundMb * 1024 * 1024;
+    if (cloudApi && (limit.source === "default" || limit.maxBytes >= defaultBytes)) {
+      return { ...limit, maxBytes: defaultBytes, source: "platform" as const };
+    }
+    return limit.source === "default" ? { ...limit, maxBytes: defaultBytes } : limit;
+  };
+  const mediaRuntimeOptions = resolveTelegramMediaRuntimeOptions({
+    cfg,
+    accountId,
+    token,
+    transport: telegramTransport,
+  });
+  // Resolve the ALS owner at operation time; buffered callers retain ownership
+  // after that frame ends by passing their participant signals explicitly.
+  // Each runtime carries one budget shared by every fetch it serves. Inbound media is
+  // fetched before the update is adopted, and the ingress drain retries an update that
+  // has not been adopted after 5 min: that retry holds every later message in the chat.
+  // A batch (an album, a forwarded burst, one message's reply chain) therefore shares one
+  // budget, and the attachment fetch plus the reply-chain fetch stay inside the watchdog.
+  const resolveMediaRuntime = (...explicitSignals: AbortSignal[]) => {
+    const abortSignals = [
+      opts.mediaAbortSignal,
+      opts.fetchAbortSignal,
+      getTelegramSpooledReplayLifecycle()?.abortSignal,
+      ...explicitSignals,
+    ].filter((signal): signal is AbortSignal => signal !== undefined);
+    return {
+      ...mediaRuntimeOptions,
+      resolveLimit: resolveInboundMediaLimit,
+      abortSignal: abortSignals.length > 1 ? AbortSignal.any(abortSignals) : abortSignals[0],
+      budget: createMediaBatchBudget(),
+    };
+  };
+  const sessionRuntime = createTelegramMessageSessionRuntime({
+    accountId,
+    resolveTelegramGroupConfig,
+  });
+  const { resolveTelegramSessionState, resolvePromptContextAmbientWatermark } = sessionRuntime;
+  const {
+    recordMessageForReplyChain,
+    recordMessageResolvedMedia,
+    recordReplyMessageResolvedMedia,
+    resolveCachedMessageThreadSpec,
+    getCachedMessage,
+    buildReplyChainForMessage,
+    toReplyChainEntry,
+    buildPromptContextForMessage,
+  } = createTelegramMessageContextRuntime({
+    cfg,
+    accountId,
+    ownerAgentId,
+    opts,
+    telegramCfg,
+  });
+  const replayGuard = createTelegramMessageDispatchReplayGuard({
+    onDiskError: (error) => {
+      runtime.error?.(danger(`[telegram] message dispatch dedupe store failed: ${String(error)}`));
+    },
+  });
+  const mergeDispatchDedupeClaims = (
+    ...groups: Array<readonly ChannelReplayClaimHandle[] | undefined>
+  ) => [...new Set(groups.flatMap((group) => group ?? []))];
+  const releaseDispatchDedupeClaims = (
+    claims: readonly ChannelReplayClaimHandle[],
+    error?: unknown,
+  ) => {
+    releaseTelegramMessageDispatchReplay({ claims, error });
+  };
+  const commitDispatchDedupeClaims = async (
+    claims: readonly ChannelReplayClaimHandle[],
+    options: { requirePersistent?: boolean } = {},
+  ) => {
+    await commitTelegramMessageDispatchReplay({ guard: replayGuard, claims, ...options });
+  };
+  const settleSpooledReplayParticipants = (
+    participants: readonly TelegramSpooledReplayDeferredParticipant[],
+    result: TelegramMessageProcessingResult,
+  ) => {
+    for (const participant of new Set(participants)) {
+      participant.settle(result);
+    }
+  };
+  const beginSpooledReplaySettlementHolds = (
+    participants: readonly TelegramSpooledReplayDeferredParticipant[],
+  ) => {
+    const holds: TelegramSpooledReplaySettlementHold[] = [];
+    const releaseHolds: TelegramSpooledReplaySettlementHold["release"] = (mode) => {
+      for (const hold of holds) {
+        hold.release(mode);
+      }
+    };
+    for (const participant of new Set(participants)) {
+      const hold = participant.beginSettlementHold();
+      if (!hold) {
+        releaseHolds("replay-pending");
+        const reason = participant.abortSignal.reason;
+        throw reason instanceof Error
+          ? reason
+          : new Error(
+              `telegram spooled replay participant ${participant.key} settled before durable adoption`,
+            );
+      }
+      holds.push(hold);
+    }
+    return releaseHolds;
+  };
+  const claimMessageDispatchDedupe = async (
+    msg: Message,
+    botUserId: number,
+  ): Promise<{ process: true; claims: ChannelReplayClaimHandle[] } | { process: false }> => {
+    const claim = await claimTelegramMessageDispatchReplay({
+      guard: replayGuard,
+      accountId,
+      botUserId,
+      msg,
+    });
+    if (claim.kind === "duplicate") {
+      return { process: false };
+    }
+    return { process: true, claims: claim.kind === "claimed" ? [claim.handle] : [] };
+  };
+
+  const processMessageWithReplyChain = async (params: {
+    ctx: TelegramContext;
+    msg: Message;
+    allMedia: TelegramMediaRef[];
+    promptContextMessageSelection?: TelegramPromptContextMessageSelection;
+    storeAllowFrom: string[];
+    /** Every turn carries its sender's ingress resolution; the host binds it to the context. */
+    options: TelegramMessageContextOptions &
+      Required<Pick<TelegramMessageContextOptions, "channelIngressResolvers">>;
+    dispatchDedupeClaims?: ChannelReplayClaimHandle[];
+    spooledReplayParticipants?: readonly TelegramSpooledReplayDeferredParticipant[];
+    spooledReplayAbortSignal?: AbortSignal;
+    onTurnDeferred?: () => void;
+  }): Promise<TelegramMessageProcessingResult> => {
+    let dispatchDedupeCommitted = false;
+    let spooledReplayFinalResult: TelegramMessageProcessingResult | undefined;
+    let spooledReplayFinalization: Promise<TelegramMessageProcessingResult> | undefined;
+    // Callback-submit retries also set options.spooledReplay without durable ingress.
+    // Media aborts retry only when the update frame or a buffered participant owns replay.
+    const durableMediaReplay =
+      isTelegramSpooledReplayUpdate(params.ctx.update) ||
+      Boolean(params.spooledReplayParticipants?.length);
+    const spooledReplay = params.options?.spooledReplay === true || durableMediaReplay;
+    const explicitParticipants = params.spooledReplayParticipants ?? [];
+    const frameParticipant =
+      spooledReplay &&
+      explicitParticipants.length === 0 &&
+      params.options?.isolateSpooledReplaySettlement !== true
+        ? (getTelegramSpooledReplayDeferredParticipant() ??
+          createTelegramSpooledReplayDeferredParticipant(
+            `message:${params.msg.chat.id}:${params.msg.message_id}`,
+          ) ??
+          undefined)
+        : undefined;
+    const ingressSpooledReplayParticipants = [
+      ...explicitParticipants,
+      ...(frameParticipant ? [frameParticipant] : []),
+    ];
+    const processingParticipant =
+      explicitParticipants.length > 0
+        ? createTelegramSpooledReplayParticipant(
+            `message-processing:${params.msg.chat.id}:${params.msg.message_id}`,
+            explicitParticipants,
+          )
+        : frameParticipant;
+    if (processingParticipant && explicitParticipants.length > 0) {
+      for (const participant of explicitParticipants) {
+        void participant.task.then((result) => {
+          processingParticipant.settle(result);
+        });
+      }
+    }
+    const spooledReplayParticipants = [
+      ...new Set([
+        ...ingressSpooledReplayParticipants,
+        ...(processingParticipant ? [processingParticipant] : []),
+      ]),
+    ];
+    const finalizeSpooledReplayResult = async (
+      result: TelegramMessageProcessingResult,
+    ): Promise<TelegramMessageProcessingResult> => {
+      if (spooledReplayFinalResult) {
+        return spooledReplayFinalResult;
+      }
+      if (spooledReplayFinalization) {
+        return await spooledReplayFinalization;
+      }
+      const finalization = (async () => {
+        if (result.kind === "completed" || result.kind === "dropped") {
+          // Do not cache or settle a durable-adoption failure. Deferred queue
+          // ownership retries this callback with the same spool participants.
+          const releaseSettlementHolds = beginSpooledReplaySettlementHolds(
+            ingressSpooledReplayParticipants,
+          );
+          try {
+            await commitDispatchDedupeClaims(params.dispatchDedupeClaims ?? [], {
+              requirePersistent: true,
+            });
+          } catch (error) {
+            releaseSettlementHolds("replay-pending");
+            throw error;
+          }
+          releaseSettlementHolds("discard-pending");
+          dispatchDedupeCommitted = true;
+        } else {
+          releaseDispatchDedupeClaims(
+            params.dispatchDedupeClaims ?? [],
+            result.kind === "failed-retryable" ? result.error : undefined,
+          );
+        }
+        spooledReplayFinalResult = result;
+        settleSpooledReplayParticipants(spooledReplayParticipants, result);
+        return result;
+      })();
+      spooledReplayFinalization = finalization;
+      try {
+        return await finalization;
+      } finally {
+        if (!spooledReplayFinalResult && spooledReplayFinalization === finalization) {
+          spooledReplayFinalization = undefined;
+        }
+      }
+    };
+    try {
+      // One assembled turn owns one config identity. Reloading below this point
+      // can validate a model pin against a different allowlist than dispatch uses.
+      const runtimeCfg = getRuntimeConfig();
+      const runtimeTelegramCfg = resolveTelegramAccount({ cfg: runtimeCfg, accountId }).config;
+      const replyChainNodes = await buildReplyChainForMessage(params.msg);
+      const isGroupConversation =
+        params.msg.chat.type === "group" || params.msg.chat.type === "supergroup";
+      const scopedThreadId = resolveTelegramMessageThreadSpec(params.msg).id;
+      const { groupConfig, topicConfig } = resolveTelegramScopedGroupConfig(
+        runtimeTelegramCfg,
+        params.msg.chat.id,
+        scopedThreadId,
+      );
+      const scopedAllowFrom = firstDefined(topicConfig?.allowFrom, groupConfig?.allowFrom);
+      const configuredGroupAllowFrom =
+        scopedAllowFrom ??
+        opts.groupAllowFrom ??
+        runtimeTelegramCfg.groupAllowFrom ??
+        runtimeTelegramCfg.allowFrom ??
+        opts.allowFrom;
+      const contextVisibilityMode = resolveChannelContextVisibilityMode({
+        cfg: runtimeCfg,
+        channel: "telegram",
+        accountId,
+      });
+      const shouldHydrateReplyMedia = async (
+        node: Pick<TelegramReplyChainEntry, "senderId">,
+        index: number,
+      ): Promise<boolean> => {
+        if (!isGroupConversation) {
+          return true;
+        }
+        const expandedAllowFrom = await expandTelegramAllowFromWithAccessGroups({
+          cfg: runtimeCfg,
+          allowFrom: configuredGroupAllowFrom,
+          accountId,
+          senderId: node.senderId,
+        });
+        const effectiveAllow = normalizeAllowFrom(expandedAllowFrom);
+        const senderAllowed = effectiveAllow.hasEntries
+          ? isSenderIdAllowed(effectiveAllow, node.senderId, true)
+          : true;
+        return evaluateSupplementalContextVisibility({
+          mode: contextVisibilityMode,
+          kind: index === 0 ? "quote" : "thread",
+          senderAllowed,
+        }).include;
+      };
+      const replyCtx = params.ctx;
+      const mediaRuntime = resolveMediaRuntime(
+        ...spooledReplayParticipants.map((participant) => participant.abortSignal),
+        ...(params.spooledReplayAbortSignal ? [params.spooledReplayAbortSignal] : []),
+      );
+      const replyMedia: TelegramMediaRef[] = [];
+      const replyChain: TelegramReplyChainEntry[] = [];
+      // Only downloaded current media claims its source; an unavailable attachment
+      // must still allow a replied-to copy to hydrate.
+      const seenFileUniqueIds = new Set(
+        params.allMedia.flatMap((media) =>
+          media.fileUniqueId && !media.unavailable ? [media.fileUniqueId] : [],
+        ),
+      );
+      const hydrateMedia = async (
+        sourceMessage: Parameters<typeof resolveMedia>[0]["ctx"]["message"],
+        replyFileId: string,
+        node?: TelegramCachedMessageNode,
+      ): Promise<TelegramMediaRef | undefined> => {
+        let mediaRef: TelegramMediaRef | undefined;
+        try {
+          mediaRuntime.abortSignal?.throwIfAborted();
+          const { maxBytes } = mediaRuntime.resolveLimit();
+          const retainedMedia = resolveRetainedTelegramMedia({
+            media: node?.resolvedMedia,
+            sourceMessage,
+            maxBytes,
+            ttlHours: cfg.attachments?.ttlHours,
+          });
+          if (retainedMedia) {
+            return retainedMedia;
+          }
+          const media = await resolveMedia({
+            ctx: {
+              message: sourceMessage,
+              me: replyCtx.me,
+              getFile: async (signal) => await bot.api.getFile(replyFileId, signal),
+            },
+            maxBytes,
+            ...mediaRuntime,
+          });
+          if (!media) {
+            return undefined;
+          }
+          mediaRef = {
+            path: media.path,
+            kind: media.kind,
+            fileUniqueId: media.fileUniqueId,
+            ...(media.contentType ? { contentType: media.contentType } : {}),
+            ...(media.fileName ? { fileName: media.fileName } : {}),
+            ...(media.stickerMetadata ? { stickerMetadata: media.stickerMetadata } : {}),
+          };
+          if (node) {
+            await recordReplyMessageResolvedMedia({
+              chatId: node.sourceMessage.chat.id,
+              messageId: node.messageId,
+              media,
+              botUserId: replyCtx.me?.id,
+            });
+          }
+        } catch (err) {
+          // Only durable ingress can replay a reply-media abort. Live polling must
+          // preserve the current text instead of acknowledging it without dispatch.
+          if (mediaRuntime.abortSignal?.aborted && durableMediaReplay) {
+            recordTelegramMessageProcessingResult({ kind: "failed-retryable", error: err });
+            throw err;
+          }
+          mediaLog.warn(`reply media fetch failed: ${String(err)}`, {
+            chatId: replyCtx.message.chat.id,
+          });
+        }
+        return mediaRef;
+      };
+      for (const [index, node] of replyChainNodes.entries()) {
+        const replyPrimaryMedia = resolveTelegramPrimaryMedia(node.sourceMessage);
+        const replyFileId = replyPrimaryMedia?.fileRef.file_id;
+        const replyFileUniqueId =
+          node.resolvedMedia?.fileUniqueId ?? replyPrimaryMedia?.fileRef.file_unique_id;
+        const mediaRef =
+          replyFileId &&
+          (!replyFileUniqueId || !seenFileUniqueIds.has(replyFileUniqueId)) &&
+          (await shouldHydrateReplyMedia(node, index))
+            ? await hydrateMedia(node.sourceMessage, replyFileId, node)
+            : undefined;
+        if (mediaRef) {
+          replyMedia.push(mediaRef);
+          if (mediaRef.fileUniqueId) {
+            seenFileUniqueIds.add(mediaRef.fileUniqueId);
+          }
+        }
+        replyChain.push(toReplyChainEntry(node, replyCtx, mediaRef));
+      }
+      // An explicit external reply belongs to this turn, not to the current chat's cache.
+      const externalReply =
+        replyChainNodes.length === 0 && !replyCtx.message.reply_to_message
+          ? replyCtx.message.external_reply
+          : undefined;
+      const externalPrimaryMedia = resolveTelegramPrimaryMedia(externalReply);
+      const externalFileId = externalPrimaryMedia?.fileRef.file_id;
+      const externalFileUniqueId = externalPrimaryMedia?.fileRef.file_unique_id;
+      const externalTarget = externalFileId ? describeReplyTarget(replyCtx.message) : null;
+      if (
+        externalReply &&
+        externalFileId &&
+        externalTarget &&
+        (!externalFileUniqueId || !seenFileUniqueIds.has(externalFileUniqueId)) &&
+        (await shouldHydrateReplyMedia(externalTarget, 0))
+      ) {
+        const mediaRef = await hydrateMedia(externalReply, externalFileId);
+        if (mediaRef) {
+          replyMedia.push(mediaRef);
+        }
+      }
+      const resolveBufferedReplyMedia = async (message: Message) => {
+        const source = message.reply_to_message ?? message.external_reply;
+        const primary = resolveTelegramPrimaryMedia(source);
+        if (!source || !primary) {
+          return undefined;
+        }
+        const uniqueId = primary.fileRef.file_unique_id;
+        if (uniqueId) {
+          const retained = replyMedia.find((media) => media.fileUniqueId === uniqueId);
+          if (retained || seenFileUniqueIds.has(uniqueId)) {
+            return retained;
+          }
+        }
+        const node = message.reply_to_message
+          ? await getCachedMessage(message.chat.id, String(message.reply_to_message.message_id))
+          : undefined;
+        const media = await hydrateMedia(source, primary.fileRef.file_id, node ?? undefined);
+        if (media) {
+          replyMedia.push(media);
+          if (media.fileUniqueId) {
+            seenFileUniqueIds.add(media.fileUniqueId);
+          }
+        }
+        return media;
+      };
+      const promptContextMediaByMessageId = new Map<string, TelegramMediaRef>();
+      const currentMessageId =
+        typeof params.msg.message_id === "number" ? String(params.msg.message_id) : undefined;
+      for (const [index, media] of params.allMedia.entries()) {
+        const messageId = media.sourceMessageId ?? (index === 0 ? currentMessageId : undefined);
+        const promptMediaPath = media.path ? resolveTelegramPromptMediaPath(media.path) : undefined;
+        if (messageId && promptMediaPath) {
+          promptContextMediaByMessageId.set(messageId, {
+            ...media,
+            path: promptMediaPath,
+          });
+        }
+      }
+      for (const entry of replyChain) {
+        const promptMediaPath = entry.mediaPath
+          ? resolveTelegramPromptMediaPath(entry.mediaPath)
+          : undefined;
+        // Stored kinds are typed non-unknown; MIME inference fills gaps and
+        // collapses an "unknown" inference to document for this deliverable-only surface.
+        const inferredKind = kindFromMime(entry.mediaType);
+        const mediaKind =
+          entry.mediaKind ??
+          (inferredKind && inferredKind !== "unknown" ? inferredKind : "document");
+        if (entry.messageId && entry.mediaPath && promptMediaPath) {
+          promptContextMediaByMessageId.set(entry.messageId, {
+            path: promptMediaPath,
+            kind: mediaKind,
+            ...(entry.mediaType ? { contentType: entry.mediaType } : {}),
+          });
+        }
+      }
+      const buildPromptContext = () =>
+        buildPromptContextForMessage(
+          params.ctx,
+          params.msg,
+          replyChainNodes,
+          runtimeCfg,
+          runtimeTelegramCfg,
+          params.options,
+          promptContextMediaByMessageId,
+          params.promptContextMessageSelection,
+        );
+      const promptContext = await buildPromptContext();
+      // "Photo, then @bot in a separate message": the photo skipped download as
+      // unaddressed group media. Context calls this only after the mention gate.
+      const resolveSenderMedia = async () => {
+        const senderId = params.msg.from?.id;
+        if (senderId == null) {
+          return undefined;
+        }
+        const messageIds = selectTelegramSenderMediaMessageIds({
+          promptContext,
+          senderId: String(senderId),
+          sinceMs: params.msg.date * 1000 - SENDER_MEDIA_MAX_AGE_MS,
+        });
+        const photos = [];
+        for (const messageId of messageIds) {
+          const node = await getCachedMessage(params.msg.chat.id, messageId);
+          const primary = resolveTelegramPrimaryMedia(node?.sourceMessage);
+          if (node && primary?.kind === "image") {
+            photos.push({ messageId, node, fileId: primary.fileRef.file_id });
+          }
+        }
+        const media: TelegramMediaRef[] = [];
+        for (const { messageId, node, fileId } of photos.slice(-SENDER_MEDIA_LIMIT)) {
+          const mediaRef = await hydrateMedia(node.sourceMessage, fileId, node);
+          if (!mediaRef) {
+            continue;
+          }
+          media.push({ ...mediaRef, sourceMessageId: messageId });
+          if (mediaRef.fileUniqueId) {
+            seenFileUniqueIds.add(mediaRef.fileUniqueId);
+          }
+          const promptMediaPath = mediaRef.path
+            ? resolveTelegramPromptMediaPath(mediaRef.path)
+            : undefined;
+          if (promptMediaPath) {
+            promptContextMediaByMessageId.set(messageId, { ...mediaRef, path: promptMediaPath });
+          }
+        }
+        return media.length > 0 ? { media, promptContext: await buildPromptContext() } : undefined;
+      };
+      const result = await processMessage({
+        ctx: params.ctx,
+        allMedia: params.allMedia,
+        storeAllowFrom: params.storeAllowFrom,
+        turnContext: {
+          cfg: runtimeCfg,
+          telegramCfg: runtimeTelegramCfg,
+          onDispatchStart: async () => {
+            await commitDispatchDedupeClaims(params.dispatchDedupeClaims ?? []);
+            dispatchDedupeCommitted = true;
+          },
+          onTurnDeferred: params.onTurnDeferred,
+          spooledReplayAbortSignal: params.spooledReplayAbortSignal,
+          spooledReplayParticipant: processingParticipant,
+          finalizeSpooledReplayResult,
+          completeSpooledReplayAfterIrrevocableAdoption: async () =>
+            await finalizeSpooledReplayResult({ kind: "completed" }),
+        },
+        options: params.options,
+        replyMedia,
+        replyChain,
+        resolveBufferedReplyMedia,
+        promptContext,
+        ...(params.allMedia.length === 0 && replyMedia.length === 0 ? { resolveSenderMedia } : {}),
+      });
+      if (spooledReplay) {
+        return await finalizeSpooledReplayResult(result);
+      }
+      if (result.kind === "completed" && !dispatchDedupeCommitted) {
+        await commitDispatchDedupeClaims(params.dispatchDedupeClaims ?? []);
+      } else if (result.kind !== "completed" && !dispatchDedupeCommitted) {
+        releaseDispatchDedupeClaims(params.dispatchDedupeClaims ?? []);
+      }
+      return result;
+    } catch (err) {
+      if (spooledReplay) {
+        return await finalizeSpooledReplayResult({ kind: "failed-retryable", error: err });
+      }
+      if (!dispatchDedupeCommitted) {
+        releaseDispatchDedupeClaims(params.dispatchDedupeClaims ?? [], err);
+      }
+      throw err;
+    }
+  };
+
+  return {
+    resolveMediaRuntime,
+    mergeDispatchDedupeClaims,
+    releaseDispatchDedupeClaims,
+    settleSpooledReplayParticipants,
+    claimMessageDispatchDedupe,
+    resolveTelegramSessionState,
+    resolvePromptContextAmbientWatermark,
+    recordMessageForReplyChain,
+    recordMessageResolvedMedia,
+    resolveCachedMessageThreadSpec,
+    processMessageWithReplyChain,
+  };
+}
+
+export type TelegramMessagePipeline = ReturnType<typeof createTelegramMessagePipeline>;
+export type TelegramMediaRuntime = ReturnType<TelegramMessagePipeline["resolveMediaRuntime"]>;

@@ -1,6 +1,28 @@
 {
   "id": "oracle-storage",
+  "categories": ["memory"],
+  "name": "Oracle AI Database",
+  "description": "OracLaw: Oracle AI Vector Search long-term memory, transcript mirror, and storage locations backed by Oracle AI Database.",
+  "cliCommands": [
+    {
+      "name": "oracle-memory",
+      "description": "Oracle AI Database memory management",
+      "hasSubcommands": true
+    }
+  ],
+  "activation": {
+    "onStartup": false,
+    "onCommands": ["oracle-memory"]
+  },
   "kind": "memory",
+  "contracts": {
+    "tools": ["memory_forget", "memory_recall", "memory_store"],
+    "storageProviders": ["oracle"]
+  },
+  "toolMetadata": {
+    "memory_forget": { "sideEffecting": true },
+    "memory_store": { "sideEffecting": true }
+  },
   "uiHints": {
     "serviceUrl": {
       "label": "Service URL",
@@ -24,6 +46,10 @@
     "hybridSearch": {
       "label": "Hybrid Search",
       "help": "Use hybrid keyword+vector search (vs pure vector)"
+    },
+    "transcriptMirror": {
+      "label": "Transcript Mirror",
+      "help": "Mirror each completed agent run into ORACLAW_TRANSCRIPTS (idempotent, skips incognito sessions)"
     },
     "maxResults": {
       "label": "Max Results",
@@ -53,6 +79,9 @@
         "type": "boolean"
       },
       "hybridSearch": {
+        "type": "boolean"
+      },
+      "transcriptMirror": {
         "type": "boolean"
       },
       "maxResults": {

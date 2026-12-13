@@ -1,16 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
+import { resolveConfigForRead } from "../config/io.read-helpers.js";
+import { setConfigResolutionFacts } from "../config/resolution-facts.js";
+import { resolveGatewayCredentialsWithSecretInputs } from "./credentials-secret-inputs.js";
 import {
   resolveGatewayCredentialsFromConfig,
   resolveGatewayCredentialsFromValues,
 } from "./credentials.js";
 
-function cfg(input: Partial<OpenClawConfig>): OpenClawConfig {
-  return input as OpenClawConfig;
-}
-
 type ResolveFromConfigInput = Parameters<typeof resolveGatewayCredentialsFromConfig>[0];
 type GatewayConfig = NonNullable<OpenClawConfig["gateway"]>;
+type ResolveFromConfigOverrides = Partial<Omit<ResolveFromConfigInput, "cfg">>;
 
 const DEFAULT_GATEWAY_AUTH = { token: "config-token", password: "config-password" }; // pragma: allowlist secret
 const DEFAULT_REMOTE_AUTH = { token: "remote-token", password: "remote-password" }; // pragma: allowlist secret
@@ -18,509 +18,290 @@ const DEFAULT_GATEWAY_ENV = {
   OPENCLAW_GATEWAY_TOKEN: "env-token",
   OPENCLAW_GATEWAY_PASSWORD: "env-password", // pragma: allowlist secret
 } as NodeJS.ProcessEnv;
+const EMPTY_GATEWAY_ENV = {} as NodeJS.ProcessEnv;
 
-function resolveGatewayCredentialsFor(
-  gateway: GatewayConfig,
-  overrides: Partial<Omit<ResolveFromConfigInput, "cfg" | "env">> = {},
-) {
-  return resolveGatewayCredentialsFromConfig({
-    cfg: cfg({ gateway }),
-    env: DEFAULT_GATEWAY_ENV,
-    ...overrides,
-  });
+function envSecretRef(id: string) {
+  return { source: "env", provider: "default", id } as const;
 }
 
-function expectEnvGatewayCredentials(resolved: { token?: string; password?: string }) {
-  expect(resolved).toEqual({
-    token: "env-token",
-    password: "env-password", // pragma: allowlist secret
-  });
+function gatewayConfig(gateway: GatewayConfig, secretProvider = false): OpenClawConfig {
+  return {
+    gateway,
+    ...(secretProvider && { secrets: { providers: { default: { source: "env" as const } } } }),
+  };
 }
 
-function resolveRemoteModeWithRemoteCredentials(
-  overrides: Partial<Omit<ResolveFromConfigInput, "cfg" | "env">> = {},
-) {
-  return resolveGatewayCredentialsFor(
-    {
-      mode: "remote",
-      remote: DEFAULT_REMOTE_AUTH,
-      auth: DEFAULT_GATEWAY_AUTH,
-    },
-    overrides,
+function authoredConfig(authored: string, env: NodeJS.ProcessEnv, mode?: "local") {
+  const read = resolveConfigForRead(
+    { gateway: { ...(mode && { mode }), auth: { mode: "token", token: authored } } },
+    env,
   );
+  const config = read.resolvedConfigRaw as OpenClawConfig;
+  setConfigResolutionFacts(config, read.resolutionFacts);
+  return config;
 }
 
-function resolveLocalModeWithUnresolvedPassword(mode: "none" | "trusted-proxy") {
-  return resolveGatewayCredentialsFromConfig({
-    cfg: {
-      gateway: {
-        mode: "local",
-        auth: {
-          mode,
-          password: { source: "env", provider: "default", id: "MISSING_GATEWAY_PASSWORD" },
-        },
-      },
-      secrets: {
-        providers: {
-          default: { source: "env" },
-        },
-      },
-    } as unknown as OpenClawConfig,
-    env: {} as NodeJS.ProcessEnv,
-    includeLegacyEnv: false,
-  });
-}
+const ENV_AUTH = { token: "env-token", password: "env-password" }; // pragma: allowlist secret
+const NO_AUTH = { token: undefined, password: undefined };
+const TRUSTED_PROXY_PASSWORD = "local-trusted-proxy-password"; // pragma: allowlist secret
+const local = (auth: GatewayConfig["auth"], remote?: GatewayConfig["remote"]): GatewayConfig => ({
+  mode: "local",
+  auth,
+  ...(remote && { remote }),
+});
+const remote = (
+  credentials: GatewayConfig["remote"],
+  auth: GatewayConfig["auth"] = {},
+): GatewayConfig => ({
+  mode: "remote",
+  auth,
+  remote: { url: "wss://gateway.example", ...credentials },
+});
+const withoutEnv = { env: EMPTY_GATEWAY_ENV };
+const remoteOnly = {
+  remoteTokenFallback: "remote-only",
+  remotePasswordFallback: "remote-only",
+} as const;
+type CredentialCase = [
+  string,
+  GatewayConfig,
+  object | string,
+  ResolveFromConfigOverrides?,
+  boolean?,
+];
+const unavailable = (
+  name: string,
+  gateway: GatewayConfig,
+  path: string,
+  options: ResolveFromConfigOverrides = {},
+): CredentialCase => [name, gateway, path, { ...withoutEnv, ...options }, true];
 
 describe("resolveGatewayCredentialsFromConfig", () => {
-  it("prefers explicit credentials over config and environment", () => {
-    const resolved = resolveGatewayCredentialsFor(
-      {
-        auth: DEFAULT_GATEWAY_AUTH,
-      },
-      {
-        explicitAuth: { token: "explicit-token", password: "explicit-password" }, // pragma: allowlist secret
-      },
+  const explicitAuth = { token: "explicit-token", password: "explicit-password" }; // pragma: allowlist secret
+  const missingPassword = envSecretRef("MISSING_GATEWAY_PASSWORD");
+  const missingLocalToken = { mode: "token", token: envSecretRef("MISSING_LOCAL_TOKEN") } as const;
+  const cases: CredentialCase[] = [
+    ["prefers explicit auth", { auth: DEFAULT_GATEWAY_AUTH }, explicitAuth, { explicitAuth }],
+    ["local env-first", local(DEFAULT_GATEWAY_AUTH), ENV_AUTH, { localPrecedence: "env-first" }],
+    [
+      "remote precedence overrides",
+      remote(DEFAULT_REMOTE_AUTH, DEFAULT_GATEWAY_AUTH),
+      { token: "env-token", password: "remote-password" },
+      { remoteTokenPrecedence: "env-first", remotePasswordPrecedence: "remote-first" },
+    ],
+    [
+      "remote-only fallback",
+      remote({ token: "remote-token" }, DEFAULT_GATEWAY_AUTH),
+      { token: "remote-token", password: undefined },
+      remoteOnly,
+    ],
+    [
+      "remote mode override",
+      local(DEFAULT_GATEWAY_AUTH, DEFAULT_REMOTE_AUTH),
+      DEFAULT_REMOTE_AUTH,
+      { modeOverride: "remote", remotePasswordPrecedence: "remote-first" },
+    ],
+    [
+      "isolates CLI URL overrides",
+      { auth: DEFAULT_GATEWAY_AUTH },
+      {},
+      { urlOverride: "wss://example.com" },
+    ],
+    [
+      "uses env auth for env URL overrides",
+      { auth: DEFAULT_GATEWAY_AUTH },
+      ENV_AUTH,
+      { urlOverride: "wss://example.com", urlOverrideSource: "env" },
+    ],
+    ["keeps env ahead of remote fallback", local({}, DEFAULT_REMOTE_AUTH), ENV_AUTH],
+    [
+      "falls back to remote when local auth is missing",
+      local({}, DEFAULT_REMOTE_AUTH),
+      DEFAULT_REMOTE_AUTH,
+      withoutEnv,
+    ],
+    [
+      "fails closed on env-template local tokens",
+      local({ mode: "token", token: "${OPENCLAW_GATEWAY_TOKEN}" }),
+      "gateway.auth.token",
+      { env: { OPENCLAW_GATEWAY_TOKEN: "env-token" } },
+    ],
+    [
+      "ignores unresolved password in none mode",
+      local({ mode: "none", password: missingPassword }),
+      NO_AUTH,
+      withoutEnv,
+      true,
+    ],
+    unavailable(
+      "requires trusted-proxy password resolution",
+      local({ mode: "trusted-proxy", password: missingPassword }),
+      "gateway.auth.password",
+    ),
+    [
+      "uses local trusted-proxy password",
+      local({ mode: "trusted-proxy", password: TRUSTED_PROXY_PASSWORD }),
+      { token: undefined, password: TRUSTED_PROXY_PASSWORD },
+      withoutEnv,
+    ],
+    [
+      "does not borrow remote trusted-proxy password",
+      local({ mode: "trusted-proxy" }, { password: DEFAULT_REMOTE_AUTH.password }),
+      NO_AUTH,
+      withoutEnv,
+    ],
+    [
+      "ignores local refs in remote-only mode",
+      remote({}, missingLocalToken),
+      NO_AUTH,
+      { ...withoutEnv, ...remoteOnly },
+      true,
+    ],
+    unavailable(
+      "requires local refs when fallback is enabled",
+      remote({}, missingLocalToken),
+      "gateway.auth.token",
+      { remoteTokenFallback: "remote-env-local", remotePasswordFallback: "remote-only" },
+    ),
+    [
+      "uses remote password despite unresolved token",
+      remote({
+        token: envSecretRef("MISSING_REMOTE_TOKEN"),
+        password: DEFAULT_REMOTE_AUTH.password,
+      }),
+      { token: undefined, password: DEFAULT_REMOTE_AUTH.password },
+      withoutEnv,
+      true,
+    ],
+  ];
+  for (const credential of ["token", "password"] as const) {
+    cases.push(
+      unavailable(
+        "fails closed on unresolved local " + credential,
+        local(
+          {
+            mode: credential,
+            [credential]: envSecretRef("MISSING_LOCAL_" + credential.toUpperCase()),
+          },
+          { [credential]: "remote-" + credential },
+        ),
+        "gateway.auth." + credential,
+      ),
+      unavailable(
+        "requires remote " + credential + " resolution",
+        remote({ [credential]: envSecretRef("MISSING_REMOTE_" + credential.toUpperCase()) }),
+        "gateway.remote." + credential,
+        {
+          [credential === "token" ? "remoteTokenFallback" : "remotePasswordFallback"]:
+            "remote-only",
+        },
+      ),
     );
-    expect(resolved).toEqual({
-      token: "explicit-token",
-      password: "explicit-password", // pragma: allowlist secret
-    });
-  });
-
-  it("returns empty credentials when url override is used without explicit auth", () => {
-    const resolved = resolveGatewayCredentialsFor(
-      {
-        auth: DEFAULT_GATEWAY_AUTH,
-      },
-      {
-        urlOverride: "wss://example.com",
-      },
-    );
-    expect(resolved).toEqual({});
-  });
-
-  it("uses env credentials for env-sourced url overrides", () => {
-    const resolved = resolveGatewayCredentialsFor(
-      {
-        auth: DEFAULT_GATEWAY_AUTH,
-      },
-      {
-        urlOverride: "wss://example.com",
-        urlOverrideSource: "env",
-      },
-    );
-    expectEnvGatewayCredentials(resolved);
-  });
-
-  it("uses local-mode environment values before local config", () => {
-    const resolved = resolveGatewayCredentialsFor({
-      mode: "local",
-      auth: DEFAULT_GATEWAY_AUTH,
-    });
-    expectEnvGatewayCredentials(resolved);
-  });
-
-  it("uses config-first local token precedence inside gateway service runtime", () => {
-    const resolved = resolveGatewayCredentialsFromConfig({
-      cfg: cfg({
-        gateway: {
-          mode: "local",
-          auth: { token: "config-token", password: "config-password" }, // pragma: allowlist secret
-        },
-      }),
-      env: {
-        OPENCLAW_GATEWAY_TOKEN: "env-token",
-        OPENCLAW_GATEWAY_PASSWORD: "env-password", // pragma: allowlist secret
-        OPENCLAW_SERVICE_KIND: "gateway",
-      } as NodeJS.ProcessEnv,
-    });
-    expect(resolved).toEqual({
-      token: "config-token",
-      password: "env-password", // pragma: allowlist secret
-    });
-  });
-
-  it("falls back to remote credentials in local mode when local auth is missing", () => {
-    const resolved = resolveGatewayCredentialsFromConfig({
-      cfg: cfg({
-        gateway: {
-          mode: "local",
-          remote: { token: "remote-token", password: "remote-password" }, // pragma: allowlist secret
-          auth: {},
-        },
-      }),
-      env: {} as NodeJS.ProcessEnv,
-      includeLegacyEnv: false,
-    });
-    expect(resolved).toEqual({
-      token: "remote-token",
-      password: "remote-password", // pragma: allowlist secret
-    });
-  });
-
-  it("throws when local password auth relies on an unresolved SecretRef", () => {
-    expect(() =>
-      resolveGatewayCredentialsFromConfig({
-        cfg: {
-          gateway: {
-            mode: "local",
-            auth: {
-              mode: "password",
-              password: { source: "env", provider: "default", id: "MISSING_GATEWAY_PASSWORD" },
-            },
-          },
-          secrets: {
-            providers: {
-              default: { source: "env" },
-            },
-          },
-        } as unknown as OpenClawConfig,
-        env: {} as NodeJS.ProcessEnv,
-        includeLegacyEnv: false,
-      }),
-    ).toThrow("gateway.auth.password");
-  });
-
-  it("treats env-template local tokens as SecretRefs instead of plaintext", () => {
-    const resolved = resolveGatewayCredentialsFromConfig({
-      cfg: cfg({
-        gateway: {
-          mode: "local",
-          auth: {
-            mode: "token",
-            token: "${OPENCLAW_GATEWAY_TOKEN}",
-          },
-        },
-      }),
-      env: {
-        OPENCLAW_GATEWAY_TOKEN: "env-token",
-      } as NodeJS.ProcessEnv,
-      includeLegacyEnv: false,
-    });
-
-    expect(resolved).toEqual({
-      token: "env-token",
-      password: undefined,
-    });
-  });
-
-  it("throws when env-template local token SecretRef is unresolved in token mode", () => {
-    expect(() =>
-      resolveGatewayCredentialsFromConfig({
-        cfg: cfg({
-          gateway: {
-            mode: "local",
-            auth: {
-              mode: "token",
-              token: "${OPENCLAW_GATEWAY_TOKEN}",
-            },
-          },
-        }),
-        env: {} as NodeJS.ProcessEnv,
-        includeLegacyEnv: false,
-      }),
-    ).toThrow("gateway.auth.token");
-  });
-
-  it("ignores unresolved local password ref when local auth mode is none", () => {
-    const resolved = resolveLocalModeWithUnresolvedPassword("none");
-    expect(resolved).toEqual({
-      token: undefined,
-      password: undefined,
-    });
-  });
-
-  it("ignores unresolved local password ref when local auth mode is trusted-proxy", () => {
-    const resolved = resolveLocalModeWithUnresolvedPassword("trusted-proxy");
-    expect(resolved).toEqual({
-      token: undefined,
-      password: undefined,
-    });
-  });
-
-  it("keeps local credentials ahead of remote fallback in local mode", () => {
-    const resolved = resolveGatewayCredentialsFromConfig({
-      cfg: cfg({
-        gateway: {
-          mode: "local",
-          remote: { token: "remote-token", password: "remote-password" }, // pragma: allowlist secret
-          auth: { token: "local-token", password: "local-password" }, // pragma: allowlist secret
-        },
-      }),
-      env: {} as NodeJS.ProcessEnv,
-      includeLegacyEnv: false,
-    });
-    expect(resolved).toEqual({
-      token: "local-token",
-      password: "local-password", // pragma: allowlist secret
-    });
-  });
-
-  it("uses remote-mode remote credentials before env and local config", () => {
-    const resolved = resolveRemoteModeWithRemoteCredentials();
-    expect(resolved).toEqual({
-      token: "remote-token",
-      password: "env-password", // pragma: allowlist secret
-    });
-  });
-
-  it("falls back to env/config when remote mode omits remote credentials", () => {
-    const resolved = resolveGatewayCredentialsFor({
-      mode: "remote",
-      remote: {},
-      auth: DEFAULT_GATEWAY_AUTH,
-    });
-    expectEnvGatewayCredentials(resolved);
-  });
-
-  it("supports env-first password override in remote mode for gateway call path", () => {
-    const resolved = resolveRemoteModeWithRemoteCredentials({
-      remotePasswordPrecedence: "env-first", // pragma: allowlist secret
-    });
-    expect(resolved).toEqual({
-      token: "remote-token",
-      password: "env-password", // pragma: allowlist secret
-    });
-  });
-
-  it("supports env-first token precedence in remote mode", () => {
-    const resolved = resolveRemoteModeWithRemoteCredentials({
-      remoteTokenPrecedence: "env-first",
-      remotePasswordPrecedence: "remote-first", // pragma: allowlist secret
-    });
-    expect(resolved).toEqual({
-      token: "env-token",
-      password: "remote-password", // pragma: allowlist secret
-    });
-  });
-
-  it("supports remote-only password fallback for strict remote override call sites", () => {
-    const resolved = resolveGatewayCredentialsFor(
-      {
-        mode: "remote",
-        remote: { token: "remote-token" },
-        auth: DEFAULT_GATEWAY_AUTH,
-      },
-      {
-        remotePasswordFallback: "remote-only", // pragma: allowlist secret
-      },
-    );
-    expect(resolved).toEqual({
-      token: "remote-token",
-      password: undefined,
-    });
-  });
-
-  it("supports remote-only token fallback for strict remote override call sites", () => {
-    const resolved = resolveGatewayCredentialsFromConfig({
-      cfg: cfg({
-        gateway: {
-          mode: "remote",
-          remote: { url: "wss://gateway.example" },
-          auth: { token: "local-token" },
-        },
-      }),
-      env: {
-        OPENCLAW_GATEWAY_TOKEN: "env-token",
-      } as NodeJS.ProcessEnv,
-      remoteTokenFallback: "remote-only",
-    });
-    expect(resolved.token).toBeUndefined();
-  });
-
-  it("throws when remote token auth relies on an unresolved SecretRef", () => {
-    expect(() =>
-      resolveGatewayCredentialsFromConfig({
-        cfg: {
-          gateway: {
-            mode: "remote",
-            remote: {
-              url: "wss://gateway.example",
-              token: { source: "env", provider: "default", id: "MISSING_REMOTE_TOKEN" },
-            },
-            auth: {},
-          },
-          secrets: {
-            providers: {
-              default: { source: "env" },
-            },
-          },
-        } as unknown as OpenClawConfig,
-        env: {} as NodeJS.ProcessEnv,
-        includeLegacyEnv: false,
-        remoteTokenFallback: "remote-only",
-      }),
-    ).toThrow("gateway.remote.token");
-  });
-
-  function createRemoteConfigWithMissingLocalTokenRef() {
-    return {
-      gateway: {
-        mode: "remote",
-        remote: {
-          url: "wss://gateway.example",
-        },
-        auth: {
-          mode: "token",
-          token: { source: "env", provider: "default", id: "MISSING_LOCAL_TOKEN" },
-        },
-      },
-      secrets: {
-        providers: {
-          default: { source: "env" },
-        },
-      },
-    } as unknown as OpenClawConfig;
   }
-
-  it("ignores unresolved local token ref in remote-only mode when local auth mode is token", () => {
-    const resolved = resolveGatewayCredentialsFromConfig({
-      cfg: createRemoteConfigWithMissingLocalTokenRef(),
-      env: {} as NodeJS.ProcessEnv,
-      includeLegacyEnv: false,
-      remoteTokenFallback: "remote-only",
-      remotePasswordFallback: "remote-only", // pragma: allowlist secret
-    });
-    expect(resolved).toEqual({
-      token: undefined,
-      password: undefined,
-    });
-  });
-
-  it("throws for unresolved local token ref in remote mode when local fallback is enabled", () => {
-    expect(() =>
+  it.each(cases)("%s", (_name, gateway, expected, options, secretProvider) => {
+    const resolve = () =>
       resolveGatewayCredentialsFromConfig({
-        cfg: createRemoteConfigWithMissingLocalTokenRef(),
-        env: {} as NodeJS.ProcessEnv,
-        includeLegacyEnv: false,
-        remoteTokenFallback: "remote-env-local",
-        remotePasswordFallback: "remote-only", // pragma: allowlist secret
-      }),
-    ).toThrow("gateway.auth.token");
+        cfg: gatewayConfig(gateway, secretProvider),
+        env: DEFAULT_GATEWAY_ENV,
+        ...options,
+      });
+    if (typeof expected === "string") {
+      expect(resolve).toThrow(expected);
+    } else {
+      expect(resolve()).toStrictEqual(expected);
+    }
   });
 
-  it("does not throw for unresolved remote token ref when password is available", () => {
-    const resolved = resolveGatewayCredentialsFromConfig({
-      cfg: {
-        gateway: {
-          mode: "remote",
-          remote: {
-            url: "wss://gateway.example",
-            token: { source: "env", provider: "default", id: "MISSING_REMOTE_TOKEN" },
-            password: "remote-password", // pragma: allowlist secret
-          },
-          auth: {},
-        },
-        secrets: {
-          providers: {
-            default: { source: "env" },
-          },
-        },
-      } as unknown as OpenClawConfig,
-      env: {} as NodeJS.ProcessEnv,
-      includeLegacyEnv: false,
-    });
-    expect(resolved).toEqual({
-      token: undefined,
-      password: "remote-password", // pragma: allowlist secret
-    });
-  });
-
-  it("throws when remote password auth relies on an unresolved SecretRef", () => {
-    expect(() =>
+  it("suppresses both env and local token fallback for strict remote overrides", () => {
+    expect(
       resolveGatewayCredentialsFromConfig({
-        cfg: {
-          gateway: {
-            mode: "remote",
-            remote: {
-              url: "wss://gateway.example",
-              password: { source: "env", provider: "default", id: "MISSING_REMOTE_PASSWORD" },
-            },
-            auth: {},
-          },
-          secrets: {
-            providers: {
-              default: { source: "env" },
-            },
-          },
-        } as unknown as OpenClawConfig,
-        env: {} as NodeJS.ProcessEnv,
-        includeLegacyEnv: false,
-        remotePasswordFallback: "remote-only", // pragma: allowlist secret
-      }),
-    ).toThrow("gateway.remote.password");
-  });
-
-  it("can disable legacy CLAWDBOT env fallback", () => {
-    const resolved = resolveGatewayCredentialsFromConfig({
-      cfg: cfg({
-        gateway: {
-          mode: "local",
-        },
-      }),
-      env: {
-        CLAWDBOT_GATEWAY_TOKEN: "legacy-token",
-        CLAWDBOT_GATEWAY_PASSWORD: "legacy-password", // pragma: allowlist secret
-      } as NodeJS.ProcessEnv,
-      includeLegacyEnv: false,
-    });
-    expect(resolved).toEqual({ token: undefined, password: undefined });
+        cfg: gatewayConfig(remote({}, { token: "local-token" })),
+        env: { OPENCLAW_GATEWAY_TOKEN: "env-token" },
+        remoteTokenFallback: "remote-only",
+      }).token,
+    ).toBeUndefined();
   });
 });
 
+describe("resolveGatewayCredentialsWithSecretInputs", () => {
+  it.each([
+    ["pending bare shorthand", "$SOURCE", {}, { SOURCE: "${OTHER}" }, true],
+    ["substituted template-looking literal", "${SOURCE}", { SOURCE: "${OTHER}" }, {}, false],
+  ] satisfies [string, string, NodeJS.ProcessEnv, NodeJS.ProcessEnv, boolean][])(
+    "classifies and materializes authored provenance atomically: %s",
+    async (_name, authored, readEnv, runtimeEnv, pending) => {
+      const config = authoredConfig(authored, readEnv, "local");
+      const resolve = () =>
+        resolveGatewayCredentialsFromConfig({ cfg: config, env: EMPTY_GATEWAY_ENV });
+      const expected = { token: "${OTHER}", password: undefined };
+      if (pending) {
+        expect(resolve).toThrow("gateway.auth.token");
+      } else {
+        expect(resolve()).toEqual(expected);
+      }
+      await expect(
+        resolveGatewayCredentialsWithSecretInputs({
+          config,
+          env: runtimeEnv,
+        }),
+      ).resolves.toEqual(expected);
+    },
+  );
+
+  it.each([
+    ["token", true],
+    ["password", true],
+    ["token", false],
+    ["password", false],
+  ] as const)(
+    "resolves config-first %s only when available (%s)",
+    async (credential, available) => {
+      const id = `${available ? "CONFIG_FIRST" : "MISSING_CONFIG_FIRST"}_${credential.toUpperCase()}`;
+      const ref = envSecretRef(id);
+      const config = gatewayConfig(
+        {
+          mode: "local",
+          auth: credential === "token" ? { token: ref } : { mode: "password", password: ref },
+        },
+        true,
+      );
+      const result = resolveGatewayCredentialsWithSecretInputs({
+        config,
+        env: {
+          [`OPENCLAW_GATEWAY_${credential.toUpperCase()}`]: `env-${credential}`,
+          ...(available && { [id]: `config-first-${credential}` }),
+        },
+      });
+      if (available) {
+        await expect(result).resolves.toEqual({
+          ...NO_AUTH,
+          [credential]: `config-first-${credential}`,
+        });
+      } else {
+        await expect(result).rejects.toThrow(`gateway.auth.${credential}`);
+      }
+    },
+  );
+});
+
 describe("resolveGatewayCredentialsFromValues", () => {
-  it("supports config-first precedence for token/password", () => {
-    const resolved = resolveGatewayCredentialsFromValues({
-      configToken: "config-token",
-      configPassword: "config-password", // pragma: allowlist secret
-      env: {
-        OPENCLAW_GATEWAY_TOKEN: "env-token",
-        OPENCLAW_GATEWAY_PASSWORD: "env-password", // pragma: allowlist secret
-      } as NodeJS.ProcessEnv,
-      includeLegacyEnv: false,
-      tokenPrecedence: "config-first",
-      passwordPrecedence: "config-first", // pragma: allowlist secret
-    });
-    expect(resolved).toEqual({
-      token: "config-token",
-      password: "config-password", // pragma: allowlist secret
-    });
-  });
-
-  it("uses env-first precedence by default", () => {
-    const resolved = resolveGatewayCredentialsFromValues({
-      configToken: "config-token",
-      configPassword: "config-password", // pragma: allowlist secret
-      env: {
-        OPENCLAW_GATEWAY_TOKEN: "env-token",
-        OPENCLAW_GATEWAY_PASSWORD: "env-password", // pragma: allowlist secret
-      } as NodeJS.ProcessEnv,
-    });
-    expect(resolved).toEqual({
-      token: "env-token",
-      password: "env-password", // pragma: allowlist secret
-    });
-  });
-
-  it("rejects unresolved env var placeholders in config credentials", () => {
-    const resolved = resolveGatewayCredentialsFromValues({
-      configToken: "${OPENCLAW_GATEWAY_TOKEN}",
-      configPassword: "${OPENCLAW_GATEWAY_PASSWORD}",
-      env: {} as NodeJS.ProcessEnv,
-      tokenPrecedence: "config-first",
-      passwordPrecedence: "config-first", // pragma: allowlist secret
-    });
-    expect(resolved).toEqual({ token: undefined, password: undefined });
-  });
-
-  it("accepts config credentials that do not contain env var references", () => {
-    const resolved = resolveGatewayCredentialsFromValues({
-      configToken: "real-token-value",
-      configPassword: "real-password", // pragma: allowlist secret
-      env: {} as NodeJS.ProcessEnv,
-      tokenPrecedence: "config-first",
-      passwordPrecedence: "config-first", // pragma: allowlist secret
-    });
-    expect(resolved).toEqual({ token: "real-token-value", password: "real-password" }); // pragma: allowlist secret
+  it.each([
+    ["prefers config", DEFAULT_GATEWAY_AUTH, DEFAULT_GATEWAY_ENV, DEFAULT_GATEWAY_AUTH],
+    [
+      "rejects unresolved placeholders",
+      { token: "${OPENCLAW_GATEWAY_TOKEN}", password: "${OPENCLAW_GATEWAY_PASSWORD}" },
+      EMPTY_GATEWAY_ENV,
+      NO_AUTH,
+    ],
+  ])("%s", (_name, config, env, expected) => {
+    expect(
+      resolveGatewayCredentialsFromValues({
+        configToken: config.token,
+        configPassword: config.password,
+        env,
+        tokenPrecedence: "config-first",
+        passwordPrecedence: "config-first", // pragma: allowlist secret
+      }),
+    ).toEqual(expected);
   });
 });

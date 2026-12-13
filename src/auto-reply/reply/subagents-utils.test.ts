@@ -1,132 +1,146 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SubagentRunRecord } from "../../agents/subagent-registry.js";
-import {
-  resolveSubagentLabel,
-  resolveSubagentTargetFromRuns,
-  sortSubagentRuns,
-} from "./subagents-utils.js";
+import { expect, it } from "vitest";
+import type { SubagentRunRecord } from "../../agents/subagents/registry/subagent-registry.js";
+import { buildSubagentRunView } from "../../agents/subagents/registry/subagent-run-view.js";
+import { resolveSubagentEntryForToken } from "./commands-subagents/shared.js";
+import { resolveSubagentLabel } from "./subagents-utils.js";
 
-const NOW_MS = 1_700_000_000_000;
-
-function makeRun(overrides: Partial<SubagentRunRecord>): SubagentRunRecord {
-  const id = overrides.runId ?? "run-default";
+const now = 1_700_000_000_000;
+type RunOverrides = Partial<Omit<SubagentRunRecord, "execution">> & {
+  startedAt?: number;
+  endedAt?: number;
+};
+function run(runId: string, overrides: RunOverrides = {}): SubagentRunRecord {
+  const { startedAt, endedAt, ...fields } = overrides;
   return {
-    runId: id,
-    childSessionKey: overrides.childSessionKey ?? `agent:main:subagent:${id}`,
-    requesterSessionKey: overrides.requesterSessionKey ?? "agent:main:main",
-    requesterDisplayKey: overrides.requesterDisplayKey ?? "main",
-    task: overrides.task ?? "default task",
-    cleanup: overrides.cleanup ?? "keep",
-    createdAt: overrides.createdAt ?? NOW_MS - 2_000,
-    ...overrides,
+    runId,
+    childSessionKey: `agent:main:subagent:${runId}`,
+    requesterSessionKey: "agent:main:main",
+    requesterDisplayKey: "main",
+    task: "default task",
+    cleanup: "keep",
+    createdAt: now - 2_000,
+    ...fields,
+    execution:
+      endedAt === undefined
+        ? { status: "running", startedAt }
+        : { status: "terminal", startedAt, endedAt },
   };
 }
+const view = (runs: SubagentRunRecord[]) =>
+  buildSubagentRunView({ runs, now, countPendingDescendantRuns: () => 0, recentMinutes: 30 });
 
-function resolveTarget(runs: SubagentRunRecord[], token: string | undefined) {
-  return resolveSubagentTargetFromRuns({
-    runs,
-    token,
-    recentWindowMinutes: 30,
-    label: (entry) => resolveSubagentLabel(entry),
-    errors: {
-      missingTarget: "missing",
-      invalidIndex: (value) => `invalid:${value}`,
-      unknownSession: (value) => `unknown-session:${value}`,
-      ambiguousLabel: (value) => `ambiguous-label:${value}`,
-      ambiguousLabelPrefix: (value) => `ambiguous-prefix:${value}`,
-      ambiguousRunIdPrefix: (value) => `ambiguous-run:${value}`,
-      unknownTarget: (value) => `unknown:${value}`,
-    },
-  });
-}
+it("resolves subagent label with fallback", () => {
+  expect([
+    resolveSubagentLabel(run("label", { label: "  runner " })),
+    resolveSubagentLabel(run("task", { label: " ", task: "  task value " })),
+    resolveSubagentLabel(run("empty", { label: " ", task: " " })),
+  ]).toEqual(["runner", "task value", "subagent"]);
+});
 
-describe("subagents utils", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+it("sorts by startedAt then createdAt descending", () => {
+  expect(
+    view([
+      run("a", { createdAt: 10 }),
+      run("b", { startedAt: 15, createdAt: 5 }),
+      run("c", { startedAt: 12, createdAt: 20 }),
+    ]).latest.map((entry) => entry.runId),
+  ).toEqual(["b", "c", "a"]);
+});
 
-  it("resolves subagent label with fallback", () => {
-    expect(resolveSubagentLabel(makeRun({ label: "  runner " }))).toBe("runner");
-    expect(resolveSubagentLabel(makeRun({ label: " ", task: "  task value " }))).toBe("task value");
-    expect(resolveSubagentLabel(makeRun({ label: " ", task: " " }), "fallback")).toBe("fallback");
-  });
+const labels = [
+  run("run-alpha-1", { label: "Alpha Core" }),
+  run("run-alpha-2", { label: "Alpha Orbit" }),
+  run("run-beta-1", { label: "Beta Worker" }),
+];
+const numbered = [
+  run("running", { createdAt: now - 8_000 }),
+  run("recent", { createdAt: now - 6_000, endedAt: now - 60_000 }),
+  run("old", { createdAt: now - 7_000, endedAt: now - 7_200_000 }),
+];
+const aliases = [
+  run("review", { label: "review", taskName: "code_review" }),
+  run("docs", { label: "docs", taskName: "review_docs" }),
+  run("copy", { label: "Review copy", taskName: "copy_review" }),
+];
 
-  it("sorts by startedAt then createdAt descending", () => {
-    const sorted = sortSubagentRuns([
-      makeRun({ runId: "a", createdAt: 10 }),
-      makeRun({ runId: "b", startedAt: 15, createdAt: 5 }),
-      makeRun({ runId: "c", startedAt: 12, createdAt: 20 }),
-    ]);
-    expect(sorted.map((entry) => entry.runId)).toEqual(["b", "c", "a"]);
-  });
+const taskRunId = "3bc6a5a4-a50a-4a47-aede-bd121eae811f";
+const resumedRunId = "announce:requester-settle:main:agent:main:subagent:example:leaf:yield-1";
+const resumed = run(resumedRunId, {
+  taskRunId,
+  childSessionKey: "agent:main:subagent:example",
+  createdAt: now - 1_000,
+});
 
-  it("selects last from sorted runs", () => {
-    const runs = [
-      makeRun({ runId: "old", createdAt: NOW_MS - 2_000 }),
-      makeRun({ runId: "new", createdAt: NOW_MS - 500 }),
-    ];
-    const resolved = resolveTarget(runs, " last ");
-    expect(resolved.entry?.runId).toBe("new");
-  });
+it.each([
+  [[run("old"), run("new", { createdAt: now - 500 })], " last ", "new"],
+  [numbered, "1", "running"],
+  [numbered, "2", "recent"],
+  [numbered, "3", "⚠️ Invalid subagent index: 3"],
+  [[run("abc", { childSessionKey: "agent:beta:subagent:xyz" })], "agent:beta:subagent:xyz", "abc"],
+  [
+    labels,
+    "agent:beta:subagent:missing",
+    "⚠️ Unknown subagent session: agent:beta:subagent:missing",
+  ],
+  [[resumed], resumedRunId, resumedRunId],
+  [[resumed], taskRunId, resumedRunId],
+  [[resumed], "3bc6a5a4", "⚠️ Unknown subagent id: 3bc6a5a4"],
+  [
+    [resumed, run(resumed.childSessionKey, { childSessionKey: "agent:main:subagent:other" })],
+    resumed.childSessionKey,
+    resumedRunId,
+  ],
+  [[resumed, run(taskRunId)], taskRunId, `⚠️ Ambiguous run id prefix: ${taskRunId}`],
+  [
+    [resumed, run("superseded", { childSessionKey: resumed.childSessionKey })],
+    "superseded",
+    "⚠️ Unknown subagent id: superseded",
+  ],
+  [labels, "beta worker", "run-beta-1"],
+  [labels, "beta", "run-beta-1"],
+  [labels, "run-beta", "run-beta-1"],
+  [labels, "alpha core", "run-alpha-1"],
+  [labels, "alpha", "⚠️ Ambiguous subagent label prefix: alpha"],
+  [labels, "run-alpha", "⚠️ Ambiguous run id prefix: run-alpha"],
+  [labels, "missing", "⚠️ Unknown subagent id: missing"],
+  [labels, undefined, "⚠️ Missing subagent id."],
+  [
+    [run("a", { label: "dup" }), run("b", { label: "dup" })],
+    "dup",
+    "⚠️ Ambiguous subagent label: dup",
+  ],
+  [aliases, "code_review", "review"],
+  [aliases, "copy_", "copy"],
+  [aliases, "review_", "docs"],
+  [aliases, "review", "review"],
+] satisfies Array<[SubagentRunRecord[], string | undefined, string]>)(
+  "resolves target %s / %s",
+  (runs, token, expected) => {
+    const result = resolveSubagentEntryForToken(view(runs), token);
+    expect("entry" in result ? result.entry.runId : result.reply.reply?.text).toBe(expected);
+  },
+);
 
-  it("resolves numeric index from running then recent finished order", () => {
-    vi.spyOn(Date, "now").mockReturnValue(NOW_MS);
-    const runs = [
-      makeRun({
-        runId: "running",
-        label: "running",
-        createdAt: NOW_MS - 8_000,
-      }),
-      makeRun({
-        runId: "recent-finished",
-        label: "recent",
-        createdAt: NOW_MS - 6_000,
-        endedAt: NOW_MS - 60_000,
-      }),
-      makeRun({
-        runId: "old-finished",
-        label: "old",
-        createdAt: NOW_MS - 7_000,
-        endedAt: NOW_MS - 2 * 60 * 60 * 1_000,
-      }),
-    ];
-
-    expect(resolveTarget(runs, "1").entry?.runId).toBe("running");
-    expect(resolveTarget(runs, "2").entry?.runId).toBe("recent-finished");
-    expect(resolveTarget(runs, "3").error).toBe("invalid:3");
-  });
-
-  it("resolves session key target and unknown session errors", () => {
-    const run = makeRun({ runId: "abc123", childSessionKey: "agent:beta:subagent:xyz" });
-    expect(resolveTarget([run], "agent:beta:subagent:xyz").entry?.runId).toBe("abc123");
-    expect(resolveTarget([run], "agent:beta:subagent:missing").error).toBe(
-      "unknown-session:agent:beta:subagent:missing",
-    );
-  });
-
-  it("resolves exact label, prefix, run-id prefix and ambiguity errors", () => {
-    const runs = [
-      makeRun({ runId: "run-alpha-1", label: "Alpha Core" }),
-      makeRun({ runId: "run-alpha-2", label: "Alpha Orbit" }),
-      makeRun({ runId: "run-beta-1", label: "Beta Worker" }),
-    ];
-
-    expect(resolveTarget(runs, "beta worker").entry?.runId).toBe("run-beta-1");
-    expect(resolveTarget(runs, "beta").entry?.runId).toBe("run-beta-1");
-    expect(resolveTarget(runs, "run-beta").entry?.runId).toBe("run-beta-1");
-
-    expect(resolveTarget(runs, "alpha core").entry?.runId).toBe("run-alpha-1");
-    expect(resolveTarget(runs, "alpha").error).toBe("ambiguous-prefix:alpha");
-    expect(resolveTarget(runs, "run-alpha").error).toBe("ambiguous-run:run-alpha");
-    expect(resolveTarget(runs, "missing").error).toBe("unknown:missing");
-    expect(resolveTarget(runs, undefined).error).toBe("missing");
-  });
-
-  it("returns ambiguous exact label error before prefix/run id matching", () => {
-    const runs = [
-      makeRun({ runId: "run-a", label: "dup" }),
-      makeRun({ runId: "run-b", label: "dup" }),
-    ];
-    expect(resolveTarget(runs, "dup").error).toBe("ambiguous-label:dup");
-  });
+it.each([false, true])("prefers current runs with a reused handle (same child=%s)", (sameChild) => {
+  const common = { label: "same worker", taskName: "review_subagents" };
+  const runs = [
+    run("old", {
+      ...common,
+      childSessionKey: sameChild ? "agent:main:subagent:worker" : "agent:main:subagent:old",
+      createdAt: now - (sameChild ? 10_000 : 7_200_000),
+      startedAt: now - (sameChild ? 10_000 : 7_200_000),
+      endedAt: now - (sameChild ? 5_000 : 5_400_000),
+    }),
+    run("new", {
+      ...common,
+      childSessionKey: sameChild ? "agent:main:subagent:worker" : "agent:main:subagent:new",
+      createdAt: now - 1_000,
+      startedAt: now - 1_000,
+    }),
+  ];
+  const result = resolveSubagentEntryForToken(
+    view(runs),
+    sameChild ? "same worker" : "review_subagents",
+  );
+  expect(result).toMatchObject({ entry: { runId: "new" } });
 });

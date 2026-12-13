@@ -1,54 +1,172 @@
+import type { FastMode } from "@openclaw/normalization-core/string-coerce";
+import type { SessionProjectionState } from "../../packages/gateway-client/src/session-projection.js";
+import type { AgentSummary as GatewayAgentSummary } from "../../packages/gateway-protocol/src/schema/agents-models-skills.js";
+import type { SessionRunStatus } from "../../packages/gateway-protocol/src/schema/sessions-row.js";
+import type { SessionGoal } from "../config/sessions/types.js";
+import type { SessionScope } from "../config/types.base.js";
+import type { GatewayAgentRuntime } from "../shared/session-types.js";
+import type { TuiPendingSubmit } from "./tui-submit-state.js";
+
+export type TuiBoundGateway = {
+  url: string;
+  configuredRemote?: boolean;
+  token?: string;
+  password?: string;
+  tlsFingerprint?: string;
+};
+
 export type TuiOptions = {
+  local?: boolean;
   url?: string;
   token?: string;
   password?: string;
+  tlsFingerprint?: string;
   session?: string;
   deliver?: boolean;
   thinking?: string;
   timeoutMs?: number;
   historyLimit?: number;
   message?: string;
+  initialMessageTimeoutMs?: number;
 };
+
+export type TuiGatewayConnectionOptions = Pick<
+  TuiOptions,
+  "url" | "token" | "password" | "tlsFingerprint"
+> & {
+  allowConfiguredAuthForExactTarget?: boolean;
+  suppressEnvAuthFallback?: boolean;
+};
+
+export type TuiResult = {
+  exitReason: "exit" | "return-to-system-agent";
+  systemAgentMessage?: string;
+};
+
+export type TuiHistoryRunOutcome =
+  | { state: "active"; runId: string }
+  | { state: "completed" | "interrupted" }
+  | { state: "failed"; errorMessage: string };
+
+export type TuiHistoryLoadResult =
+  | { loaded: true; runOutcome: TuiHistoryRunOutcome; activeRunIds?: string[] }
+  | { loaded: false };
 
 export type ChatEvent = {
   runId: string;
   sessionKey: string;
+  agentId?: string;
+  seq?: number;
   state: "delta" | "final" | "aborted" | "error";
   message?: unknown;
+  deltaText?: string;
+  replace?: boolean;
   errorMessage?: string;
+  localModelMayStillBeFinishing?: boolean;
+};
+
+export type BtwEvent = {
+  kind: "btw";
+  runId?: string;
+  sessionKey?: string;
+  agentId?: string;
+  question: string;
+  text: string;
+  isError?: boolean;
+  seq?: number;
+  ts?: number;
+};
+
+export type SessionChangedEvent = {
+  sessionKey?: string;
+  agentId?: string;
+  reason?: string;
+  phase?: string;
+  runId?: string;
+  clientRunId?: string;
+  sessionId?: string;
+  updatedAt?: number | null;
+  activeRunIds?: string[] | null;
+};
+
+export type SessionMessageEvent = {
+  sessionKey?: string;
+  agentId?: string;
+  sessionId?: string;
+  updatedAt?: number | null;
+  clientRunId?: string;
+  message?: unknown;
+  messageId?: string;
+  messageSeq?: number;
+  session?: TuiSessionRow;
 };
 
 export type AgentEvent = {
   runId: string;
   stream: string;
   data?: Record<string, unknown>;
+  sessionKey?: string;
+  agentId?: string;
 };
 
-export type ResponseUsageMode = "on" | "off" | "tokens" | "full";
+type ResponseUsageMode = "on" | "off" | "tokens" | "full";
 
 export type SessionInfo = {
   thinkingLevel?: string;
+  thinkingLevels?: Array<{ id: string; label: string }>;
+  fastMode?: FastMode;
   verboseLevel?: string;
+  traceLevel?: string;
   reasoningLevel?: string;
   model?: string;
   modelProvider?: string;
+  agentRuntime?: GatewayAgentRuntime;
   contextTokens?: number | null;
   inputTokens?: number | null;
   outputTokens?: number | null;
   totalTokens?: number | null;
+  totalTokensFresh?: boolean;
+  goal?: SessionGoal;
   responseUsage?: ResponseUsageMode;
+  effectiveResponseUsage?: ResponseUsageMode;
   updatedAt?: number | null;
   displayName?: string;
 };
 
-export type SessionScope = "per-sender" | "global";
-
-export type AgentSummary = {
-  id: string;
-  name?: string;
+export type TuiSessionRow = Omit<SessionInfo, "effectiveResponseUsage"> & {
+  key: string;
+  sessionId?: string;
+  status?: SessionRunStatus;
+  hasActiveRun?: boolean;
+  hasActiveSubagentRun?: boolean;
+  archived?: boolean;
+  incognito?: boolean;
+  sendPolicy?: string;
+  label?: string;
+  provider?: string;
+  groupChannel?: string;
+  space?: string;
+  subject?: string;
+  chatType?: string;
+  origin?: {
+    label?: string;
+    provider?: string;
+    surface?: string;
+  };
+  lastChannel?: string;
+  lastProvider?: string;
+  lastTo?: string;
+  lastAccountId?: string;
+  derivedTitle?: string;
+  lastMessagePreview?: string;
 };
 
+export type { SessionScope } from "../config/types.base.js";
+
+type AgentSummary = Pick<GatewayAgentSummary, "id" | "kind" | "name">;
+
 export type GatewayStatusSummary = {
+  runtimeVersion?: string | null;
   linkChannel?: {
     id?: string;
     label?: string;
@@ -64,7 +182,7 @@ export type GatewayStatusSummary = {
       everyMs?: number | null;
     }>;
   };
-  providerSummary?: string[];
+  channelSummary?: string[];
   queuedSystemEvents?: string[];
   sessions?: {
     paths?: string[];
@@ -94,7 +212,10 @@ export type TuiStateAccess = {
   currentAgentId: string;
   currentSessionKey: string;
   currentSessionId: string | null;
+  sessionGeneration?: number;
+  sessionProjection?: SessionProjectionState;
   activeChatRunId: string | null;
+  pendingSubmit: TuiPendingSubmit | null;
   historyLoaded: boolean;
   sessionInfo: SessionInfo;
   initialSessionApplied: boolean;

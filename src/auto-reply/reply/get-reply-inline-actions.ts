@@ -1,37 +1,70 @@
+import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeNullableString } from "@openclaw/normalization-core/string-coerce";
+import type { QueueMode } from "../../../packages/gateway-protocol/src/schema/logs-chat.js";
+import { isAgentToolExecutionAvailable } from "../../agents/agent-tool-availability.js";
 import { collectTextContentBlocks } from "../../agents/content-blocks.js";
-import { createOpenClawTools } from "../../agents/openclaw-tools.js";
-import type { SkillCommandSpec } from "../../agents/skills.js";
-import { applyOwnerOnlyToolPolicy } from "../../agents/tool-policy.js";
-import { getChannelDock } from "../../channels/dock.js";
-import type { OpenClawConfig } from "../../config/config.js";
-import type { SessionEntry } from "../../config/sessions.js";
+import type { ExecPolicyOverrides } from "../../agents/exec-defaults.js";
+import { NO_MODEL_CONFIGURED_MESSAGE } from "../../agents/model-selection-config.js";
+import { resolveReplyCompletion } from "../../agents/reply-completion.js";
+import { getChannelPlugin } from "../../channels/plugins/index.js";
+import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import { logVerbose } from "../../globals.js";
+import { formatErrorMessage } from "../../infra/errors.js";
 import { generateSecureToken } from "../../infra/secure-random.js";
-import { resolveGatewayMessageChannel } from "../../utils/message-channel.js";
+import { createLazyImportLoader } from "../../shared/lazy-promise.js";
 import {
-  listReservedChatSlashCommandNames,
-  listSkillCommandsForWorkspace,
+  expandBundleCommandPromptTemplate,
+  expandExplicitSkillReferences,
+  hasSkillReferenceCandidate,
+  mergeExplicitSkillSelections as mergeSelections,
   resolveSkillCommandInvocation,
-} from "../skill-commands.js";
-import type { MsgContext, TemplateContext } from "../templating.js";
-import type { ElevatedLevel, ReasoningLevel, ThinkLevel, VerboseLevel } from "../thinking.js";
-import type { GetReplyOptions, ReplyPayload } from "../types.js";
+  skillCommandsToExplicitSelections as toSelections,
+} from "../../skills/discovery/chat-command-invocation.js";
+import type { ExplicitSkillSelection } from "../../skills/types.js";
+import { notifyPreparedAgentRunStart } from "../agent-run-start.js";
+import { listReservedChatSlashCommandNames } from "../commands-registry.data.js";
 import {
-  clearAbortCutoffInSession,
+  copyReplyPayloadMetadata,
+  markCommandReplyForDelivery,
+  markReplyPayloadForSourceSuppressionDelivery,
+  setReplyPayloadMetadata,
+} from "../reply-payload.js";
+import type { TemplateContext } from "../templating.js";
+import type { ElevatedLevel, VerboseLevel } from "../thinking.js";
+import type { ReplyPayload } from "../types.js";
+import {
   readAbortCutoffFromSessionEntry,
   resolveAbortCutoffFromContext,
   shouldSkipMessageByAbortCutoff,
 } from "./abort-cutoff.js";
-import { getAbortMemory, isAbortRequestText } from "./abort.js";
-import { buildStatusReply, handleCommands } from "./commands.js";
-import type { InlineDirectives } from "./directive-handling.js";
-import { isDirectiveOnly } from "./directive-handling.js";
-import type { createModelSelectionState } from "./model-selection.js";
-import { extractInlineSimpleCommand } from "./reply-inline.js";
+import { getAbortMemory, isAbortRequestText } from "./abort-primitives.js";
+import { isBangCommandInput } from "./bash-command-input.js";
+import { takeCommandSessionMetadataChangesFromTargets } from "./command-session-metadata.js";
+import { matchSlashCommandToken, resolveSlashCommandName } from "./commands-slash-parse.js";
+import type { CommandDispatchParams } from "./commands-types.js";
+import type { buildStatusReply } from "./commands.js";
+import { isDirectiveOnly } from "./directive-handling.directive-only.js";
+import type { InlineDirectives } from "./directive-handling.parse.js";
+import { stripMentions, stripStructuralPrefixes } from "./mentions.js";
+import { getStandaloneSlashCommandName } from "./reply-inline.js";
+import { resolveReplyOperationRunState } from "./reply-operation-run-state.js";
+import { captureInboundRequesterOrigin } from "./reply-tool-authority-inbound.js";
+import { createSkillCommandLoaders } from "./skill-command-loaders.js";
 import type { TypingController } from "./typing.js";
 
-const builtinSlashCommands = (() => {
-  return listReservedChatSlashCommandNames([
+const skillCommandsRuntimeLoader = createLazyImportLoader(
+  () => import("../../skills/discovery/chat-commands.runtime.js"),
+);
+const skillToolDispatchRuntimeLoader = createLazyImportLoader(
+  () => import("../../skills/runtime/tool-dispatch.js"),
+);
+const abortCutoffRuntimeLoader = createLazyImportLoader(() => import("./abort-cutoff.runtime.js"));
+const commandsRuntimeLoader = createLazyImportLoader(() => import("./commands.js"));
+let builtinSlashCommands: Set<string> | null = null;
+
+function getBuiltinSlashCommands(): Set<string> {
+  return (builtinSlashCommands ??= listReservedChatSlashCommandNames([
+    "btw",
     "think",
     "verbose",
     "reasoning",
@@ -40,83 +73,66 @@ const builtinSlashCommands = (() => {
     "model",
     "status",
     "queue",
-  ]);
-})();
-
-function resolveSlashCommandName(commandBodyNormalized: string): string | null {
-  const trimmed = commandBodyNormalized.trim();
-  if (!trimmed.startsWith("/")) {
-    return null;
-  }
-  const match = trimmed.match(/^\/([^\s:]+)(?::|\s|$)/);
-  const name = match?.[1]?.trim().toLowerCase() ?? "";
-  return name ? name : null;
+  ]));
 }
 
-export type InlineActionResult =
+function isMentionOnlyResidualText(text: string, wasMentioned: boolean | undefined): boolean {
+  if (wasMentioned !== true) {
+    return false;
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return /^(?:<@[!&]?[A-Za-z0-9._:-]+>|<!(?:here|channel|everyone)>|[:,.!?-]|\s)+$/u.test(trimmed);
+}
+
+type InlineActionResult =
   | { kind: "reply"; reply: ReplyPayload | ReplyPayload[] | undefined }
   | {
       kind: "continue";
       directives: InlineDirectives;
       abortedLastRun: boolean;
+      queueModeOverride?: QueueMode;
+      explicitSkillSelections?: ExplicitSkillSelection[];
     };
 
-// oxlint-disable-next-line typescript/no-explicit-any
-function extractTextFromToolResult(result: any): string | null {
-  if (!result || typeof result !== "object") {
-    return null;
-  }
-  const content = (result as { content?: unknown }).content;
-  if (typeof content === "string") {
-    const trimmed = content.trim();
-    return trimmed ? trimmed : null;
-  }
-  const parts = collectTextContentBlocks(content);
-  const out = parts.join("");
-  const trimmed = out.trim();
-  return trimmed ? trimmed : null;
-}
-
-export async function handleInlineActions(params: {
-  ctx: MsgContext;
-  sessionCtx: TemplateContext;
-  cfg: OpenClawConfig;
-  agentId: string;
-  agentDir?: string;
-  sessionEntry?: SessionEntry;
-  previousSessionEntry?: SessionEntry;
-  sessionStore?: Record<string, SessionEntry>;
-  sessionKey: string;
-  storePath?: string;
-  sessionScope: Parameters<typeof buildStatusReply>[0]["sessionScope"];
-  workspaceDir: string;
-  isGroup: boolean;
-  opts?: GetReplyOptions;
-  typing: TypingController;
-  allowTextCommands: boolean;
-  inlineStatusRequested: boolean;
-  command: Parameters<typeof handleCommands>[0]["command"];
-  skillCommands?: SkillCommandSpec[];
-  directives: InlineDirectives;
-  cleanedBody: string;
-  elevatedEnabled: boolean;
-  elevatedAllowed: boolean;
-  elevatedFailures: Array<{ gate: string; key: string }>;
-  defaultActivation: Parameters<typeof buildStatusReply>[0]["defaultGroupActivation"];
-  resolvedThinkLevel: ThinkLevel | undefined;
-  resolvedVerboseLevel: VerboseLevel | undefined;
-  resolvedReasoningLevel: ReasoningLevel;
-  resolvedElevatedLevel: ElevatedLevel;
-  resolveDefaultThinkingLevel: Awaited<
-    ReturnType<typeof createModelSelectionState>
-  >["resolveDefaultThinkingLevel"];
-  provider: string;
-  model: string;
-  contextTokens: number;
-  directiveAck?: ReplyPayload;
-  abortedLastRun: boolean;
-  skillFilter?: string[];
-}): Promise<InlineActionResult> {
+export async function handleInlineActions(
+  params: Omit<
+    CommandDispatchParams,
+    | "rootCtx"
+    | "elevated"
+    | "defaultGroupActivation"
+    | "resolvedThinkLevel"
+    | "resolvedFastMode"
+    | "loadSkillCommands"
+    | "loadBundledSkillCommand"
+    | "commandInvocationSignal"
+    | "compactionSessionEntry"
+    | "typing"
+    | "sessionScope"
+    | "resolvedVerboseLevel"
+    | "resolvedElevatedLevel"
+  > & {
+    sessionCtx: TemplateContext;
+    sessionScope: Parameters<typeof buildStatusReply>[0]["sessionScope"];
+    typing: TypingController;
+    allowTextCommands: boolean;
+    inlineStatusRequested: boolean;
+    inlineCommand?: string;
+    cleanedBody: string;
+    elevatedEnabled: boolean;
+    elevatedAllowed: boolean;
+    elevatedFailures: CommandDispatchParams["elevated"]["failures"];
+    defaultActivation: CommandDispatchParams["defaultGroupActivation"];
+    resolvedVerboseLevel: VerboseLevel | undefined;
+    resolvedElevatedLevel: ElevatedLevel;
+    execOverrides?: ExecPolicyOverrides;
+    directiveAck?: ReplyPayload;
+    abortedLastRun: boolean;
+    skillFilter?: string[];
+  },
+): Promise<InlineActionResult> {
   const {
     ctx,
     sessionCtx,
@@ -124,11 +140,9 @@ export async function handleInlineActions(params: {
     agentId,
     agentDir,
     sessionEntry,
-    previousSessionEntry,
     sessionStore,
     sessionKey,
     storePath,
-    sessionScope,
     workspaceDir,
     isGroup,
     opts,
@@ -142,41 +156,138 @@ export async function handleInlineActions(params: {
     elevatedAllowed,
     elevatedFailures,
     defaultActivation,
-    resolvedThinkLevel,
+    resolveModelLevels,
     resolvedVerboseLevel,
-    resolvedReasoningLevel,
-    resolvedElevatedLevel,
-    resolveDefaultThinkingLevel,
     provider,
     model,
-    contextTokens,
+    execOverrides,
     directiveAck,
     abortedLastRun: initialAbortedLastRun,
     skillFilter,
   } = params;
+  const finishCommand = (reply?: ReplyPayload | ReplyPayload[]): InlineActionResult => {
+    typing.cleanup();
+    return { kind: "reply", reply: markCommandReplyForDelivery(reply) };
+  };
+  const notifyInlineCommandSessionMetadataChanges = () => {
+    const changes = takeCommandSessionMetadataChangesFromTargets([sessionCtx, ctx]);
+    if (changes) {
+      opts?.onSessionMetadataChanges?.(changes);
+    }
+  };
 
   let directives = initialDirectives;
   let cleanedBody = initialCleanedBody;
+  const updateAgentBody = (body: string) => {
+    for (const target of [ctx, sessionCtx]) {
+      target.Body = body;
+      target.agentText = body;
+      target.BodyForAgent = body;
+    }
+    sessionCtx.BodyStripped = body;
+    cleanedBody = body;
+  };
+  let skillSelections: ExplicitSkillSelection[] | undefined;
+  const targetSessionEntry = sessionStore?.[sessionKey] ?? sessionEntry;
 
-  const slashCommandName = resolveSlashCommandName(command.commandBodyNormalized);
-  const shouldLoadSkillCommands =
+  if (targetSessionEntry && !isAbortRequestText(command.rawBodyNormalized)) {
+    const cutoff = readAbortCutoffFromSessionEntry(targetSessionEntry);
+    const incoming = resolveAbortCutoffFromContext(ctx);
+    if (
+      cutoff &&
+      shouldSkipMessageByAbortCutoff({
+        cutoffMessageSid: cutoff.messageSid,
+        cutoffTimestamp: cutoff.timestamp,
+        messageSid: incoming?.messageSid,
+        timestamp: incoming?.timestamp,
+      })
+    ) {
+      const runState = resolveReplyOperationRunState(opts);
+      if (runState) {
+        // The stop owner cancelled this queued input; no answer remains due.
+        runState.replyCompletion = resolveReplyCompletion(
+          runState.replyCompletion?.expectation ?? "required",
+          "blocked",
+        );
+      }
+      return finishCommand();
+    }
+    if (cutoff) {
+      await (
+        await abortCutoffRuntimeLoader.load()
+      ).clearAbortCutoffInSessionRuntime({
+        sessionEntry: targetSessionEntry,
+        sessionStore,
+        sessionKey,
+        storePath,
+      });
+    }
+  }
+
+  const skipWhenConfigEmpty = command.channelId
+    ? Boolean(getChannelPlugin(command.channelId)?.commands?.skipWhenConfigEmpty)
+    : false;
+  if (
+    skipWhenConfigEmpty &&
+    Object.keys(cfg).length === 0 &&
+    command.from &&
+    command.to &&
+    command.from !== command.to
+  ) {
+    return finishCommand();
+  }
+
+  const slashCommandName = getStandaloneSlashCommandName(command.commandBodyNormalized);
+  const explicitSkillReferenceBody = command.commandBodyNormalized;
+  const isExplicitFollowup =
     allowTextCommands &&
+    command.isAuthorizedSender &&
+    matchSlashCommandToken(command.commandBodyNormalized, "/followup") !== null;
+  const hasSkillReferences =
+    !isExplicitFollowup &&
+    command.isAuthorizedSender &&
+    hasSkillReferenceCandidate(explicitSkillReferenceBody);
+  const hasSkillSlashCandidate =
+    !isExplicitFollowup &&
+    command.isAuthorizedSender &&
     slashCommandName !== null &&
-    // `/skill …` needs the full skill command list.
-    (slashCommandName === "skill" || !builtinSlashCommands.has(slashCommandName));
+    (slashCommandName === "skill" || !getBuiltinSlashCommands().has(slashCommandName));
+  const shouldLoadSkillCommands =
+    allowTextCommands && (hasSkillReferences || hasSkillSlashCandidate);
+  const skillCommandContext = {
+    workspaceDir,
+    cfg,
+    agentId,
+    sessionEntry: targetSessionEntry,
+    sessionKey,
+    execOverrides,
+  };
   const skillCommands =
-    shouldLoadSkillCommands && params.skillCommands
+    shouldLoadSkillCommands &&
+    execOverrides === undefined &&
+    params.skillCommands &&
+    params.skillCommands.length > 0
       ? params.skillCommands
       : shouldLoadSkillCommands
-        ? listSkillCommandsForWorkspace({
-            workspaceDir,
-            cfg,
+        ? await (
+            await skillCommandsRuntimeLoader.load()
+          ).prepareSkillCommandsForWorkspace({
+            ...skillCommandContext,
             skillFilter,
           })
         : [];
+  const allSkillCommands =
+    shouldLoadSkillCommands && skillFilter !== undefined
+      ? await (
+          await skillCommandsRuntimeLoader.load()
+        ).prepareSkillCommandsForWorkspace({
+          ...skillCommandContext,
+          includeAllowlistHidden: true,
+        })
+      : skillCommands;
 
   const skillInvocation =
-    allowTextCommands && skillCommands.length > 0
+    skillCommands.length > 0
       ? resolveSkillCommandInvocation({
           commandBodyNormalized: command.commandBodyNormalized,
           skillCommands,
@@ -187,115 +298,186 @@ export async function handleInlineActions(params: {
       logVerbose(
         `Ignoring /${skillInvocation.command.name} from unauthorized sender: ${command.senderId || "<unknown>"}`,
       );
-      typing.cleanup();
-      return { kind: "reply", reply: undefined };
+      return finishCommand();
     }
 
     const dispatch = skillInvocation.command.dispatch;
-    if (dispatch?.kind === "tool") {
+    if (dispatch?.kind === "tool" && !model) {
+      // Tool dispatch resolves the model's tool surface; there is no model to resolve it for.
+      return {
+        kind: "reply",
+        reply: markCommandReplyForDelivery({ text: NO_MODEL_CONFIGURED_MESSAGE }),
+      };
+    }
+    if (dispatch?.kind === "tool" && model) {
       const rawArgs = (skillInvocation.args ?? "").trim();
-      const channel =
-        resolveGatewayMessageChannel(ctx.Surface) ??
-        resolveGatewayMessageChannel(ctx.Provider) ??
-        undefined;
-
-      const tools = createOpenClawTools({
-        agentSessionKey: sessionKey,
-        agentChannel: channel,
-        agentAccountId: (ctx as { AccountId?: string }).AccountId,
-        agentTo: ctx.OriginatingTo ?? ctx.To,
-        agentThreadId: ctx.MessageThreadId ?? undefined,
+      const { resolveSkillDispatchTools } = await skillToolDispatchRuntimeLoader.load();
+      const authorizedTools = await resolveSkillDispatchTools({
+        message: {
+          surface: ctx.Surface,
+          provider: ctx.Provider,
+          accountId: ctx.AccountId,
+          senderId: ctx.SenderId,
+          senderName: ctx.SenderName,
+          senderUsername: ctx.SenderUsername,
+          senderE164: ctx.SenderE164,
+          originatingTo: ctx.OriginatingTo,
+          to: ctx.To,
+          nativeChannelId: ctx.NativeChannelId,
+          messageThreadId: ctx.MessageThreadId,
+          memberRoleIds: ctx.MemberRoleIds,
+        },
+        cfg,
+        agentId,
         agentDir,
+        sessionEntry: targetSessionEntry,
+        sessionKey,
         workspaceDir,
-        config: cfg,
+        provider,
+        model,
+        senderIsOwner: command.senderIsOwner,
+        senderId: command.senderId,
+        currentChannelId: command.channelId,
+        requesterOrigin: captureInboundRequesterOrigin(ctx, sessionKey, command.senderId),
+        skillCommand: {
+          name: skillInvocation.command.name,
+          ...(skillInvocation.command.skillFile
+            ? { skillFile: skillInvocation.command.skillFile }
+            : {}),
+          skillName: skillInvocation.command.skillName,
+          ...(skillInvocation.command.skillSource
+            ? { skillSource: skillInvocation.command.skillSource }
+            : {}),
+          toolName: dispatch.toolName,
+        },
       });
-      const authorizedTools = applyOwnerOnlyToolPolicy(tools, command.senderIsOwner);
 
-      const tool = authorizedTools.find((candidate) => candidate.name === dispatch.toolName);
+      const tool = authorizedTools.find(
+        (candidate) =>
+          candidate.name === dispatch.toolName && isAgentToolExecutionAvailable(candidate),
+      );
       if (!tool) {
-        typing.cleanup();
-        return { kind: "reply", reply: { text: `❌ Tool not available: ${dispatch.toolName}` } };
+        return finishCommand({ text: `❌ Tool not available: ${dispatch.toolName}` });
       }
 
       const toolCallId = `cmd_${generateSecureToken(8)}`;
       try {
-        const result = await tool.execute(toolCallId, {
+        const toolArgs: Parameters<NonNullable<typeof tool.execute>>[1] = {
           command: rawArgs,
           commandName: skillInvocation.command.name,
           skillName: skillInvocation.command.skillName,
-          // oxlint-disable-next-line typescript/no-explicit-any
-        } as any);
-        const text = extractTextFromToolResult(result) ?? "✅ Done.";
-        typing.cleanup();
-        return { kind: "reply", reply: { text } };
+        };
+        opts?.abortSignal?.throwIfAborted();
+        if (opts?.runId) {
+          const transcriptStart =
+            (opts.onPreparedAgentRunStart || opts.onAgentRunStart) && params.sessionEntry?.sessionId
+              ? await (
+                  await import("../../config/sessions/session-transcript-watermark.js")
+                ).readSessionTranscriptStartAsync({
+                  agentId: params.agentId,
+                  sessionId: params.sessionEntry.sessionId,
+                  sessionKey: params.sessionKey,
+                  storePath:
+                    params.storePath ??
+                    resolveSessionStorePathCore(params.cfg.session?.store, {
+                      agentId: params.agentId,
+                    }),
+                })
+              : null;
+          opts.abortSignal?.throwIfAborted();
+          // Tool commands leave transcript persistence with ordinary reply dispatch.
+          notifyPreparedAgentRunStart(opts, {
+            runId: opts.runId,
+            options: {
+              completionSource: "reply-dispatch",
+              getResult: () => ({}),
+            },
+            transcriptStart,
+          });
+        }
+        // The execution owner can observe revocation while arming cancellation.
+        await opts?.awaitSessionDiffBaseline?.();
+        opts?.abortSignal?.throwIfAborted();
+        const result = asOptionalObjectRecord(
+          await tool.execute(toolCallId, toolArgs, opts?.abortSignal),
+        );
+        const details = asOptionalObjectRecord(result?.details);
+        const blockedReason =
+          details?.status === "blocked" ? normalizeNullableString(details.reason) : null;
+        if (blockedReason) {
+          return finishCommand({ text: `❌ Tool call blocked: ${blockedReason}` });
+        }
+        const content = result?.content;
+        const text =
+          normalizeNullableString(
+            typeof content === "string" ? content : collectTextContentBlocks(content).join(""),
+          ) ?? "✅ Done.";
+        return finishCommand({ text });
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        typing.cleanup();
-        return { kind: "reply", reply: { text: `❌ ${message}` } };
+        const message = formatErrorMessage(err);
+        return finishCommand({ text: `❌ ${message}` });
       }
     }
 
-    const promptParts = [
-      `Use the "${skillInvocation.command.skillName}" skill for this request.`,
-      skillInvocation.args ? `User input:\n${skillInvocation.args}` : null,
-    ].filter((entry): entry is string => Boolean(entry));
-    const rewrittenBody = promptParts.join("\n\n");
-    ctx.Body = rewrittenBody;
-    ctx.BodyForAgent = rewrittenBody;
-    sessionCtx.Body = rewrittenBody;
-    sessionCtx.BodyForAgent = rewrittenBody;
-    sessionCtx.BodyStripped = rewrittenBody;
-    cleanedBody = rewrittenBody;
+    if (skillInvocation.command.promptTemplate) {
+      const rewrittenBody = expandBundleCommandPromptTemplate(
+        skillInvocation.command.promptTemplate,
+        skillInvocation.args,
+      );
+      updateAgentBody(rewrittenBody);
+    }
   }
+
+  const referenced =
+    allowTextCommands &&
+    (hasSkillReferences || hasSkillSlashCandidate) &&
+    !skillInvocation?.command.promptTemplate &&
+    (hasSkillSlashCandidate || resolveSlashCommandName(cleanedBody) === null)
+      ? expandExplicitSkillReferences({
+          text: explicitSkillReferenceBody,
+          skillCommands,
+          allSkillCommands,
+        })
+      : null;
+  const hasExplicitSkillReferences = Boolean(referenced?.skills.length);
 
   const sendInlineReply = async (reply?: ReplyPayload) => {
-    if (!reply) {
+    if (!reply || !opts?.onBlockReply) {
       return;
     }
-    if (!opts?.onBlockReply) {
-      return;
-    }
-    await opts.onBlockReply(reply);
+    const payload = markReplyPayloadForSourceSuppressionDelivery(
+      copyReplyPayloadMetadata(reply, {
+        ...reply,
+        isStatusNotice: true,
+      }),
+    );
+    setReplyPayloadMetadata(payload, { inlineCommandReply: true });
+    await opts.onBlockReply(payload);
   };
 
-  const isStopLikeInbound = isAbortRequestText(command.rawBodyNormalized);
-  if (!isStopLikeInbound && sessionEntry) {
-    const cutoff = readAbortCutoffFromSessionEntry(sessionEntry);
-    const incoming = resolveAbortCutoffFromContext(ctx);
-    const shouldSkip = cutoff
-      ? shouldSkipMessageByAbortCutoff({
-          cutoffMessageSid: cutoff.messageSid,
-          cutoffTimestamp: cutoff.timestamp,
-          messageSid: incoming?.messageSid,
-          timestamp: incoming?.timestamp,
-        })
-      : false;
-    if (shouldSkip) {
-      typing.cleanup();
-      return { kind: "reply", reply: undefined };
-    }
-    if (cutoff) {
-      await clearAbortCutoffInSession({
-        sessionEntry,
-        sessionStore,
-        sessionKey,
-        storePath,
-      });
-    }
-  }
-
+  // Standalone commands use ordinary dispatch even when the prompt contains extra context.
   const inlineCommand =
-    allowTextCommands && command.isAuthorizedSender
-      ? extractInlineSimpleCommand(cleanedBody)
-      : null;
-  if (inlineCommand) {
-    cleanedBody = inlineCommand.cleaned;
-    sessionCtx.Body = cleanedBody;
-    sessionCtx.BodyForAgent = cleanedBody;
-    sessionCtx.BodyStripped = cleanedBody;
+    !isExplicitFollowup &&
+    allowTextCommands &&
+    command.isAuthorizedSender &&
+    !skillInvocation &&
+    !hasExplicitSkillReferences &&
+    params.inlineCommand !== command.commandBodyNormalized
+      ? params.inlineCommand
+      : undefined;
+
+  if (referenced) {
+    if (referenced.error) {
+      return finishCommand({ text: referenced.error });
+    }
+    if (referenced.skills.length > 0) {
+      skillSelections = mergeSelections(skillSelections, toSelections(referenced.skills));
+      updateAgentBody(referenced.body);
+    }
   }
 
   const handleInlineStatus =
+    !hasExplicitSkillReferences &&
     !isDirectiveOnly({
       directives,
       cleanedBody: directives.cleaned,
@@ -303,24 +485,18 @@ export async function handleInlineActions(params: {
       cfg,
       agentId,
       isGroup,
-    }) && inlineStatusRequested;
+    }) &&
+    inlineStatusRequested;
+  let queueModeOverride: QueueMode | undefined;
   if (handleInlineStatus) {
+    const { buildStatusReply } = await commandsRuntimeLoader.load();
     const inlineStatusReply = await buildStatusReply({
-      cfg,
-      command,
-      sessionEntry,
-      sessionKey,
-      parentSessionKey: ctx.ParentSessionKey,
-      sessionScope,
-      provider,
-      model,
-      contextTokens,
-      resolvedThinkLevel,
+      ...params,
+      resolvedFastMode: undefined,
+      sessionEntry: targetSessionEntry,
+      parentSessionKey: targetSessionEntry?.parentSessionKey ?? ctx.ParentSessionKey,
+      ...(await resolveModelLevels()),
       resolvedVerboseLevel: resolvedVerboseLevel ?? "off",
-      resolvedReasoningLevel,
-      resolvedElevatedLevel,
-      resolveDefaultThinkingLevel,
-      isGroup,
       defaultGroupActivation: defaultActivation,
       mediaDecisions: ctx.MediaUnderstandingDecisions,
     });
@@ -328,75 +504,56 @@ export async function handleInlineActions(params: {
     directives = { ...directives, hasStatusDirective: false };
   }
 
-  const runCommands = (commandInput: typeof command) =>
-    handleCommands({
-      // Pass sessionCtx so command handlers can mutate stripped body for same-turn continuation.
+  const runCommands = async (commandInput: typeof command) => {
+    const { handleCommands } = await commandsRuntimeLoader.load();
+    await opts?.awaitSessionDiffBaseline?.();
+    opts?.abortSignal?.throwIfAborted();
+    const result = await handleCommands({
+      ...params,
+      // Native directive results carry turn-local fast mode; commands resolve their own status.
+      resolvedFastMode: undefined,
+      // Command handlers mutate the continuation context and retain the dispatch context.
       ctx: sessionCtx,
-      // Keep original finalized context in sync when command handlers need outer-dispatch side effects.
       rootCtx: ctx,
-      cfg,
       command: commandInput,
-      agentId,
-      agentDir,
       directives,
       elevated: {
         enabled: elevatedEnabled,
         allowed: elevatedAllowed,
         failures: elevatedFailures,
       },
-      sessionEntry,
-      previousSessionEntry,
-      sessionStore,
-      sessionKey,
-      storePath,
-      sessionScope,
-      workspaceDir,
+      sessionEntry: targetSessionEntry,
       defaultGroupActivation: defaultActivation,
-      resolvedThinkLevel,
       resolvedVerboseLevel: resolvedVerboseLevel ?? "off",
-      resolvedReasoningLevel,
-      resolvedElevatedLevel,
-      resolveDefaultThinkingLevel,
-      provider,
-      model,
-      contextTokens,
-      isGroup,
       skillCommands,
+      ...createSkillCommandLoaders(skillCommandsRuntimeLoader.load, {
+        ...skillCommandContext,
+        skillFilter,
+      }),
     });
+    queueModeOverride = result.queueModeOverride ?? queueModeOverride;
+    skillSelections = mergeSelections(skillSelections, result.explicitSkillSelections);
+    notifyInlineCommandSessionMetadataChanges();
+    return result;
+  };
 
   if (inlineCommand) {
     const inlineCommandContext = {
       ...command,
-      rawBodyNormalized: inlineCommand.command,
-      commandBodyNormalized: inlineCommand.command,
+      rawBodyNormalized: inlineCommand,
+      commandBodyNormalized: inlineCommand,
     };
     const inlineResult = await runCommands(inlineCommandContext);
     if (inlineResult.reply) {
-      if (!inlineCommand.cleaned) {
-        typing.cleanup();
-        return { kind: "reply", reply: inlineResult.reply };
+      if (!cleanedBody) {
+        return finishCommand(inlineResult.reply);
       }
       await sendInlineReply(inlineResult.reply);
     }
   }
 
-  if (directiveAck) {
+  if (directiveAck && !hasExplicitSkillReferences) {
     await sendInlineReply(directiveAck);
-  }
-
-  const isEmptyConfig = Object.keys(cfg).length === 0;
-  const skipWhenConfigEmpty = command.channelId
-    ? Boolean(getChannelDock(command.channelId)?.commands?.skipWhenConfigEmpty)
-    : false;
-  if (
-    skipWhenConfigEmpty &&
-    isEmptyConfig &&
-    command.from &&
-    command.to &&
-    command.from !== command.to
-  ) {
-    typing.cleanup();
-    return { kind: "reply", reply: undefined };
   }
 
   let abortedLastRun = initialAbortedLastRun;
@@ -404,15 +561,37 @@ export async function handleInlineActions(params: {
     abortedLastRun = getAbortMemory(command.abortKey) ?? false;
   }
 
-  const commandResult = await runCommands(command);
-  if (!commandResult.shouldContinue) {
-    typing.cleanup();
-    return { kind: "reply", reply: commandResult.reply };
+  const shouldRunCommandHandlers =
+    !hasExplicitSkillReferences &&
+    (inlineCommand !== undefined ||
+      directiveAck !== undefined ||
+      inlineStatusRequested ||
+      command.commandBodyNormalized.trimStart().startsWith("/") ||
+      isBangCommandInput(command.commandBodyNormalized));
+  if (shouldRunCommandHandlers) {
+    const strippedBody = stripStructuralPrefixes(cleanedBody);
+    const remainingBodyAfterInlineStatus = (
+      isGroup ? stripMentions(strippedBody, ctx, cfg, agentId) : strippedBody
+    ).trim();
+    if (
+      handleInlineStatus &&
+      (remainingBodyAfterInlineStatus.length === 0 ||
+        isMentionOnlyResidualText(remainingBodyAfterInlineStatus, ctx.WasMentioned))
+    ) {
+      return finishCommand();
+    }
+
+    const commandResult = await runCommands(command);
+    if (!commandResult.shouldContinue) {
+      return finishCommand(commandResult.reply);
+    }
   }
 
   return {
     kind: "continue",
     directives,
     abortedLastRun,
+    ...(queueModeOverride ? { queueModeOverride } : {}),
+    ...(skillSelections ? { explicitSkillSelections: skillSelections } : {}),
   };
 }

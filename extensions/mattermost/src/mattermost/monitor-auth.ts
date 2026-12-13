@@ -1,50 +1,41 @@
-import type { OpenClawConfig } from "openclaw/plugin-sdk/mattermost";
+import type {
+  ChannelIngressContextBinding,
+  ChannelIngressDecision,
+  ChannelIngressEventInput,
+} from "openclaw/plugin-sdk/channel-ingress-runtime";
 import {
-  evaluateSenderGroupAccessForPolicy,
-  isDangerousNameMatchingEnabled,
-  resolveAllowlistMatchSimple,
-  resolveControlCommandGate,
-  resolveEffectiveAllowFromLists,
-} from "openclaw/plugin-sdk/mattermost";
+  resolveChannelContextVisibilityMode,
+  shouldIncludeSupplementalContext,
+} from "openclaw/plugin-sdk/context-visibility-runtime";
+import { uniqueStrings } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { getMattermostRuntime } from "../runtime.js";
 import type { ResolvedMattermostAccount } from "./accounts.js";
 import type { MattermostChannel } from "./client.js";
+import { mattermostIngressIdentity, normalizeMattermostAllowEntry } from "./ingress-identity.js";
+import type { ChatType, OpenClawConfig } from "./runtime-api.js";
+import { isDangerousNameMatchingEnabled, resolveAllowlistMatchSimple } from "./runtime-api.js";
 
-export function normalizeMattermostAllowEntry(entry: string): string {
-  const trimmed = entry.trim();
-  if (!trimmed) {
-    return "";
-  }
-  if (trimmed === "*") {
-    return "*";
-  }
-  return trimmed
-    .replace(/^(mattermost|user):/i, "")
-    .replace(/^@/, "")
-    .toLowerCase();
-}
+export const MATTERMOST_PAIRING_QUEUE_FULL_TEXT =
+  "DM pairing is full, so no pairing request was saved. Ask the bot owner to approve or dismiss pending requests in Settings → Channels → DM access requests, then try again.";
 
 export function normalizeMattermostAllowList(entries: Array<string | number>): string[] {
   const normalized = entries
     .map((entry) => normalizeMattermostAllowEntry(String(entry)))
     .filter(Boolean);
-  return Array.from(new Set(normalized));
+  return uniqueStrings(normalized);
 }
 
-export function resolveMattermostEffectiveAllowFromLists(params: {
-  allowFrom?: Array<string | number> | null;
-  groupAllowFrom?: Array<string | number> | null;
-  storeAllowFrom?: Array<string | number> | null;
-  dmPolicy?: string | null;
-}): {
-  effectiveAllowFrom: string[];
-  effectiveGroupAllowFrom: string[];
-} {
-  return resolveEffectiveAllowFromLists({
-    allowFrom: normalizeMattermostAllowList(params.allowFrom ?? []),
-    groupAllowFrom: normalizeMattermostAllowList(params.groupAllowFrom ?? []),
-    storeAllowFrom: normalizeMattermostAllowList(params.storeAllowFrom ?? []),
-    dmPolicy: params.dmPolicy,
-  });
+export function formatMattermostDirectMessageDropLog(params: {
+  senderId: string;
+  dmPolicy: string;
+  reasonCode?: string;
+}): string {
+  const reason = params.reasonCode ? ` reason=${params.reasonCode}` : "";
+  const hint =
+    params.dmPolicy === "open" && params.reasonCode === "dm_policy_not_allowlisted"
+      ? " hint=add-allowFrom-wildcard"
+      : "";
+  return `mattermost: drop dm sender=${params.senderId} (dmPolicy=${params.dmPolicy}${reason}${hint})`;
 }
 
 export function isMattermostSenderAllowed(params: {
@@ -54,9 +45,6 @@ export function isMattermostSenderAllowed(params: {
   allowNameMatching?: boolean;
 }): boolean {
   const allowFrom = normalizeMattermostAllowList(params.allowFrom);
-  if (allowFrom.length === 0) {
-    return false;
-  }
   const match = resolveAllowlistMatchSimple({
     allowFrom,
     senderId: normalizeMattermostAllowEntry(params.senderId),
@@ -66,8 +54,13 @@ export function isMattermostSenderAllowed(params: {
   return match.allowed;
 }
 
-function mapMattermostChannelKind(channelType?: string | null): "direct" | "group" | "channel" {
-  const normalized = channelType?.trim().toUpperCase();
+export function resolveMattermostTrustedChatKind(params: {
+  channelType?: string | null;
+}): ChatType {
+  const normalized = params.channelType?.trim().toUpperCase();
+  if (!normalized) {
+    return "direct";
+  }
   if (normalized === "D") {
     return "direct";
   }
@@ -77,36 +70,149 @@ function mapMattermostChannelKind(channelType?: string | null): "direct" | "grou
   return "channel";
 }
 
-export type MattermostCommandAuthDecision =
-  | {
-      ok: true;
-      commandAuthorized: boolean;
-      channelInfo: MattermostChannel;
-      kind: "direct" | "group" | "channel";
-      chatType: "direct" | "group" | "channel";
-      channelName: string;
-      channelDisplay: string;
-      roomLabel: string;
-    }
-  | {
-      ok: false;
-      denyReason:
-        | "unknown-channel"
-        | "dm-disabled"
-        | "dm-pairing"
-        | "unauthorized"
-        | "channels-disabled"
-        | "channel-no-allowlist";
-      commandAuthorized: false;
-      channelInfo: MattermostChannel | null;
-      kind: "direct" | "group" | "channel";
-      chatType: "direct" | "group" | "channel";
-      channelName: string;
-      channelDisplay: string;
-      roomLabel: string;
-    };
+type MattermostCommandDenyReason =
+  | "dm-disabled"
+  | "dm-pairing"
+  | "unauthorized"
+  | "channels-disabled"
+  | "channel-no-allowlist";
 
-export function authorizeMattermostCommandInvocation(params: {
+export async function resolveMattermostMonitorInboundAccess(params: {
+  account: ResolvedMattermostAccount;
+  cfg: OpenClawConfig;
+  senderId: string;
+  senderName: string;
+  channelId: string;
+  threadId?: string;
+  kind: "direct" | "group" | "channel";
+  groupPolicy: "allowlist" | "open" | "disabled";
+  storeAllowFrom?: Array<string | number> | null;
+  readStoreAllowFrom?: () => Promise<Array<string | number>>;
+  allowTextCommands: boolean;
+  hasControlCommand: boolean;
+  eventKind?: ChannelIngressEventInput["kind"];
+  mayPair?: boolean;
+  contextBinding?: ChannelIngressContextBinding;
+}) {
+  const {
+    account,
+    cfg,
+    senderId,
+    senderName,
+    channelId,
+    kind,
+    groupPolicy,
+    storeAllowFrom,
+    allowTextCommands,
+    hasControlCommand,
+  } = params;
+  const dmPolicy = account.config.dmPolicy ?? "pairing";
+  const allowNameMatching = isDangerousNameMatchingEnabled(account.config);
+  const configAllowFrom = account.config.allowFrom ?? [];
+  const configGroupAllowFrom = account.config.groupAllowFrom ?? [];
+  const readStoreAllowFrom =
+    params.readStoreAllowFrom ??
+    (storeAllowFrom != null ? async () => [...storeAllowFrom] : undefined);
+  return await getMattermostRuntime().channel.inbound.ingress.resolveStable({
+    channelId: "mattermost",
+    accountId: account.accountId,
+    contextBinding: params.contextBinding,
+    identity: mattermostIngressIdentity,
+    cfg,
+    ...(readStoreAllowFrom ? { readStoreAllowFrom } : {}),
+    useDefaultPairingStore: params.readStoreAllowFrom === undefined && storeAllowFrom == null,
+    subject: {
+      stableId: senderId,
+      aliases: { "sender-name": senderName },
+    },
+    conversation: {
+      kind,
+      id: channelId,
+      threadId: params.threadId,
+    },
+    event: {
+      kind: params.eventKind ?? "message",
+      authMode: "inbound",
+      mayPair: params.mayPair ?? true,
+    },
+    dmPolicy,
+    groupPolicy,
+    policy: {
+      groupAllowFromFallbackToAllowFrom: true,
+      mutableIdentifierMatching: allowNameMatching ? "enabled" : "disabled",
+    },
+    allowFrom: configAllowFrom,
+    groupAllowFrom: configGroupAllowFrom,
+    command: {
+      allowTextCommands,
+      hasControlCommand: allowTextCommands && hasControlCommand,
+      directGroupAllowFrom: kind === "direct" ? "effective" : "none",
+    },
+  });
+}
+
+/** Live and recovered history share the same trigger-versus-visibility policy. */
+export function shouldRetainMattermostSenderHistory(params: {
+  cfg: OpenClawConfig;
+  accountId: string;
+  kind: ChatType;
+  ingress: ChannelIngressDecision;
+}): boolean {
+  return (
+    params.ingress.decision === "allow" ||
+    (params.kind !== "direct" &&
+      params.ingress.reasonCode === "group_policy_not_allowlisted" &&
+      shouldIncludeSupplementalContext({
+        mode: resolveChannelContextVisibilityMode({
+          cfg: params.cfg,
+          channel: "mattermost",
+          accountId: params.accountId,
+        }),
+        kind: "history",
+        senderAllowed: false,
+      }))
+  );
+}
+
+function resolveMattermostCommandDenyReason(params: {
+  decision: ChannelIngressDecision;
+  kind: "direct" | "group" | "channel";
+  dmPolicy: string;
+}): MattermostCommandDenyReason | null {
+  if (params.decision.decision === "allow") {
+    return null;
+  }
+  if (params.kind === "direct") {
+    if (params.decision.reasonCode === "dm_policy_disabled") {
+      return "dm-disabled";
+    }
+    if (
+      params.dmPolicy === "pairing" &&
+      (params.decision.admission === "pairing-required" ||
+        params.decision.reasonCode === "dm_policy_pairing_required")
+    ) {
+      return "dm-pairing";
+    }
+    return "unauthorized";
+  }
+  if (params.decision.reasonCode === "group_policy_disabled") {
+    return "channels-disabled";
+  }
+  if (params.decision.reasonCode === "group_policy_empty_allowlist") {
+    return "channel-no-allowlist";
+  }
+  return "unauthorized";
+}
+
+/** The turn a command starts; its decision carries the sender into that turn. */
+export type MattermostCommandTurn = {
+  agentId: string;
+  sessionKey: string;
+  messageId: string;
+  threadId?: string;
+};
+
+export async function authorizeMattermostCommandInvocation(params: {
   account: ResolvedMattermostAccount;
   cfg: OpenClawConfig;
   senderId: string;
@@ -114,9 +220,11 @@ export function authorizeMattermostCommandInvocation(params: {
   channelId: string;
   channelInfo: MattermostChannel | null;
   storeAllowFrom?: Array<string | number> | null;
+  readStoreAllowFrom?: () => Promise<Array<string | number>>;
   allowTextCommands: boolean;
   hasControlCommand: boolean;
-}): MattermostCommandAuthDecision {
+  turn?: MattermostCommandTurn;
+}) {
   const {
     account,
     cfg,
@@ -125,191 +233,64 @@ export function authorizeMattermostCommandInvocation(params: {
     channelId,
     channelInfo,
     storeAllowFrom,
+    readStoreAllowFrom,
     allowTextCommands,
     hasControlCommand,
   } = params;
 
-  if (!channelInfo) {
+  if (!channelInfo?.type) {
     return {
-      ok: false,
-      denyReason: "unknown-channel",
-      commandAuthorized: false,
-      channelInfo: null,
-      kind: "channel",
-      chatType: "channel",
-      channelName: "",
-      channelDisplay: "",
+      ok: false as const,
+      denyReason: "unknown-channel" as const,
+      commandAuthorized: false as const,
       roomLabel: `#${channelId}`,
     };
   }
 
-  const kind = mapMattermostChannelKind(channelInfo.type);
-  const chatType = kind;
+  const kind = resolveMattermostTrustedChatKind({ channelType: channelInfo.type });
   const channelName = channelInfo.name ?? "";
-  const channelDisplay = channelInfo.display_name ?? channelName;
-  const roomLabel = channelName ? `#${channelName}` : channelDisplay || `#${channelId}`;
+  const roomLabel = channelName ? `#${channelName}` : channelInfo.display_name || `#${channelId}`;
 
-  const dmPolicy = account.config.dmPolicy ?? "pairing";
   const defaultGroupPolicy = cfg.channels?.defaults?.groupPolicy;
   const groupPolicy = account.config.groupPolicy ?? defaultGroupPolicy ?? "allowlist";
-  const allowNameMatching = isDangerousNameMatchingEnabled(account.config);
-  const configAllowFrom = normalizeMattermostAllowList(account.config.allowFrom ?? []);
-  const configGroupAllowFrom = normalizeMattermostAllowList(account.config.groupAllowFrom ?? []);
-  const normalizedStoreAllowFrom = normalizeMattermostAllowList(storeAllowFrom ?? []);
-  const { effectiveAllowFrom, effectiveGroupAllowFrom } = resolveMattermostEffectiveAllowFromLists({
-    allowFrom: configAllowFrom,
-    groupAllowFrom: configGroupAllowFrom,
-    storeAllowFrom: normalizedStoreAllowFrom,
-    dmPolicy,
-  });
 
-  const useAccessGroups = cfg.commands?.useAccessGroups !== false;
-  const commandDmAllowFrom = kind === "direct" ? effectiveAllowFrom : configAllowFrom;
-  const commandGroupAllowFrom =
-    kind === "direct"
-      ? effectiveGroupAllowFrom
-      : configGroupAllowFrom.length > 0
-        ? configGroupAllowFrom
-        : configAllowFrom;
-
-  const senderAllowedForCommands = isMattermostSenderAllowed({
+  const ingress = await resolveMattermostMonitorInboundAccess({
+    account,
+    cfg,
     senderId,
     senderName,
-    allowFrom: commandDmAllowFrom,
-    allowNameMatching,
-  });
-  const groupAllowedForCommands = isMattermostSenderAllowed({
-    senderId,
-    senderName,
-    allowFrom: commandGroupAllowFrom,
-    allowNameMatching,
-  });
-
-  const commandGate = resolveControlCommandGate({
-    useAccessGroups,
-    authorizers: [
-      { configured: commandDmAllowFrom.length > 0, allowed: senderAllowedForCommands },
-      {
-        configured: commandGroupAllowFrom.length > 0,
-        allowed: groupAllowedForCommands,
-      },
-    ],
+    channelId,
+    kind,
+    groupPolicy,
+    storeAllowFrom,
+    readStoreAllowFrom,
     allowTextCommands,
-    hasControlCommand: allowTextCommands && hasControlCommand,
+    hasControlCommand,
+    eventKind: "native-command",
+    mayPair: true,
+    threadId: params.turn?.threadId,
+    contextBinding: params.turn && {
+      agentId: params.turn.agentId,
+      sessionKey: params.turn.sessionKey,
+      messageId: params.turn.messageId,
+      nativeChannelId: channelId,
+      inboundEventKind: "user_request",
+    },
   });
-
-  const commandAuthorized =
-    kind === "direct"
-      ? dmPolicy === "open" || senderAllowedForCommands
-      : commandGate.commandAuthorized;
-
-  if (kind === "direct") {
-    if (dmPolicy === "disabled") {
-      return {
-        ok: false,
-        denyReason: "dm-disabled",
-        commandAuthorized: false,
-        channelInfo,
-        kind,
-        chatType,
-        channelName,
-        channelDisplay,
-        roomLabel,
-      };
-    }
-
-    if (dmPolicy !== "open" && !senderAllowedForCommands) {
-      return {
-        ok: false,
-        denyReason: dmPolicy === "pairing" ? "dm-pairing" : "unauthorized",
-        commandAuthorized: false,
-        channelInfo,
-        kind,
-        chatType,
-        channelName,
-        channelDisplay,
-        roomLabel,
-      };
-    }
-  } else {
-    const senderGroupAccess = evaluateSenderGroupAccessForPolicy({
-      groupPolicy,
-      groupAllowFrom: effectiveGroupAllowFrom,
-      senderId,
-      isSenderAllowed: (_senderId, allowFrom) =>
-        isMattermostSenderAllowed({
-          senderId,
-          senderName,
-          allowFrom,
-          allowNameMatching,
-        }),
-    });
-
-    if (!senderGroupAccess.allowed && senderGroupAccess.reason === "disabled") {
-      return {
-        ok: false,
-        denyReason: "channels-disabled",
-        commandAuthorized: false,
-        channelInfo,
-        kind,
-        chatType,
-        channelName,
-        channelDisplay,
-        roomLabel,
-      };
-    }
-
-    if (!senderGroupAccess.allowed && senderGroupAccess.reason === "empty_allowlist") {
-      return {
-        ok: false,
-        denyReason: "channel-no-allowlist",
-        commandAuthorized: false,
-        channelInfo,
-        kind,
-        chatType,
-        channelName,
-        channelDisplay,
-        roomLabel,
-      };
-    }
-
-    if (!senderGroupAccess.allowed && senderGroupAccess.reason === "sender_not_allowlisted") {
-      return {
-        ok: false,
-        denyReason: "unauthorized",
-        commandAuthorized: false,
-        channelInfo,
-        kind,
-        chatType,
-        channelName,
-        channelDisplay,
-        roomLabel,
-      };
-    }
-
-    if (commandGate.shouldBlock) {
-      return {
-        ok: false,
-        denyReason: "unauthorized",
-        commandAuthorized: false,
-        channelInfo,
-        kind,
-        chatType,
-        channelName,
-        channelDisplay,
-        roomLabel,
-      };
-    }
-  }
+  const denyReason = resolveMattermostCommandDenyReason({
+    decision: ingress.ingress,
+    kind,
+    dmPolicy: account.config.dmPolicy ?? "pairing",
+  });
 
   return {
-    ok: true,
-    commandAuthorized,
-    channelInfo,
-    kind,
-    chatType,
-    channelName,
-    channelDisplay,
     roomLabel,
+    ...(denyReason
+      ? { ok: false as const, denyReason, commandAuthorized: false as const }
+      : {
+          ok: true as const,
+          commandAuthorized: ingress.commandAccess.authorized,
+          channelIngress: ingress,
+        }),
   };
 }

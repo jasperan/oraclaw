@@ -1,29 +1,20 @@
+import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import {
+  normalizeOptionalLowercaseString,
+  readStringValue,
+} from "@openclaw/normalization-core/string-coerce";
+import { normalizeCsvOrLooseStringList } from "@openclaw/normalization-core/string-normalization";
 import JSON5 from "json5";
-import { LEGACY_MANIFEST_KEYS, MANIFEST_KEY } from "../compat/legacy-names.js";
+import { MANIFEST_KEY } from "../compat/legacy-names.js";
 import { parseBooleanValue } from "../utils/boolean.js";
-
-export function normalizeStringList(input: unknown): string[] {
-  if (!input) {
-    return [];
-  }
-  if (Array.isArray(input)) {
-    return input.map((value) => String(value).trim()).filter(Boolean);
-  }
-  if (typeof input === "string") {
-    return input
-      .split(",")
-      .map((value) => value.trim())
-      .filter(Boolean);
-  }
-  return [];
-}
+import { parseJsonWithJson5Fallback } from "../utils/parse-json-compat.js";
+import type { Requirements } from "./requirements.js";
 
 export function getFrontmatterString(
   frontmatter: Record<string, unknown>,
   key: string,
 ): string | undefined {
-  const raw = frontmatter[key];
-  return typeof raw === "string" ? raw : undefined;
+  return readStringValue(frontmatter[key]);
 }
 
 export function parseFrontmatterBool(value: string | undefined, fallback: boolean): boolean {
@@ -33,54 +24,36 @@ export function parseFrontmatterBool(value: string | undefined, fallback: boolea
 
 export function resolveOpenClawManifestBlock(params: {
   frontmatter: Record<string, unknown>;
-  key?: string;
 }): Record<string, unknown> | undefined {
-  const raw = getFrontmatterString(params.frontmatter, params.key ?? "metadata");
+  const raw = getFrontmatterString(params.frontmatter, "metadata");
   if (!raw) {
     return undefined;
   }
 
   try {
-    const parsed = JSON5.parse(raw);
-    if (!parsed || typeof parsed !== "object") {
+    const parsed = asOptionalObjectRecord(parseJsonWithJson5Fallback(raw, JSON5));
+    if (!parsed) {
       return undefined;
     }
 
-    const manifestKeys = [MANIFEST_KEY, ...LEGACY_MANIFEST_KEYS];
-    for (const key of manifestKeys) {
-      const candidate = (parsed as Record<string, unknown>)[key];
-      if (candidate && typeof candidate === "object") {
-        return candidate as Record<string, unknown>;
-      }
-    }
-    return undefined;
+    return asOptionalObjectRecord(parsed[MANIFEST_KEY]);
   } catch {
     return undefined;
   }
 }
 
-export type OpenClawManifestRequires = {
-  bins: string[];
-  anyBins: string[];
-  env: string[];
-  config: string[];
-};
-
 export function resolveOpenClawManifestRequires(
   metadataObj: Record<string, unknown>,
-): OpenClawManifestRequires | undefined {
-  const requiresRaw =
-    typeof metadataObj.requires === "object" && metadataObj.requires !== null
-      ? (metadataObj.requires as Record<string, unknown>)
-      : undefined;
+): Omit<Requirements, "os"> | undefined {
+  const requiresRaw = asOptionalObjectRecord(metadataObj.requires);
   if (!requiresRaw) {
     return undefined;
   }
   return {
-    bins: normalizeStringList(requiresRaw.bins),
-    anyBins: normalizeStringList(requiresRaw.anyBins),
-    env: normalizeStringList(requiresRaw.env),
-    config: normalizeStringList(requiresRaw.config),
+    bins: normalizeCsvOrLooseStringList(requiresRaw.bins),
+    anyBins: normalizeCsvOrLooseStringList(requiresRaw.anyBins),
+    env: normalizeCsvOrLooseStringList(requiresRaw.env),
+    config: normalizeCsvOrLooseStringList(requiresRaw.config),
   };
 }
 
@@ -95,10 +68,10 @@ export function resolveOpenClawManifestInstall<T>(
 }
 
 export function resolveOpenClawManifestOs(metadataObj: Record<string, unknown>): string[] {
-  return normalizeStringList(metadataObj.os);
+  return normalizeCsvOrLooseStringList(metadataObj.os);
 }
 
-export type ParsedOpenClawManifestInstallBase = {
+type ParsedOpenClawManifestInstallBase = {
   raw: Record<string, unknown>;
   kind: string;
   id?: string;
@@ -110,32 +83,23 @@ export function parseOpenClawManifestInstallBase(
   input: unknown,
   allowedKinds: readonly string[],
 ): ParsedOpenClawManifestInstallBase | undefined {
-  if (!input || typeof input !== "object") {
+  const raw = asOptionalObjectRecord(input);
+  if (!raw) {
     return undefined;
   }
-  const raw = input as Record<string, unknown>;
   const kindRaw =
     typeof raw.kind === "string" ? raw.kind : typeof raw.type === "string" ? raw.type : "";
-  const kind = kindRaw.trim().toLowerCase();
+  const kind = normalizeOptionalLowercaseString(kindRaw) ?? "";
   if (!allowedKinds.includes(kind)) {
     return undefined;
   }
 
-  const spec: ParsedOpenClawManifestInstallBase = {
-    raw,
-    kind,
+  const common = {
+    ...(typeof raw.id === "string" ? { id: raw.id } : {}),
+    ...(typeof raw.label === "string" ? { label: raw.label } : {}),
   };
-  if (typeof raw.id === "string") {
-    spec.id = raw.id;
-  }
-  if (typeof raw.label === "string") {
-    spec.label = raw.label;
-  }
-  const bins = normalizeStringList(raw.bins);
-  if (bins.length > 0) {
-    spec.bins = bins;
-  }
-  return spec;
+  const bins = normalizeCsvOrLooseStringList(raw.bins);
+  return { raw, kind, ...common, ...(bins.length > 0 ? { bins } : {}) };
 }
 
 export function applyOpenClawManifestInstallCommonFields<

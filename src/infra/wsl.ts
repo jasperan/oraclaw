@@ -1,71 +1,46 @@
-import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
+import { release, version } from "node:os";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 
 let wslCached: boolean | null = null;
 
-export function resetWSLStateForTests(): void {
-  wslCached = null;
+/** Detects WSL from environment variables without touching the filesystem. */
+export function isWSLEnv(env: Record<string, string | undefined> = process.env): boolean {
+  return Boolean(env.WSL_INTEROP || env.WSL_DISTRO_NAME || env.WSLENV);
 }
 
-export function isWSLEnv(): boolean {
-  if (process.env.WSL_INTEROP || process.env.WSL_DISTRO_NAME || process.env.WSLENV) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Synchronously check if running in WSL.
- * Checks env vars first, then /proc/version.
- */
-export function isWSLSync(): boolean {
+/** Detects WSL2 from kernel-version markers, which also establish WSL itself. */
+export function isWSL2Sync(): boolean {
   if (process.platform !== "linux") {
     return false;
   }
-  if (isWSLEnv()) {
-    return true;
-  }
   try {
-    const release = readFileSync("/proc/version", "utf8").toLowerCase();
-    return release.includes("microsoft") || release.includes("wsl");
+    const kernel = normalizeLowercaseStringOrEmpty(`${release()} ${version()}`);
+    return kernel.includes("wsl2") || kernel.includes("microsoft-standard");
   } catch {
     return false;
   }
 }
 
-/**
- * Synchronously check if running in WSL2.
- */
-export function isWSL2Sync(): boolean {
-  if (!isWSLSync()) {
-    return false;
-  }
-  try {
-    const version = readFileSync("/proc/version", "utf8").toLowerCase();
-    return version.includes("wsl2") || version.includes("microsoft-standard");
-  } catch {
-    return false;
-  }
-}
-
+/** Asynchronously detects WSL from env vars and `/proc/sys/kernel/osrelease`, with process cache. */
 export async function isWSL(): Promise<boolean> {
   if (wslCached !== null) {
     return wslCached;
   }
-  if (process.platform !== "linux") {
-    wslCached = false;
-    return wslCached;
+  let detected = false;
+  if (process.platform === "linux") {
+    detected = isWSLEnv();
+    if (!detected) {
+      try {
+        const kernelRelease = normalizeLowercaseStringOrEmpty(
+          await fs.readFile("/proc/sys/kernel/osrelease", "utf8"),
+        );
+        detected = kernelRelease.includes("microsoft") || kernelRelease.includes("wsl");
+      } catch {
+        // Missing release information leaves the environment undetected.
+      }
+    }
   }
-  if (isWSLEnv()) {
-    wslCached = true;
-    return wslCached;
-  }
-  try {
-    const release = await fs.readFile("/proc/sys/kernel/osrelease", "utf8");
-    wslCached =
-      release.toLowerCase().includes("microsoft") || release.toLowerCase().includes("wsl");
-  } catch {
-    wslCached = false;
-  }
-  return wslCached;
+  wslCached = detected;
+  return detected;
 }

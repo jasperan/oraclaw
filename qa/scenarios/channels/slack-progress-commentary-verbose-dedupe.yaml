@@ -1,0 +1,25 @@
+title: Slack explicit commentary yields to durable verbose progress
+scenario:
+  id: slack-progress-commentary-verbose-dedupe
+  surface: channels
+  coverage:
+    primary:
+      - agent-runtime.streaming-replies
+  gatewayConfigPatch:
+    tools:
+      allow: [exec]
+      codeMode: false
+      toolSearch: false
+  execution:
+    kind: flow
+    channel: slack
+    timeoutMs: 90000
+    retryCount: 1
+    suiteIsolation: isolated
+    isolationReason: Checks the redacted summary of the same direct shell exec as the full-verbosity scenario.
+flow:
+  module: ./live-transports/slack/scenario-runtime.js
+  call: runSlackScenario
+  args:
+    - { expr: slackScenarioContext }
+    - { moduleExport: slackQaProgressCommentaryVerboseDedupeScenario }

@@ -1,553 +1,506 @@
-import { runSubagentAnnounceFlow } from "../../agents/subagent-announce.js";
-import { countActiveDescendantRuns } from "../../agents/subagent-registry.js";
-import { SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
-import type { ReplyPayload } from "../../auto-reply/types.js";
-import { createOutboundSendDeps, type CliDeps } from "../../cli/outbound-send-deps.js";
-import type { OpenClawConfig } from "../../config/config.js";
-import { resolveAgentMainSessionKey } from "../../config/sessions.js";
-import { deliverOutboundPayloads } from "../../infra/outbound/deliver.js";
-import { resolveAgentOutboundIdentity } from "../../infra/outbound/identity.js";
+/** Finalize one run result and delegate confirmed external conversation writes to outbound. */
+import { hasOutboundReplyContent } from "openclaw/plugin-sdk/reply-payload";
+import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
+import type { NormalizeReplySkipReason } from "../../auto-reply/reply/normalize-reply-skip-reason.js";
 import {
-  ensureOutboundSessionEntry,
-  resolveOutboundSessionRoute,
-} from "../../infra/outbound/outbound-session.js";
-import { buildOutboundSessionContext } from "../../infra/outbound/session-context.js";
-import { logWarn } from "../../logger.js";
-import type { CronJob, CronRunTelemetry } from "../types.js";
-import type { DeliveryTargetResolution } from "./delivery-target.js";
+  resolveControlUiAutomationRunUrl,
+  resolveControlUiSessionUrl,
+} from "../../config/control-ui-link-base.js";
+import { formatErrorMessage } from "../../infra/errors.js";
+import { toAgentStoreSessionKey } from "../../routing/session-key.js";
+import { createLazyImportLoader } from "../../shared/lazy-promise.js";
+import { resolveAdmittedCronCompletionStatus } from "../completion-status.js";
+import { createCronRunDiagnosticsFromError, mergeCronRunDiagnostics } from "../run-diagnostics.js";
+import { createCronExecutionId } from "../run-id.js";
+import { normalizeCronRunErrorText } from "../service/execution-errors.js";
+import type { CronResolvedDeliveryState } from "../types.js";
+import {
+  deliveredToPersistentExecution,
+  logCronDeliveryWarn,
+  resolveDescendantSubagentFollowup,
+  resolveDirectCronDeliveryGeneration,
+  resolveStaleCronDeliveryError,
+} from "./delivery-dispatch-policy.js";
+import type {
+  CronDeliveryDisposition,
+  DispatchCronDeliveryParams,
+  DispatchCronDeliveryState,
+} from "./delivery-dispatch-types.js";
+import {
+  labelCronDeliveryPayloads,
+  normalizeDirectCronDeliveryPayloads,
+} from "./delivery-payload-normalization.js";
+import { requiresExternalCronDelivery } from "./delivery-target.js";
 import { pickSummaryFromOutput } from "./helpers.js";
-import type { RunCronAgentTurnResult } from "./run.js";
-import {
-  expectsSubagentFollowup,
-  isLikelyInterimCronMessage,
-  readDescendantSubagentFallbackReply,
-  waitForDescendantSubagentSummary,
-} from "./subagent-followup.js";
+import { cleanupCronRunSessionAfterRun } from "./session-cleanup.js";
 
-function normalizeDeliveryTarget(channel: string, to: string): string {
-  const channelLower = channel.trim().toLowerCase();
-  const toTrimmed = to.trim();
-  if (channelLower === "feishu" || channelLower === "lark") {
-    const lowered = toTrimmed.toLowerCase();
-    if (lowered.startsWith("user:")) {
-      return toTrimmed.slice("user:".length).trim();
-    }
-    if (lowered.startsWith("chat:")) {
-      return toTrimmed.slice("chat:".length).trim();
-    }
-  }
-  return toTrimmed;
-}
-
-export function matchesMessagingToolDeliveryTarget(
-  target: { provider?: string; to?: string; accountId?: string },
-  delivery: { channel?: string; to?: string; accountId?: string },
-): boolean {
-  if (!delivery.channel || !delivery.to || !target.to) {
-    return false;
-  }
-  const channel = delivery.channel.trim().toLowerCase();
-  const provider = target.provider?.trim().toLowerCase();
-  if (provider && provider !== "message" && provider !== channel) {
-    return false;
-  }
-  if (target.accountId && delivery.accountId && target.accountId !== delivery.accountId) {
-    return false;
-  }
-  // Strip :topic:NNN from message targets and normalize Feishu/Lark prefixes on
-  // both sides so cron duplicate suppression compares canonical IDs.
-  const normalizedTargetTo = normalizeDeliveryTarget(channel, target.to.replace(/:topic:\d+$/, ""));
-  const normalizedDeliveryTo = normalizeDeliveryTarget(channel, delivery.to);
-  return normalizedTargetTo === normalizedDeliveryTo;
-}
-
-export function resolveCronDeliveryBestEffort(job: CronJob): boolean {
-  if (typeof job.delivery?.bestEffort === "boolean") {
-    return job.delivery.bestEffort;
-  }
-  if (job.payload.kind === "agentTurn" && typeof job.payload.bestEffortDeliver === "boolean") {
-    return job.payload.bestEffortDeliver;
-  }
-  return false;
-}
-
-async function resolveCronAnnounceSessionKey(params: {
-  cfg: OpenClawConfig;
-  agentId: string;
-  fallbackSessionKey: string;
-  delivery: {
-    channel: NonNullable<DeliveryTargetResolution["channel"]>;
-    to?: string;
-    accountId?: string;
-    threadId?: string | number;
-  };
-}): Promise<string> {
-  const to = params.delivery.to?.trim();
-  if (!to) {
-    return params.fallbackSessionKey;
-  }
-  try {
-    const route = await resolveOutboundSessionRoute({
-      cfg: params.cfg,
-      channel: params.delivery.channel,
-      agentId: params.agentId,
-      accountId: params.delivery.accountId,
-      target: to,
-      threadId: params.delivery.threadId,
-    });
-    const resolved = route?.sessionKey?.trim();
-    if (route && resolved) {
-      // Ensure the session entry exists so downstream announce / queue delivery
-      // can look up channel metadata (lastChannel, to, sessionId).  Named agents
-      // may not have a session entry for this target yet, causing announce
-      // delivery to silently fail (#32432).
-      await ensureOutboundSessionEntry({
-        cfg: params.cfg,
-        agentId: params.agentId,
-        channel: params.delivery.channel,
-        accountId: params.delivery.accountId,
-        route,
-      }).catch(() => {
-        // Best-effort: don't block delivery on session entry creation.
-      });
-      return resolved;
-    }
-  } catch {
-    // Fall back to main session routing if announce session resolution fails.
-  }
-  return params.fallbackSessionKey;
-}
-
-export type SuccessfulDeliveryTarget = Extract<DeliveryTargetResolution, { ok: true }>;
-
-type DispatchCronDeliveryParams = {
-  cfg: OpenClawConfig;
-  cfgWithAgentDefaults: OpenClawConfig;
-  deps: CliDeps;
-  job: CronJob;
-  agentId: string;
-  agentSessionKey: string;
-  runSessionId: string;
-  runStartedAt: number;
-  runEndedAt: number;
-  timeoutMs: number;
-  resolvedDelivery: DeliveryTargetResolution;
-  deliveryRequested: boolean;
-  skipHeartbeatDelivery: boolean;
-  skipMessagingToolDelivery: boolean;
-  deliveryBestEffort: boolean;
-  deliveryPayloadHasStructuredContent: boolean;
-  deliveryPayloads: ReplyPayload[];
-  synthesizedText?: string;
-  summary?: string;
-  outputText?: string;
-  telemetry?: CronRunTelemetry;
-  abortSignal?: AbortSignal;
-  isAborted: () => boolean;
-  abortReason: () => string;
-  withRunSession: (
-    result: Omit<RunCronAgentTurnResult, "sessionId" | "sessionKey">,
-  ) => RunCronAgentTurnResult;
-};
-
-export type DispatchCronDeliveryState = {
-  result?: RunCronAgentTurnResult;
-  delivered: boolean;
-  deliveryAttempted: boolean;
-  summary?: string;
-  outputText?: string;
-  synthesizedText?: string;
-  deliveryPayloads: ReplyPayload[];
-};
+const followup = createLazyImportLoader(() => import("./subagent-followup.runtime.js"));
+const conversationResult = createLazyImportLoader(() => import("../conversation-result.js"));
+const notification = createLazyImportLoader(() => import("../delivery.js"));
 
 export async function dispatchCronDelivery(
   params: DispatchCronDeliveryParams,
 ): Promise<DispatchCronDeliveryState> {
-  let summary = params.summary;
-  let outputText = params.outputText;
-  let synthesizedText = params.synthesizedText;
-  let deliveryPayloads = params.deliveryPayloads;
-
-  // `true` means we confirmed at least one outbound send reached the target.
-  // Keep this strict so timer fallback can safely decide whether to wake main.
-  let delivered = params.skipMessagingToolDelivery;
-  let deliveryAttempted = params.skipMessagingToolDelivery;
-  // Tracks whether `runSubagentAnnounceFlow` was actually called.  Early
-  // returns from `deliverViaAnnounce` (active subagents, interim suppression,
-  // SILENT_REPLY_TOKEN) are intentional suppressions — not delivery failures —
-  // so the direct-delivery fallback must only fire when the announce send was
-  // actually attempted and failed.
-  let announceDeliveryWasAttempted = false;
-  const failDeliveryTarget = (error: string) =>
-    params.withRunSession({
-      status: "error",
-      error,
-      errorKind: "delivery-target",
+  let { summary, outputText, synthesizedText, deliveryPayloads } = params;
+  let diagnostics: DispatchCronDeliveryState["diagnostics"];
+  const deliveryReceipts: NonNullable<DispatchCronDeliveryState["deliveryReceipts"]> = [];
+  const sentByTool = params.sourceDeliveryOutcome.satisfiesSourceDelivery;
+  const state: CronResolvedDeliveryState = {
+    status: params.deliveryRequested ? "not-delivered" : "not-requested",
+    delivered: false,
+    failureNotification: { status: "not-requested" },
+  };
+  let deliveryAttempted = params.sourceDeliveryOutcome.verifiedMessageToolDelivery;
+  const record = (
+    status: CronResolvedDeliveryState["status"],
+    error?: string,
+    reason?: NormalizeReplySkipReason,
+  ) => {
+    state.status = status;
+    state.delivered =
+      status === "delivered" ? true : status === "not-delivered" ? false : undefined;
+    state.error = error;
+    state.deliverySuppressionReason = reason;
+  };
+  if (params.sourceDeliveryOutcome.verifiedMessageToolDelivery) {
+    record("delivered");
+  }
+  const adoptChild = (text: string) => {
+    synthesizedText = text;
+    outputText = synthesizedText;
+    summary = pickSummaryFromOutput(synthesizedText) ?? summary;
+    deliveryPayloads = [
+      ...deliveryPayloads.filter((payload) =>
+        hasOutboundReplyContent({ ...payload, text: undefined }, { trimText: true }),
+      ),
+      { text: synthesizedText },
+    ];
+  };
+  const finish = async (
+    disposition?: CronDeliveryDisposition,
+  ): Promise<DispatchCronDeliveryState> => {
+    const failed = disposition?.kind === "error" && disposition.errorKind !== "delivery-target";
+    const completion = resolveAdmittedCronCompletionStatus(
+      params.job,
+      failed ? "error" : params.undeliveredRunStatus,
+      state.status,
+      state.deliverySuppressionReason,
+    );
+    if (
+      state.status === "delivered" ||
+      (state.status === "not-requested" && !failed) ||
+      completion === "succeeded"
+    ) {
+      await cleanupCronRunSessionAfterRun({
+        job: params.job,
+        agentSessionKey: params.agentSessionKey,
+        sessionId: params.sessionId,
+        lifecycleRevision: params.lifecycleRevision,
+        sessionUpdatedAt: params.sessionUpdatedAt,
+        beforeDelete: params.beforeSessionDelete,
+        reason: "cron-delete-after-run-fallback",
+      });
+    }
+    return {
+      ...(disposition ? { disposition } : {}),
+      deliveryState: state,
+      delivered: state.delivered,
+      deliveryAttempted,
+      ...(deliveryReceipts.length ? { deliveryReceipts } : {}),
+      deliveryError: state.error,
+      deliverySuppressionReason: state.deliverySuppressionReason,
       summary,
       outputText,
-      deliveryAttempted,
-      ...params.telemetry,
+      synthesizedText,
+      deliveryPayloads,
+      diagnostics,
+    };
+  };
+  // Commits the settled result into a persistent execution conversation; returns an error.
+  // The execution's own reply already holds the result in that conversation's model context.
+  const commitExecutionResult = async (
+    payloads: ReplyPayload[],
+    sessionKey = params.agentSessionKey,
+  ) => {
+    const committed = await (
+      await conversationResult.load()
+    ).commitCronConversationResult({
+      config: params.cfgWithAgentDefaults,
+      agentId: params.agentId,
+      jobId: params.job.id,
+      runStartedAt: params.runStartedAt,
+      conversation: { sessionKey },
+      displayOnly: true,
+      payloads,
+      signal: params.abortSignal,
+      deliveryAttemptFence: params.deliveryAttemptFence,
     });
+    if (!committed.ok) {
+      return committed.reason;
+    }
+    diagnostics = mergeCronRunDiagnostics(diagnostics, committed.diagnostics);
+    return undefined;
+  };
+  const failTarget = async (error: string) => {
+    const detail = params.sourceDeliveryOutcome.unverifiedMessageToolDelivery
+      ? error +
+        "; the agent used the message tool, but OpenClaw could not verify that message matched the cron delivery target"
+      : error;
+    record("not-delivered", detail);
+    await logCronDeliveryWarn(`[cron:${params.job.id}] delivery failed: ${detail}`);
+    return finish({ kind: "error", error: detail, errorKind: "delivery-target" });
+  };
+  const finishInterrupted = () => {
+    const error = params.abortReason();
+    if (!sentByTool) {
+      record("not-delivered", error);
+    }
+    // An unfinished child still owns execution; a completed reader owns only delivery here.
+    return finish(params.spawnOnlyHandoff ? { kind: "error", error } : undefined);
+  };
 
-  const deliverViaDirect = async (
-    delivery: SuccessfulDeliveryTarget,
-  ): Promise<RunCronAgentTurnResult | null> => {
-    const identity = resolveAgentOutboundIdentity(params.cfgWithAgentDefaults, params.agentId);
-    try {
-      const payloadsForDelivery =
-        deliveryPayloads.length > 0
-          ? deliveryPayloads
-          : synthesizedText
-            ? [{ text: synthesizedText }]
-            : [];
-      if (payloadsForDelivery.length === 0) {
-        return null;
-      }
-      if (params.isAborted()) {
-        return params.withRunSession({
-          status: "error",
-          error: params.abortReason(),
-          deliveryAttempted,
-          ...params.telemetry,
-        });
-      }
-      deliveryAttempted = true;
-      const deliverySession = buildOutboundSessionContext({
-        cfg: params.cfgWithAgentDefaults,
-        agentId: params.agentId,
-        sessionKey: params.agentSessionKey,
-      });
-      const deliveryResults = await deliverOutboundPayloads({
-        cfg: params.cfgWithAgentDefaults,
-        channel: delivery.channel,
-        to: delivery.to,
-        accountId: delivery.accountId,
-        threadId: delivery.threadId,
-        payloads: payloadsForDelivery,
-        session: deliverySession,
-        identity,
-        bestEffort: params.deliveryBestEffort,
-        deps: createOutboundSendDeps(params.deps),
+  if (!params.deliveryRequested) {
+    if (params.deliveryPlan.mode === "none" && params.spawnOnlyHandoff) {
+      const child = await (
+        await followup.load()
+      ).waitForDescendantSubagentResult({
+        sessionKey: params.runSessionKey,
+        runStartedAt: params.runStartedAt,
+        timeoutMs: params.timeoutMs,
         abortSignal: params.abortSignal,
       });
-      delivered = deliveryResults.length > 0;
-      return null;
-    } catch (err) {
-      if (!params.deliveryBestEffort) {
-        return params.withRunSession({
-          status: "error",
-          summary,
-          outputText,
-          error: String(err),
-          deliveryAttempted,
-          ...params.telemetry,
-        });
-      }
-      return null;
-    }
-  };
-
-  const deliverViaAnnounce = async (
-    delivery: SuccessfulDeliveryTarget,
-  ): Promise<RunCronAgentTurnResult | null> => {
-    if (!synthesizedText) {
-      return null;
-    }
-    const announceMainSessionKey = resolveAgentMainSessionKey({
-      cfg: params.cfg,
-      agentId: params.agentId,
-    });
-    const announceSessionKey = await resolveCronAnnounceSessionKey({
-      cfg: params.cfgWithAgentDefaults,
-      agentId: params.agentId,
-      fallbackSessionKey: announceMainSessionKey,
-      delivery: {
-        channel: delivery.channel,
-        to: delivery.to,
-        accountId: delivery.accountId,
-        threadId: delivery.threadId,
-      },
-    });
-    const taskLabel =
-      typeof params.job.name === "string" && params.job.name.trim()
-        ? params.job.name.trim()
-        : `cron:${params.job.id}`;
-    const initialSynthesizedText = synthesizedText.trim();
-    let activeSubagentRuns = countActiveDescendantRuns(params.agentSessionKey);
-    const expectedSubagentFollowup = expectsSubagentFollowup(initialSynthesizedText);
-    // Also check for already-completed descendants. If the subagent finished
-    // before delivery-dispatch runs, activeSubagentRuns is 0 and
-    // expectedSubagentFollowup may be false (e.g. cron said "on it" which
-    // doesn't match the narrow hint list). We still need to use the
-    // descendant's output instead of the interim cron text.
-    const completedDescendantReply =
-      activeSubagentRuns === 0 && isLikelyInterimCronMessage(initialSynthesizedText)
-        ? await readDescendantSubagentFallbackReply({
-            sessionKey: params.agentSessionKey,
-            runStartedAt: params.runStartedAt,
-          })
-        : undefined;
-    const hadDescendants = activeSubagentRuns > 0 || Boolean(completedDescendantReply);
-    if (activeSubagentRuns > 0 || expectedSubagentFollowup) {
-      let finalReply = await waitForDescendantSubagentSummary({
-        sessionKey: params.agentSessionKey,
-        initialReply: initialSynthesizedText,
-        timeoutMs: params.timeoutMs,
-        observedActiveDescendants: activeSubagentRuns > 0 || expectedSubagentFollowup,
-      });
-      activeSubagentRuns = countActiveDescendantRuns(params.agentSessionKey);
-      if (!finalReply && activeSubagentRuns === 0) {
-        finalReply = await readDescendantSubagentFallbackReply({
-          sessionKey: params.agentSessionKey,
-          runStartedAt: params.runStartedAt,
-        });
-      }
-      if (finalReply && activeSubagentRuns === 0) {
-        outputText = finalReply;
-        summary = pickSummaryFromOutput(finalReply) ?? summary;
-        synthesizedText = finalReply;
-        deliveryPayloads = [{ text: finalReply }];
-      }
-    } else if (completedDescendantReply) {
-      // Descendants already finished before we got here. Use their output
-      // directly instead of the cron agent's interim text.
-      outputText = completedDescendantReply;
-      summary = pickSummaryFromOutput(completedDescendantReply) ?? summary;
-      synthesizedText = completedDescendantReply;
-      deliveryPayloads = [{ text: completedDescendantReply }];
-    }
-    if (activeSubagentRuns > 0) {
-      // Parent orchestration is still in progress; avoid announcing a partial
-      // update to the main requester. Mark deliveryAttempted so the timer does
-      // not fire a redundant enqueueSystemEvent fallback (double-announce bug).
-      deliveryAttempted = true;
-      return params.withRunSession({
-        status: "ok",
-        summary,
-        outputText,
-        deliveryAttempted,
-        ...params.telemetry,
-      });
-    }
-    if (
-      hadDescendants &&
-      synthesizedText.trim() === initialSynthesizedText &&
-      isLikelyInterimCronMessage(initialSynthesizedText) &&
-      initialSynthesizedText.toUpperCase() !== SILENT_REPLY_TOKEN.toUpperCase()
-    ) {
-      // Descendants existed but no post-orchestration synthesis arrived AND
-      // no descendant fallback reply was available. Suppress stale parent
-      // text like "on it, pulling everything together". Mark deliveryAttempted
-      // so the timer does not fire a redundant enqueueSystemEvent fallback.
-      deliveryAttempted = true;
-      return params.withRunSession({
-        status: "ok",
-        summary,
-        outputText,
-        deliveryAttempted,
-        ...params.telemetry,
-      });
-    }
-    if (synthesizedText.toUpperCase() === SILENT_REPLY_TOKEN.toUpperCase()) {
-      return params.withRunSession({
-        status: "ok",
-        summary,
-        outputText,
-        delivered: true,
-        ...params.telemetry,
-      });
-    }
-    try {
-      if (params.isAborted()) {
-        return params.withRunSession({
-          status: "error",
-          error: params.abortReason(),
-          deliveryAttempted,
-          ...params.telemetry,
-        });
-      }
-      deliveryAttempted = true;
-      announceDeliveryWasAttempted = true;
-      const didAnnounce = await runSubagentAnnounceFlow({
-        childSessionKey: params.agentSessionKey,
-        childRunId: `${params.job.id}:${params.runSessionId}:${params.runStartedAt}`,
-        requesterSessionKey: announceSessionKey,
-        requesterOrigin: {
-          channel: delivery.channel,
-          to: delivery.to,
-          accountId: delivery.accountId,
-          threadId: delivery.threadId,
-        },
-        requesterDisplayKey: announceSessionKey,
-        task: taskLabel,
-        timeoutMs: params.timeoutMs,
-        cleanup: params.job.deleteAfterRun ? "delete" : "keep",
-        roundOneReply: synthesizedText,
-        // Cron output is a finished completion message: send it directly to the
-        // target channel via the completion-direct-send path rather than injecting
-        // a trigger message into the (likely idle) main agent session.
-        expectsCompletionMessage: true,
-        // Keep delivery outcome truthful for cron state: if outbound send fails,
-        // announce flow must report false so caller can apply best-effort policy.
-        bestEffortDeliver: false,
-        waitForCompletion: false,
-        startedAt: params.runStartedAt,
-        endedAt: params.runEndedAt,
-        outcome: { status: "ok" },
-        announceType: "cron job",
-        signal: params.abortSignal,
-      });
-      if (didAnnounce) {
-        delivered = true;
-      } else {
-        // Announce delivery failed but the agent execution itself succeeded.
-        // Return ok so the job isn't penalized for a transient delivery issue
-        // (e.g. "pairing required" when no active client session exists).
-        // Delivery failure is tracked separately via delivered/deliveryAttempted.
-        const message = "cron announce delivery failed";
-        logWarn(`[cron:${params.job.id}] ${message}`);
-        if (!params.deliveryBestEffort) {
-          return params.withRunSession({
-            status: "ok",
-            summary,
-            outputText,
-            error: message,
-            delivered: false,
-            deliveryAttempted,
-            ...params.telemetry,
-          });
-        }
-      }
-    } catch (err) {
-      // Same as above: announce delivery errors should not mark a successful
-      // agent execution as failed.
-      logWarn(`[cron:${params.job.id}] ${String(err)}`);
-      if (!params.deliveryBestEffort) {
-        return params.withRunSession({
-          status: "ok",
-          summary,
-          outputText,
-          error: String(err),
+      if ((!child?.reply && child?.disposition !== "silent") || params.isAborted()) {
+        return finish({
+          kind: "error",
+          error: params.isAborted()
+            ? params.abortReason()
+            : child
+              ? "cron child-session handoff completed without a final assistant payload"
+              : "cron child-session handoff timed out before producing a final assistant payload",
           delivered: false,
-          deliveryAttempted,
-          ...params.telemetry,
         });
       }
-    }
-    return null;
-  };
-
-  if (
-    params.deliveryRequested &&
-    !params.skipHeartbeatDelivery &&
-    !params.skipMessagingToolDelivery
-  ) {
-    if (!params.resolvedDelivery.ok) {
-      if (!params.deliveryBestEffort) {
-        return {
-          result: failDeliveryTarget(params.resolvedDelivery.error.message),
-          delivered,
-          deliveryAttempted,
-          summary,
-          outputText,
-          synthesizedText,
-          deliveryPayloads,
-        };
+      if (child?.reply) {
+        adoptChild(child.reply);
       }
-      logWarn(`[cron:${params.job.id}] ${params.resolvedDelivery.error.message}`);
-      return {
-        result: params.withRunSession({
-          status: "ok",
-          summary,
-          outputText,
-          deliveryAttempted,
-          ...params.telemetry,
-        }),
-        delivered,
-        deliveryAttempted,
-        summary,
-        outputText,
-        synthesizedText,
+    }
+    // Scheduled execution output may be audit-only. A visible hook reply needs
+    // no mirror, but the result of a child handoff is a separate reply.
+    if (
+      params.job.sessionTarget.startsWith("session:") &&
+      (!params.executionReplyAlreadyVisible || params.spawnOnlyHandoff) &&
+      params.undeliveredRunStatus === "ok" &&
+      !params.skipDelivery &&
+      !sentByTool &&
+      !params.isAborted()
+    ) {
+      const normalized = normalizeDirectCronDeliveryPayloads({
         deliveryPayloads,
-      };
-    }
-
-    // Route text-only cron announce output back through the main session so it
-    // follows the same system-message injection path as subagent completions.
-    // Keep direct outbound delivery only for structured payloads (media/channel
-    // data), which cannot be represented by the shared announce flow.
-    //
-    // Forum/topic targets should also use direct delivery. Announce flow can
-    // be swallowed by ANNOUNCE_SKIP/NO_REPLY in the target agent turn, which
-    // silently drops cron output for topic-bound sessions.
-    const useDirectDelivery =
-      params.deliveryPayloadHasStructuredContent || params.resolvedDelivery.threadId != null;
-    if (useDirectDelivery) {
-      const directResult = await deliverViaDirect(params.resolvedDelivery);
-      if (directResult) {
-        return {
-          result: directResult,
-          delivered,
-          deliveryAttempted,
-          summary,
-          outputText,
-          synthesizedText,
-          deliveryPayloads,
-        };
-      }
-    } else {
-      const announceResult = await deliverViaAnnounce(params.resolvedDelivery);
-      // Fall back to direct delivery only when the announce send was actually
-      // attempted and failed. Early returns from deliverViaAnnounce (active
-      // subagents, interim suppression, SILENT_REPLY_TOKEN) are intentional
-      // suppressions that must NOT trigger direct delivery — doing so would
-      // bypass the suppression guard and leak partial/stale content.
-      if (announceDeliveryWasAttempted && !delivered && !params.isAborted()) {
-        const directFallback = await deliverViaDirect(params.resolvedDelivery);
-        if (directFallback) {
-          return {
-            result: directFallback,
-            delivered,
-            deliveryAttempted,
-            summary,
-            outputText,
-            synthesizedText,
-            deliveryPayloads,
-          };
-        }
-        // If direct delivery succeeded (returned null without error),
-        // `delivered` has been set to true by deliverViaDirect.
-        if (delivered) {
-          return {
-            delivered,
-            deliveryAttempted,
-            summary,
-            outputText,
-            synthesizedText,
-            deliveryPayloads,
-          };
+        outputText,
+        summary,
+        synthesizedText,
+      });
+      if (normalized.kind === "deliver") {
+        const error = await commitExecutionResult(
+          labelCronDeliveryPayloads(normalized.payload, params.job),
+        );
+        if (error) {
+          return finish({ kind: "error", error });
         }
       }
-      if (announceResult) {
-        return {
-          result: announceResult,
-          delivered,
-          deliveryAttempted,
-          summary,
-          outputText,
-          synthesizedText,
-          deliveryPayloads,
-        };
-      }
     }
+    return finish();
+  }
+  if (params.skipDelivery && !sentByTool) {
+    deliveryAttempted = true;
+    record("not-delivered", undefined, params.skipDelivery);
+    return finish({ kind: "suppressed" });
   }
 
-  return {
-    delivered,
-    deliveryAttempted,
-    summary,
-    outputText,
-    synthesizedText,
+  if (params.isAborted()) {
+    return finishInterrupted();
+  }
+  if (
+    !sentByTool &&
+    !params.resolvedDelivery.ok &&
+    (requiresExternalCronDelivery(params.deliveryPlan, params.resolvedDelivery) ||
+      (!params.sourceSessionKey && params.job.sessionTarget !== "current"))
+  ) {
+    if (params.deliveryBestEffort) {
+      record("not-delivered", params.resolvedDelivery.error.message);
+      await logCronDeliveryWarn(params.resolvedDelivery.error.message);
+      return finish({ kind: "suppressed" });
+    }
+    return failTarget(params.resolvedDelivery.error.message);
+  }
+  if (!sentByTool && (synthesizedText || params.spawnOnlyHandoff)) {
+    const initial = synthesizedText ?? "";
+    let child: Awaited<ReturnType<typeof resolveDescendantSubagentFollowup>>;
+    try {
+      child = await resolveDescendantSubagentFollowup({
+        sessionKey: params.runSessionKey,
+        runStartedAt: params.runStartedAt,
+        timeoutMs: params.timeoutMs,
+        deliveryBestEffort: params.deliveryBestEffort,
+        spawnOnlyHandoff: params.spawnOnlyHandoff,
+        initialSynthesizedText: initial,
+        abortSignal: params.abortSignal,
+      });
+    } catch (error) {
+      if (!params.isAborted()) {
+        throw error;
+      }
+      return finishInterrupted();
+    }
+    if (params.isAborted()) {
+      return finishInterrupted();
+    }
+    if (child.finalDisposition === "silent") {
+      deliveryPayloads = deliveryPayloads.filter((payload) =>
+        hasOutboundReplyContent({ ...payload, text: undefined }, { trimText: true }),
+      );
+      synthesizedText = outputText = summary = undefined;
+      if (deliveryPayloads.length === 0) {
+        deliveryAttempted = true;
+        record("not-delivered", undefined, "silent");
+        return finish({ kind: "suppressed" });
+      }
+    }
+    if (child.finalReply) {
+      adoptChild(child.finalReply);
+    }
+    if (params.spawnOnlyHandoff && !synthesizedText?.trim() && deliveryPayloads.length === 0) {
+      deliveryAttempted = true;
+      return finish({
+        kind: "error",
+        error: params.isAborted()
+          ? params.abortReason()
+          : child.hasUnsettledDescendants
+            ? "cron child-session handoff timed out before producing a final assistant payload"
+            : "cron child-session handoff completed without a final assistant payload",
+        delivered: false,
+      });
+    }
+    if (!params.deliveryBestEffort && child.hasUnsettledDescendants) {
+      deliveryAttempted = true;
+      record(
+        "not-delivered",
+        child.hasUnsettledDescendants
+          ? "cron descendants are still active without a final reply"
+          : "cron descendants completed without a final reply",
+      );
+      return finish({ kind: "pending" });
+    }
+  }
+  if (sentByTool) {
+    const visible = params.sourceDeliveryOutcome.visibleDeliveries
+      .filter((item) => item.verifiedTarget)
+      .map(({ target }) => ({ text: target.text, mediaUrls: target.mediaUrls }));
+    if (visible.some((item) => item.text?.trim() || item.mediaUrls?.length)) {
+      deliveryPayloads = visible;
+    }
+  }
+  const normalized = normalizeDirectCronDeliveryPayloads({
     deliveryPayloads,
-  };
+    outputText,
+    summary,
+    synthesizedText,
+  });
+  if (normalized.kind === "suppress") {
+    if (!sentByTool) {
+      deliveryAttempted = normalized.reason !== "empty";
+      record("not-delivered", undefined, normalized.reason);
+    }
+    return finish(sentByTool ? undefined : { kind: "suppressed" });
+  }
+  deliveryPayloads = normalized.payload;
+  if (synthesizedText) {
+    outputText = synthesizedText;
+  }
+
+  let conversationError: string | undefined;
+  const conversation =
+    !params.resolvedDelivery.ok && params.sourceSessionKey && params.sourceSessionGeneration
+      ? { sessionKey: params.sourceSessionKey }
+      : undefined;
+  if (!conversation && !params.resolvedDelivery.ok && !sentByTool) {
+    if (params.job.sessionTarget === "current") {
+      return failTarget("current cron delivery is missing its source session binding");
+    }
+    if (params.deliveryBestEffort) {
+      record("not-delivered", params.resolvedDelivery.error.message);
+      await logCronDeliveryWarn(params.resolvedDelivery.error.message);
+      return finish({ kind: "suppressed" });
+    }
+    return failTarget(params.resolvedDelivery.error.message);
+  }
+  if (params.resolvedDelivery.ok && !sentByTool) {
+    deliveryAttempted = true;
+    const stale = resolveStaleCronDeliveryError(params);
+    if (stale) {
+      record("not-delivered", stale);
+      return finish({ kind: "suppressed" });
+    }
+    let mayHaveReachedRecipient = false;
+    try {
+      const { sendCronAnnouncePayloadStrict } = await notification.load();
+      const sessionGeneration = resolveDirectCronDeliveryGeneration(params);
+      const sent = await sendCronAnnouncePayloadStrict({
+        deps: params.deps,
+        cfg: params.cfgWithAgentDefaults,
+        agentId: params.agentId,
+        jobId: params.job.id,
+        jobName: params.job.name,
+        target: {
+          ...params.resolvedDelivery,
+          sessionKey: params.runSessionKey,
+        },
+        payload: deliveryPayloads,
+        admittedReasoning: true,
+        sessionGeneration,
+        transcriptRoute: params.resolvedDelivery.sessionRoute,
+        onTranscriptDiagnostic: (message) => {
+          diagnostics = mergeCronRunDiagnostics(
+            diagnostics,
+            createCronRunDiagnosticsFromError("delivery", message, { severity: "warn" }),
+          );
+        },
+        tts: { auto: params.ttsAuto },
+        // Run history outlives the run's session alias, so a scheduler-claimed run links to its
+        // recorded run; unclaimed synthetic jobs (hooks, plugin triggers) keep the session link.
+        inspectionUrl:
+          params.job.state?.runningAtMs === undefined
+            ? resolveControlUiSessionUrl(params.cfgWithAgentDefaults, {
+                sessionKey: params.runSessionKey,
+                fallbackAgentId: params.agentId,
+                exactKey: true,
+              })
+            : resolveControlUiAutomationRunUrl(params.cfgWithAgentDefaults, {
+                jobId: params.job.id,
+                runId: createCronExecutionId(params.job.id, params.job.state.runningAtMs),
+              }),
+        abortSignal: params.abortSignal ?? new AbortController().signal,
+        bestEffort: params.deliveryBestEffort,
+        completion: {
+          job: params.job,
+          runStartedAt: params.runStartedAt,
+          deliveryAttemptFence: params.deliveryAttemptFence,
+        },
+        onDeliveryReceipt: (receipt) => deliveryReceipts.push(receipt),
+        onDeliveryState: (status) => {
+          mayHaveReachedRecipient = status !== "not-delivered";
+        },
+      });
+      if (sent.status === "sent") {
+        deliveryPayloads = sent.payloads;
+        diagnostics = mergeCronRunDiagnostics(diagnostics, sent.diagnostics);
+      }
+      record(
+        sent.status === "sent"
+          ? "delivered"
+          : sent.reason === "adapter_returned_no_identity"
+            ? "unknown"
+            : "not-delivered",
+        sent.status === "suppressed" && !sent.skipReason
+          ? sent.reason === "empty_after_tts"
+            ? "cron delivery payload was empty after TTS"
+            : "cron notification was suppressed: " + sent.reason
+          : undefined,
+        sent.status === "suppressed" ? sent.skipReason : undefined,
+      );
+    } catch (error) {
+      record(
+        mayHaveReachedRecipient ? "unknown" : "not-delivered",
+        normalizeCronRunErrorText(error),
+      );
+      await logCronDeliveryWarn(
+        "[cron:" + params.job.id + "] notification failed: " + formatErrorMessage(error),
+      );
+    }
+    if (state.status !== "delivered") {
+      if (state.status === "unknown") {
+        diagnostics = mergeCronRunDiagnostics(
+          diagnostics,
+          createCronRunDiagnosticsFromError(
+            "delivery",
+            "result may have been delivered but was not added to the conversation",
+            { severity: "warn" },
+          ),
+        );
+      }
+      return finish();
+    }
+  }
+  if (params.resolvedDelivery.ok || sentByTool) {
+    // Outbound skips the execution's own conversation; a persistent session still keeps
+    // the settled result there once its notification was confirmed.
+    const executionRouteKey = sentByTool
+      ? undefined
+      : deliveredToPersistentExecution(params, state.status);
+    if (executionRouteKey) {
+      const error = await commitExecutionResult(deliveryPayloads, executionRouteKey);
+      if (error) {
+        diagnostics = mergeCronRunDiagnostics(
+          diagnostics,
+          createCronRunDiagnosticsFromError(
+            "delivery",
+            `result was delivered but was not added to the conversation: ${error}`,
+            { severity: "warn" },
+          ),
+        );
+      }
+    }
+    return finish();
+  }
+  const executionOwnsResult =
+    (params.undeliveredRunStatus === "error" || sentByTool) &&
+    params.job.sessionTarget.startsWith("session:") &&
+    conversation &&
+    toAgentStoreSessionKey({
+      agentId: params.agentId,
+      requestKey: conversation.sessionKey,
+      mainKey: params.cfgWithAgentDefaults.session?.mainKey,
+    }) ===
+      toAgentStoreSessionKey({
+        agentId: params.agentId,
+        requestKey: params.agentSessionKey,
+        mainKey: params.cfgWithAgentDefaults.session?.mainKey,
+      });
+  // Errors and explicit message sends are already visible. Other execution
+  // transcript entries stay audit-only until this settled result is published.
+  if (conversation && !executionOwnsResult && deliveryPayloads.length > 0) {
+    deliveryAttempted = true;
+    try {
+      const committed = await (
+        await conversationResult.load()
+      ).commitCronConversationResult({
+        config: params.cfgWithAgentDefaults,
+        agentId: params.agentId,
+        jobId: params.job.id,
+        runStartedAt: params.runStartedAt,
+        conversation,
+        payloads: labelCronDeliveryPayloads(deliveryPayloads, params.job),
+        signal: params.abortSignal,
+        deliveryAttemptFence: params.deliveryAttemptFence,
+      });
+      if (!committed.ok) {
+        conversationError = committed.reason;
+      } else {
+        diagnostics = mergeCronRunDiagnostics(diagnostics, committed.diagnostics);
+        if (committed.skipped) {
+          // With no external route, only a visible conversation commit proves delivery.
+          conversationError =
+            "cron delivery payload has no visible conversation content; include text or configure an external delivery target";
+        }
+      }
+    } catch (error) {
+      conversationError = formatErrorMessage(error);
+    }
+  }
+  if (conversationError) {
+    return failTarget(conversationError);
+  } else if (conversation) {
+    record("delivered");
+  }
+  return finish();
 }

@@ -1,4 +1,9 @@
-import type { InlineDirectives } from "./directive-handling.js";
+import { isFailoverError } from "../../agents/failover/error.js";
+import { isSessionWorkStartInvalidatedError } from "../../config/sessions/lifecycle.js";
+import { ModelSelectionLockedError } from "../../sessions/model-overrides.js";
+import { type InlineDirectives, parseInlineSessionDirectives } from "./directive-handling.parse.js";
+
+const EMPTY_DIRECTIVES = { ...parseInlineSessionDirectives(""), command: undefined };
 
 const CLEARED_EXEC_FIELDS = {
   hasExecDirective: false,
@@ -18,41 +23,33 @@ const CLEARED_EXEC_FIELDS = {
 } satisfies Partial<InlineDirectives>;
 
 export function clearInlineDirectives(cleaned: string): InlineDirectives {
-  return {
-    cleaned,
-    hasThinkDirective: false,
-    thinkLevel: undefined,
-    rawThinkLevel: undefined,
-    hasVerboseDirective: false,
-    verboseLevel: undefined,
-    rawVerboseLevel: undefined,
-    hasReasoningDirective: false,
-    reasoningLevel: undefined,
-    rawReasoningLevel: undefined,
-    hasElevatedDirective: false,
-    elevatedLevel: undefined,
-    rawElevatedLevel: undefined,
-    ...CLEARED_EXEC_FIELDS,
-    hasStatusDirective: false,
-    hasModelDirective: false,
-    rawModelDirective: undefined,
-    hasQueueDirective: false,
-    queueMode: undefined,
-    queueReset: false,
-    rawQueueMode: undefined,
-    debounceMs: undefined,
-    cap: undefined,
-    dropPolicy: undefined,
-    rawDebounce: undefined,
-    rawCap: undefined,
-    rawDrop: undefined,
-    hasQueueOptions: false,
-  };
+  return { ...EMPTY_DIRECTIVES, cleaned };
 }
 
+/** Clears only exec-related directive state after execution policy is consumed. */
 export function clearExecInlineDirectives(directives: InlineDirectives): InlineDirectives {
   return {
     ...directives,
     ...CLEARED_EXEC_FIELDS,
+  };
+}
+
+export function resolveModelSelectionErrorReply(error: unknown) {
+  const unsupportedChat = isFailoverError(error) && error.code === "model_chat_unsupported";
+  if (
+    !(error instanceof ModelSelectionLockedError) &&
+    !isSessionWorkStartInvalidatedError(error) &&
+    !unsupportedChat
+  ) {
+    throw error;
+  }
+  return {
+    reply: { text: error.message, isError: true },
+    preRunRejection:
+      error instanceof ModelSelectionLockedError
+        ? ("model-selection-locked" as const)
+        : unsupportedChat
+          ? ("model-selection-rejected" as const)
+          : undefined,
   };
 }

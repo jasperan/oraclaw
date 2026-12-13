@@ -1,36 +1,40 @@
-import type { OpenClawConfig } from "../../../config/config.js";
+import type { OpenClawConfig } from "../../../config/types.openclaw.js";
 import { resolveGatewayService } from "../../../daemon/service.js";
 import { isSystemdUserServiceAvailable } from "../../../daemon/systemd.js";
+import { formatErrorMessage } from "../../../infra/errors.js";
 import type { RuntimeEnv } from "../../../runtime.js";
-import { buildGatewayInstallPlan, gatewayInstallErrorHint } from "../../daemon-install-helpers.js";
-import { DEFAULT_GATEWAY_DAEMON_RUNTIME, isGatewayDaemonRuntime } from "../../daemon-runtime.js";
+import { gatewayInstallErrorHint } from "../../daemon-install-helpers.js";
 import { resolveGatewayInstallToken } from "../../gateway-install-token.js";
+import { prepareGatewayServiceInstall } from "../../gateway-service-setup.js";
+import { resolveGatewaySetupRuntime } from "../../gateway-setup-runtime.js";
 import type { OnboardOptions } from "../../onboard-types.js";
 import { ensureSystemdUserLingerNonInteractive } from "../../systemd-linger.js";
 
+/** Installs the managed gateway daemon when non-interactive setup requested it. */
 export async function installGatewayDaemonNonInteractive(params: {
   nextConfig: OpenClawConfig;
   opts: OnboardOptions;
   runtime: RuntimeEnv;
   port: number;
-}) {
+}): Promise<
+  | {
+      installed: true;
+    }
+  | {
+      installed: false;
+      skippedReason?: "systemd-user-unavailable";
+    }
+> {
   const { opts, runtime, port } = params;
-  if (!opts.installDaemon) {
-    return;
-  }
-
-  const daemonRuntimeRaw = opts.daemonRuntime ?? DEFAULT_GATEWAY_DAEMON_RUNTIME;
   const systemdAvailable =
     process.platform === "linux" ? await isSystemdUserServiceAvailable() : true;
   if (process.platform === "linux" && !systemdAvailable) {
-    runtime.log("Systemd user services are unavailable; skipping service install.");
-    return;
-  }
-
-  if (!isGatewayDaemonRuntime(daemonRuntimeRaw)) {
-    runtime.error("Invalid --daemon-runtime (use node or bun)");
-    runtime.exit(1);
-    return;
+    // Container and CI sessions often lack a user systemd manager; onboarding
+    // owns the failure outcome for an explicitly requested installation.
+    runtime.log(
+      "Systemd user services are unavailable; skipping service install. Use a direct shell run (`openclaw gateway run`) or rerun without --install-daemon on this session.",
+    );
+    return { installed: false, skippedReason: "systemd-user-unavailable" };
   }
 
   const service = resolveGatewayService();
@@ -42,35 +46,39 @@ export async function installGatewayDaemonNonInteractive(params: {
     runtime.log(warning);
   }
   if (tokenResolution.unavailableReason) {
+    // Installing a daemon without durable gateway auth creates a service that
+    // cannot be reached by paired clients after setup exits.
     runtime.error(
       [
         "Gateway install blocked:",
         tokenResolution.unavailableReason,
-        "Fix gateway auth config/token input and rerun onboarding.",
+        "Fix gateway auth config/token input and rerun setup.",
       ].join(" "),
     );
     runtime.exit(1);
-    return;
+    return { installed: false };
   }
-  const { programArguments, workingDirectory, environment } = await buildGatewayInstallPlan({
+  const existingCommand = await service.readCommand(process.env);
+  const selection = await resolveGatewaySetupRuntime({
     env: process.env,
+    existingCommand,
+    runtime: opts.daemonRuntime,
+  });
+  const installation = await prepareGatewayServiceInstall({
+    service,
+    selection,
     port,
-    runtime: daemonRuntimeRaw,
+    existingCommand,
     warn: (message) => runtime.log(message),
     config: params.nextConfig,
   });
   try {
-    await service.install({
-      env: process.env,
-      stdout: process.stdout,
-      programArguments,
-      workingDirectory,
-      environment,
-    });
+    await installation.install();
   } catch (err) {
-    runtime.error(`Gateway service install failed: ${String(err)}`);
+    runtime.error(`Gateway service install failed: ${formatErrorMessage(err)}`);
     runtime.log(gatewayInstallErrorHint());
-    return;
+    return { installed: false };
   }
   await ensureSystemdUserLingerNonInteractive({ runtime });
+  return { installed: true };
 }

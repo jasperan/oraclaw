@@ -1,353 +1,540 @@
 package ai.openclaw.app.ui.chat
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import ai.openclaw.app.ui.mobileAccent
-import ai.openclaw.app.ui.mobileAccentSoft
-import ai.openclaw.app.ui.mobileBorder
-import ai.openclaw.app.ui.mobileBorderStrong
-import ai.openclaw.app.ui.mobileCallout
-import ai.openclaw.app.ui.mobileCaption1
-import ai.openclaw.app.ui.mobileHeadline
-import ai.openclaw.app.ui.mobileSurface
-import ai.openclaw.app.ui.mobileText
-import ai.openclaw.app.ui.mobileTextSecondary
-import ai.openclaw.app.ui.mobileTextTertiary
+import ai.openclaw.app.ChatDraft
+import ai.openclaw.app.ChatDraftPlacement
+import ai.openclaw.app.ChatShareDraft
+import ai.openclaw.app.SharedAttachment
+import ai.openclaw.app.chat.CHAT_COMPOSER_MAX_IMAGE_DECODED_BYTES
+import ai.openclaw.app.chat.ChatComposerOwner
+import ai.openclaw.app.chat.OUTBOX_MAX_COMMAND_ATTACHMENT_BYTES
+import ai.openclaw.app.chat.OUTBOX_MAX_VIDEO_COMMAND_ATTACHMENT_BYTES
+import ai.openclaw.app.chat.VoiceNoteRecorderState
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.saveable.listSaver
+import kotlinx.coroutines.CancellationException
+import java.util.WeakHashMap
 
-@Composable
-fun ChatComposer(
-  healthOk: Boolean,
-  thinkingLevel: String,
-  pendingRunCount: Int,
-  attachments: List<PendingImageAttachment>,
-  onPickImages: () -> Unit,
-  onRemoveAttachment: (id: String) -> Unit,
-  onSetThinkingLevel: (level: String) -> Unit,
-  onRefresh: () -> Unit,
-  onAbort: () -> Unit,
-  onSend: (text: String) -> Unit,
+internal const val CHAT_COMPOSER_MAX_DRAFT_OWNERS = 16
+internal const val CHAT_COMPOSER_DRAFT_SNAPSHOT_MAX_CHARS = 64 * 1024
+internal const val CHAT_COMPOSER_MAX_SEND_CHARS = 20_000
+private const val CHAT_COMPOSER_DRAFT_SNAPSHOT_FIELDS = 8
+private const val CHAT_COMPOSER_DRAFT_RECORD = "draft"
+private const val CHAT_COMPOSER_PENDING_SEND_RECORD = "pending-send"
+private const val CHAT_COMPOSER_PENDING_SEND_WITHOUT_INPUT_RECORD = "pending-send-without-input"
+
+internal data class PendingChatComposerSend(
+  val commandId: String,
+  val owner: ChatComposerOwner,
+  val inputSnapshot: String?,
+)
+
+internal data class ChatComposerDraftSnapshot(
+  val drafts: Map<ChatComposerOwner, String> = emptyMap(),
+  val pendingSends: List<PendingChatComposerSend> = emptyList(),
+)
+
+internal class ChatDraftTextGuard(
+  val text: String,
+)
+
+internal class ChatComposerTextDraftStore(
+  initial: ChatComposerDraftSnapshot = ChatComposerDraftSnapshot(),
+  private val onSnapshotChanged: (ArrayList<String>) -> Unit = {},
 ) {
-  var input by rememberSaveable { mutableStateOf("") }
-  var showThinkingMenu by remember { mutableStateOf(false) }
+  private val drafts = mutableStateListOf<Pair<ChatComposerOwner, String>>()
 
-  val canSend = pendingRunCount == 0 && (input.trim().isNotEmpty() || attachments.isNotEmpty()) && healthOk
-  val sendBusy = pendingRunCount > 0
+  // Only in-flight rewind/fork requests retain a guard.
+  private val restoreGuards = WeakHashMap<ChatDraftTextGuard, ChatComposerOwner>()
+  private val pendingSends = LinkedHashMap<String, PendingChatComposerSend>()
 
-  Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      Box(modifier = Modifier.weight(1f)) {
-        Surface(
-          onClick = { showThinkingMenu = true },
-          shape = RoundedCornerShape(14.dp),
-          color = mobileAccentSoft,
-          border = BorderStroke(1.dp, mobileBorderStrong),
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Text(
-              text = "Thinking: ${thinkingLabel(thinkingLevel)}",
-              style = mobileCaption1.copy(fontWeight = FontWeight.SemiBold),
-              color = mobileText,
-            )
-            Icon(Icons.Default.ArrowDropDown, contentDescription = "Select thinking level", tint = mobileTextSecondary)
-          }
-        }
+  init {
+    initial.drafts.forEach { (owner, text) ->
+      drafts.add(owner to text)
+    }
+    initial.pendingSends.forEach { pending -> pendingSends[pending.commandId] = pending }
+  }
 
-        DropdownMenu(expanded = showThinkingMenu, onDismissRequest = { showThinkingMenu = false }) {
-          ThinkingMenuItem("off", thinkingLevel, onSetThinkingLevel) { showThinkingMenu = false }
-          ThinkingMenuItem("low", thinkingLevel, onSetThinkingLevel) { showThinkingMenu = false }
-          ThinkingMenuItem("medium", thinkingLevel, onSetThinkingLevel) { showThinkingMenu = false }
-          ThinkingMenuItem("high", thinkingLevel, onSetThinkingLevel) { showThinkingMenu = false }
-        }
+  operator fun get(owner: ChatComposerOwner): String = draftText(owner).orEmpty()
+
+  fun captureForRestore(owner: ChatComposerOwner): ChatDraftTextGuard =
+    synchronized(restoreGuards) {
+      ChatDraftTextGuard(this[owner]).also { restoreGuards[it] = owner }
+    }
+
+  fun takeRestoreOwner(guard: ChatDraftTextGuard): ChatComposerOwner? = synchronized(restoreGuards) { restoreGuards.remove(guard)?.takeIf { this[it] == guard.text } }
+
+  private fun publishSnapshot() {
+    synchronized(restoreGuards) { restoreGuards.entries.removeAll { (guard, owner) -> this[owner] != guard.text } }
+    onSnapshotChanged(snapshot())
+  }
+
+  private fun draftText(owner: ChatComposerOwner): String? = drafts.firstOrNull { it.first == owner }?.second
+
+  operator fun set(
+    owner: ChatComposerOwner,
+    value: String,
+  ) {
+    val existed = drafts.removeAll { it.first == owner }
+    if (value.isEmpty()) {
+      publishSnapshot()
+      return
+    }
+    if (!existed) {
+      while (drafts.size >= CHAT_COMPOSER_MAX_DRAFT_OWNERS) {
+        drafts.removeAt(0)
       }
-
-      SecondaryActionButton(
-        label = "Attach",
-        icon = Icons.Default.AttachFile,
-        enabled = true,
-        onClick = onPickImages,
-      )
     }
+    drafts.add(owner to value)
+    publishSnapshot()
+  }
 
-    if (attachments.isNotEmpty()) {
-      AttachmentsStrip(attachments = attachments, onRemoveAttachment = onRemoveAttachment)
-    }
-
-    HorizontalDivider(color = mobileBorder)
-
-    Text(
-      text = "MESSAGE",
-      style = mobileCaption1.copy(fontWeight = FontWeight.Bold, letterSpacing = 0.9.sp),
-      color = mobileTextSecondary,
-    )
-
-    OutlinedTextField(
-      value = input,
-      onValueChange = { input = it },
-      modifier = Modifier.fillMaxWidth().height(92.dp),
-      placeholder = { Text("Type a message", style = mobileBodyStyle(), color = mobileTextTertiary) },
-      minLines = 2,
-      maxLines = 5,
-      textStyle = mobileBodyStyle().copy(color = mobileText),
-      shape = RoundedCornerShape(14.dp),
-      colors = chatTextFieldColors(),
-    )
-
-    if (!healthOk) {
-      Text(
-        text = "Gateway is offline. Connect first in the Connect tab.",
-        style = mobileCallout,
-        color = ai.openclaw.app.ui.mobileWarning,
-      )
-    }
-
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        SecondaryActionButton(
-          label = "Refresh",
-          icon = Icons.Default.Refresh,
-          enabled = true,
-          compact = true,
-          onClick = onRefresh,
-        )
-
-        SecondaryActionButton(
-          label = "Abort",
-          icon = Icons.Default.Stop,
-          enabled = pendingRunCount > 0,
-          compact = true,
-          onClick = onAbort,
-        )
+  fun migrate(
+    from: ChatComposerOwner,
+    to: ChatComposerOwner,
+  ) {
+    if (from == to) return
+    synchronized(restoreGuards) { restoreGuards.replaceAll { _, owner -> if (owner == from) to else owner } }
+    val draft = draftText(from)
+    drafts.removeAll { it.first == from }
+    val existing = draftText(to)
+    var changed = false
+    pendingSends.toMap().forEach { (commandId, pending) ->
+      if (pending.owner == from) {
+        changed = true
+        pendingSends[commandId] = pending.copy(owner = to)
       }
+    }
+    if (draft == null) {
+      if (changed) publishSnapshot()
+      return
+    }
+    this[to] =
+      requireNotNull(mergeChatComposerDraftText(existing, draft))
+  }
 
-      Button(
-        onClick = {
-          val text = input
-          input = ""
-          onSend(text)
-        },
-        enabled = canSend,
-        modifier = Modifier.weight(1f).height(48.dp),
-        shape = RoundedCornerShape(14.dp),
-        colors =
-          ButtonDefaults.buttonColors(
-            containerColor = mobileAccent,
-            contentColor = Color.White,
-            disabledContainerColor = mobileBorderStrong,
-            disabledContentColor = mobileTextTertiary,
-          ),
-        border = BorderStroke(1.dp, if (canSend) Color(0xFF154CAD) else mobileBorderStrong),
-      ) {
-        if (sendBusy) {
-          CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+  /** Resolves every parked alias, including drafts not visited since gateway hello. */
+  fun migrateMatching(
+    to: ChatComposerOwner,
+    mainSessionKey: String,
+  ): Set<ChatComposerOwner> {
+    val guardedOwners = synchronized(restoreGuards) { restoreGuards.values.toList() }
+    val sources =
+      (drafts.map { it.first } + pendingSends.values.map(PendingChatComposerSend::owner) + guardedOwners)
+        .filterTo(linkedSetOf()) { source -> shouldMigrateComposerDraft(source, to, mainSessionKey) }
+    sources.forEach { source -> migrate(from = source, to = to) }
+    return sources
+  }
+
+  /** Checkpoints the pre-send draft with the id that the durable outbox will use. */
+  fun beginAdmission(
+    commandId: String,
+    owner: ChatComposerOwner,
+    inputSnapshot: String,
+  ): Boolean {
+    check(commandId !in pendingSends)
+    if (inputSnapshot.length > CHAT_COMPOSER_MAX_SEND_CHARS) return false
+    val pending = PendingChatComposerSend(commandId, owner, inputSnapshot)
+    val checkpointChars =
+      (pendingSends.values + pending).sumOf { pendingSendCheckpointEntry(it, includeInput = true).sumOf(String::length) }
+    if (checkpointChars > CHAT_COMPOSER_DRAFT_SNAPSHOT_MAX_CHARS) return false
+    pendingSends[commandId] = pending
+    if (draftText(owner) == inputSnapshot) {
+      drafts.removeAll { it.first == owner }
+    }
+    publishSnapshot()
+    return true
+  }
+
+  /** Resolves one live or process-restored send without clearing text edited after admission. */
+  fun resolveAdmission(
+    commandId: String,
+    admitted: Boolean,
+  ): PendingChatComposerSend? {
+    val pending = pendingSends.remove(commandId) ?: return null
+    val current = draftText(pending.owner)
+    if (!admitted) {
+      val restored = mergeChatComposerDraftText(pending.inputSnapshot, current)
+      if (restored != null) {
+        drafts.removeAll { it.first == pending.owner }
+        drafts.add(pending.owner to restored)
+      }
+    }
+    publishSnapshot()
+    return pending
+  }
+
+  fun pendingAdmissions(): List<PendingChatComposerSend> = pendingSends.values.toList()
+
+  fun pendingAdmission(commandId: String): PendingChatComposerSend? = pendingSends[commandId]
+
+  fun removeOwners(matches: (ChatComposerOwner) -> Boolean) {
+    synchronized(restoreGuards) { restoreGuards.values.removeAll(matches) }
+    val owners = drafts.map { it.first }.filterTo(linkedSetOf(), matches)
+    val removedPending = pendingSends.entries.removeAll { matches(it.value.owner) }
+    if (owners.isEmpty() && !removedPending) return
+    drafts.removeAll { it.first in owners }
+    publishSnapshot()
+  }
+
+  internal fun snapshot(): ArrayList<String> {
+    var remainingChars = CHAT_COMPOSER_DRAFT_SNAPSHOT_MAX_CHARS
+    val records = mutableListOf<List<String>>()
+    // Pending ids are the crash-consistency boundary. Always checkpoint the marker; keep its
+    // draft too when it fits, so restart can restore it only after proving no outbox row exists.
+    pendingSends.values.forEach { pending ->
+      val fullEntry = pendingSendCheckpointEntry(pending, includeInput = true)
+      val entry =
+        if (fullEntry.sumOf(String::length) <= remainingChars) {
+          fullEntry
         } else {
-          Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+          pendingSendCheckpointEntry(pending, includeInput = false)
         }
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-          text = "Send",
-          style = mobileHeadline.copy(fontWeight = FontWeight.Bold),
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+      records += entry
+      remainingChars -= entry.sumOf(String::length)
+    }
+    val retainedNewestFirst = mutableListOf<List<String>>()
+    // SavedStateHandle is written into the Activity transaction. Keep the full in-memory drafts,
+    // but checkpoint only the newest complete entries that fit the bounded process-death budget.
+    for ((owner, text) in drafts.asReversed()) {
+      val entry = listOf(CHAT_COMPOSER_DRAFT_RECORD) + owner.toCheckpointValues() + listOf("", text)
+      val entryChars = entry.sumOf(String::length)
+      if (entryChars > remainingChars) continue
+      retainedNewestFirst += entry
+      remainingChars -= entryChars
+    }
+    records += retainedNewestFirst.asReversed()
+    return ArrayList(records.flatten())
+  }
+}
+
+private fun pendingSendCheckpointEntry(
+  pending: PendingChatComposerSend,
+  includeInput: Boolean,
+): List<String> =
+  listOf(if (includeInput) CHAT_COMPOSER_PENDING_SEND_RECORD else CHAT_COMPOSER_PENDING_SEND_WITHOUT_INPUT_RECORD) +
+    pending.owner.toCheckpointValues() +
+    listOf(pending.commandId, if (includeInput) pending.inputSnapshot.orEmpty() else "")
+
+internal fun chatComposerTextDraftsFromSnapshot(values: List<String>?): ChatComposerDraftSnapshot {
+  if (values == null || values.size % CHAT_COMPOSER_DRAFT_SNAPSHOT_FIELDS != 0) {
+    return ChatComposerDraftSnapshot()
+  }
+  val restored = LinkedHashMap<ChatComposerOwner, String>()
+  val pending = mutableListOf<PendingChatComposerSend>()
+  values.chunked(CHAT_COMPOSER_DRAFT_SNAPSHOT_FIELDS).forEach { entry ->
+    val owner = chatComposerOwnerFromCheckpointValues(entry.subList(1, 6)) ?: return@forEach
+    when (entry[0]) {
+      CHAT_COMPOSER_DRAFT_RECORD -> {
+        if (entry[7].isNotEmpty()) restored[owner] = entry[7]
+      }
+
+      CHAT_COMPOSER_PENDING_SEND_RECORD, CHAT_COMPOSER_PENDING_SEND_WITHOUT_INPUT_RECORD -> {
+        if (entry[6].isNotEmpty()) {
+          pending += PendingChatComposerSend(entry[6], owner, entry[7].takeIf { entry[0] == CHAT_COMPOSER_PENDING_SEND_RECORD })
+        }
       }
     }
   }
+  return ChatComposerDraftSnapshot(drafts = restored, pendingSends = pending)
 }
 
-@Composable
-private fun SecondaryActionButton(
-  label: String,
-  icon: androidx.compose.ui.graphics.vector.ImageVector,
-  enabled: Boolean,
-  compact: Boolean = false,
-  onClick: () -> Unit,
-) {
-  Button(
-    onClick = onClick,
-    enabled = enabled,
-    modifier = if (compact) Modifier.size(44.dp) else Modifier.height(44.dp),
-    shape = RoundedCornerShape(14.dp),
-    colors =
-      ButtonDefaults.buttonColors(
-        containerColor = Color.White,
-        contentColor = mobileTextSecondary,
-        disabledContainerColor = Color.White,
-        disabledContentColor = mobileTextTertiary,
-      ),
-    border = BorderStroke(1.dp, mobileBorderStrong),
-    contentPadding = if (compact) PaddingValues(0.dp) else ButtonDefaults.ContentPadding,
-  ) {
-    Icon(icon, contentDescription = label, modifier = Modifier.size(14.dp))
-    if (!compact) {
-      Spacer(modifier = Modifier.width(5.dp))
-      Text(
-        text = label,
-        style = mobileCallout.copy(fontWeight = FontWeight.SemiBold),
-        color = if (enabled) mobileTextSecondary else mobileTextTertiary,
-      )
-    }
+private fun mergeChatComposerDraftText(
+  existing: String?,
+  incoming: String?,
+): String? =
+  when {
+    existing.isNullOrEmpty() -> incoming?.takeIf(String::isNotEmpty)
+    incoming.isNullOrEmpty() || incoming == existing -> existing
+    else -> "$existing\n\n$incoming"
   }
+
+internal fun ChatComposerOwner.matchesSession(
+  gatewayStableId: String,
+  agentId: String,
+  sessionKey: String,
+  mainSessionKey: String,
+): Boolean {
+  if (this.gatewayStableId != gatewayStableId) return false
+  val canonicalMain = mainSessionKey.trim().ifEmpty { "main" }
+  val ownerKey = this.sessionKey.trim().let { if (it == "main") canonicalMain else it }
+  val deletedKey = sessionKey.trim().let { if (it == "main") canonicalMain else it }
+  return ownerKey == deletedKey && (this.agentId == agentId || !routingVerified)
 }
 
-@Composable
-private fun ThinkingMenuItem(
-  value: String,
-  current: String,
-  onSet: (String) -> Unit,
-  onDismiss: () -> Unit,
+/** One-shot owner lease for picker and voice results; requestId distinguishes recordings. */
+internal class ChatComposerMediaCheckpoint(
+  var owner: ChatComposerOwner? = null,
+  private var requestId: String? = null,
+  private var mediaAuthorizationId: String? = null,
 ) {
-  DropdownMenuItem(
-    text = { Text(thinkingLabel(value), style = mobileCallout, color = mobileText) },
-    onClick = {
-      onSet(value)
-      onDismiss()
-    },
-    trailingIcon = {
-      if (value == current.trim().lowercase()) {
-        Text("✓", style = mobileCallout, color = mobileAccent)
-      } else {
-        Spacer(modifier = Modifier.width(10.dp))
+  fun begin(
+    owner: ChatComposerOwner,
+    mediaAuthorizationId: String,
+    requestId: String? = null,
+  ) {
+    this.owner = owner
+    this.requestId = requestId
+    this.mediaAuthorizationId = mediaAuthorizationId
+  }
+
+  fun consume(requestId: String? = null): ChatComposerMediaLease? {
+    if (this.requestId != requestId || owner == null || mediaAuthorizationId == null) return null
+    return clear()
+  }
+
+  fun clear(): ChatComposerMediaLease? {
+    val lease =
+      owner?.let { capturedOwner ->
+        mediaAuthorizationId?.let { capturedAuthorizationId ->
+          ChatComposerMediaLease(capturedOwner, capturedAuthorizationId)
+        }
       }
-    },
+    owner = null
+    requestId = null
+    mediaAuthorizationId = null
+    return lease
+  }
+
+  companion object {
+    val Saver =
+      listSaver<ChatComposerMediaCheckpoint, String>(
+        save = { checkpoint ->
+          val capturedOwner = checkpoint.owner
+          val capturedAuthorizationId = checkpoint.mediaAuthorizationId
+          if (capturedOwner == null || capturedAuthorizationId == null) {
+            emptyList()
+          } else {
+            capturedOwner.toCheckpointValues() + capturedAuthorizationId + checkpoint.requestId.orEmpty()
+          }
+        },
+        restore = { values ->
+          ChatComposerMediaCheckpoint(
+            owner = chatComposerOwnerFromCheckpointValues(values.take(5)),
+            mediaAuthorizationId = values.getOrNull(5),
+            requestId = values.getOrNull(6)?.takeIf(String::isNotEmpty),
+          )
+        },
+      )
+  }
+}
+
+internal data class ChatComposerMediaLease(
+  val owner: ChatComposerOwner,
+  val authorizationId: String,
+)
+
+internal fun ChatComposerOwner.toCheckpointValues(): List<String> =
+  listOf(
+    if (gatewayStableId == null) "0" else "1",
+    gatewayStableId.orEmpty(),
+    agentId,
+    sessionKey,
+    if (routingVerified) "1" else "0",
+  )
+
+internal fun chatComposerOwnerFromCheckpointValues(values: List<String>): ChatComposerOwner? {
+  if (values.size != 5) return null
+  return ChatComposerOwner(
+    gatewayStableId = values[1].takeIf { values[0] == "1" },
+    agentId = values[2],
+    sessionKey = values[3],
+    routingVerified = values[4] == "1",
   )
 }
 
-private fun thinkingLabel(raw: String): String {
-  return when (raw.trim().lowercase()) {
-    "low" -> "Low"
-    "medium" -> "Medium"
-    "high" -> "High"
-    else -> "Off"
+internal fun shouldMigrateComposerDraft(
+  previous: ChatComposerOwner?,
+  current: ChatComposerOwner,
+  mainSessionKey: String,
+): Boolean {
+  if (previous == null || previous == current) return false
+  val canonicalMain = mainSessionKey.trim()
+  val mainAliasResolved =
+    previous.sessionKey == "main" &&
+      canonicalMain != "main" &&
+      current.sessionKey == canonicalMain
+  val unboundGatewayClaimed = previous.gatewayStableId == null && current.gatewayStableId != null
+  if (previous.gatewayStableId != current.gatewayStableId && !unboundGatewayClaimed) return false
+  // Content captured before gateway startup belongs to the gateway the user subsequently
+  // selects once routing is verified. Session identity still must match; an unverified agent
+  // id is only a placeholder and cannot claim the draft for another gateway.
+  if (unboundGatewayClaimed) {
+    if (!current.routingVerified) return false
+    if (previous.routingVerified && previous.agentId != current.agentId) return false
+    return previous.sessionKey == current.sessionKey || mainAliasResolved
+  }
+  if (!previous.routingVerified && current.routingVerified) {
+    return previous.sessionKey == current.sessionKey || mainAliasResolved
+  }
+  return previous.agentId == current.agentId && mainAliasResolved
+}
+
+internal fun mergeChatDraft(
+  draft: ChatDraft?,
+  currentInput: String,
+  currentOwner: ChatComposerOwner? = null,
+): String? {
+  if (draft?.owner != null && draft.owner != currentOwner) return null
+  val text = draft?.text?.takeIf(String::isNotBlank) ?: return null
+  return when (draft.placement) {
+    ChatDraftPlacement.Replace -> text
+    ChatDraftPlacement.BeforeExisting -> text + currentInput
   }
 }
 
-@Composable
-private fun AttachmentsStrip(
-  attachments: List<PendingImageAttachment>,
-  onRemoveAttachment: (id: String) -> Unit,
-) {
-  Row(
-    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-  ) {
-    for (att in attachments) {
-      AttachmentChip(
-        fileName = att.fileName,
-        onRemove = { onRemoveAttachment(att.id) },
-      )
-    }
-  }
+/** Appends system shares so existing drafts stay first and queued shares remain FIFO. */
+internal fun mergeSharedChatText(
+  sharedText: String?,
+  currentInput: String,
+): String {
+  val shared = sharedText?.trim()?.takeIf { it.isNotEmpty() } ?: return currentInput
+  return if (currentInput.isEmpty()) shared else listOf(currentInput, shared).joinToString(separator = "\n\n")
 }
 
-@Composable
-private fun AttachmentChip(fileName: String, onRemove: () -> Unit) {
-  Surface(
-    shape = RoundedCornerShape(999.dp),
-    color = mobileAccentSoft,
-    border = BorderStroke(1.dp, mobileBorderStrong),
-  ) {
-    Row(
-      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      Text(
-        text = fileName,
-        style = mobileCaption1,
-        color = mobileText,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-      Surface(
-        onClick = onRemove,
-        shape = RoundedCornerShape(999.dp),
-        color = Color.White,
-        border = BorderStroke(1.dp, mobileBorderStrong),
-      ) {
-        Text(
-          text = "×",
-          style = mobileCaption1.copy(fontWeight = FontWeight.Bold),
-          color = mobileTextSecondary,
-          modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-        )
+internal data class StagedChatShare(
+  val text: String?,
+  val attachments: List<PendingAttachment>,
+  val failedAttachmentCount: Int,
+  val droppedAttachmentCount: Int,
+)
+
+internal const val CHAT_COMPOSER_MAX_ATTACHMENTS = 8
+
+// Gateway chat attachments default to 20 MiB (images: 6 MiB); Android's outbox further caps audio/documents at 8 MiB.
+internal const val CHAT_COMPOSER_MAX_AUDIO_DECODED_BYTES = OUTBOX_MAX_COMMAND_ATTACHMENT_BYTES
+internal const val CHAT_COMPOSER_MAX_VIDEO_DECODED_BYTES = OUTBOX_MAX_VIDEO_COMMAND_ATTACHMENT_BYTES
+internal const val CHAT_COMPOSER_MAX_DOCUMENT_DECODED_BYTES = OUTBOX_MAX_COMMAND_ATTACHMENT_BYTES
+internal const val CHAT_COMPOSER_MAX_DECODED_ATTACHMENT_BYTES = CHAT_COMPOSER_MAX_VIDEO_DECODED_BYTES
+internal val CHAT_COMPOSER_MAX_BASE64_CHARS = base64Budget(CHAT_COMPOSER_MAX_DECODED_ATTACHMENT_BYTES, CHAT_COMPOSER_MAX_ATTACHMENTS)
+internal const val CHAT_COMPOSER_MAX_TOTAL_ATTACHMENTS = 24
+internal const val CHAT_COMPOSER_MAX_TOTAL_DECODED_ATTACHMENT_BYTES = 60L * 1024L * 1024L
+internal val CHAT_COMPOSER_MAX_TOTAL_BASE64_CHARS = base64Budget(CHAT_COMPOSER_MAX_TOTAL_DECODED_ATTACHMENT_BYTES, CHAT_COMPOSER_MAX_TOTAL_ATTACHMENTS)
+
+private fun base64Budget(
+  bytes: Long,
+  count: Int,
+): Long = ((bytes + 2L * count) / 3) * 4
+
+internal data class ChatAttachmentAdmission(
+  val accepted: List<PendingAttachment>,
+  val omittedCount: Int,
+)
+
+internal fun admitChatAttachments(
+  currentAttachments: List<PendingAttachment>,
+  candidates: List<PendingAttachment>,
+  maxAttachmentCount: Int = CHAT_COMPOSER_MAX_ATTACHMENTS,
+  maxBase64Chars: Long = CHAT_COMPOSER_MAX_BASE64_CHARS,
+  maxDecodedBytes: Long = CHAT_COMPOSER_MAX_DECODED_ATTACHMENT_BYTES,
+  maxNonVideoBase64Chars: Long = base64Budget(OUTBOX_MAX_COMMAND_ATTACHMENT_BYTES, CHAT_COMPOSER_MAX_ATTACHMENTS),
+  maxNonVideoDecodedBytes: Long = OUTBOX_MAX_COMMAND_ATTACHMENT_BYTES,
+): ChatAttachmentAdmission {
+  require(
+    maxAttachmentCount >= 0 &&
+      maxBase64Chars >= 0 &&
+      maxDecodedBytes >= 0 &&
+      maxNonVideoBase64Chars >= 0 &&
+      maxNonVideoDecodedBytes >= 0,
+  )
+  val accepted = mutableListOf<PendingAttachment>()
+  var base64Chars = currentAttachments.sumOf { it.base64.length.toLong() }
+  var decodedBytes = currentAttachments.sumOf { decodedBase64ByteCount(it.base64) }
+  val nonVideoAttachments = currentAttachments.filterNot { it.mimeType.startsWith("video/", ignoreCase = true) }
+  var nonVideoBase64Chars = nonVideoAttachments.sumOf { it.base64.length.toLong() }
+  var nonVideoDecodedBytes = nonVideoAttachments.sumOf { decodedBase64ByteCount(it.base64) }
+  for (candidate in candidates) {
+    val candidateBase64Chars = candidate.base64.length.toLong()
+    val candidateDecodedBytes = decodedBase64ByteCount(candidate.base64)
+    val candidateIsVideo = candidate.mimeType.startsWith("video/", ignoreCase = true)
+    val withinKind = candidateDecodedBytes <= chatComposerAttachmentDecodedByteLimit(candidate.mimeType)
+    val withinCount = currentAttachments.size + accepted.size < maxAttachmentCount
+    val withinBase64 = candidateBase64Chars <= maxBase64Chars - base64Chars
+    val withinDecoded = candidateDecodedBytes <= maxDecodedBytes - decodedBytes
+    val withinNonVideoBase64 = candidateIsVideo || candidateBase64Chars <= maxNonVideoBase64Chars - nonVideoBase64Chars
+    val withinNonVideoDecoded = candidateIsVideo || candidateDecodedBytes <= maxNonVideoDecodedBytes - nonVideoDecodedBytes
+    if (withinKind && withinCount && withinBase64 && withinDecoded && withinNonVideoBase64 && withinNonVideoDecoded) {
+      accepted += candidate
+      base64Chars += candidateBase64Chars
+      decodedBytes += candidateDecodedBytes
+      if (!candidateIsVideo) {
+        nonVideoBase64Chars += candidateBase64Chars
+        nonVideoDecodedBytes += candidateDecodedBytes
       }
     }
   }
+  return ChatAttachmentAdmission(accepted = accepted, omittedCount = candidates.size - accepted.size)
 }
 
-@Composable
-private fun chatTextFieldColors() =
-  OutlinedTextFieldDefaults.colors(
-    focusedContainerColor = mobileSurface,
-    unfocusedContainerColor = mobileSurface,
-    focusedBorderColor = mobileAccent,
-    unfocusedBorderColor = mobileBorder,
-    focusedTextColor = mobileText,
-    unfocusedTextColor = mobileText,
-    cursorColor = mobileAccent,
-  )
+internal fun chatComposerAttachmentDecodedByteLimit(mimeType: String): Long =
+  when {
+    mimeType.startsWith("image/", ignoreCase = true) -> CHAT_COMPOSER_MAX_IMAGE_DECODED_BYTES
+    mimeType.startsWith("audio/", ignoreCase = true) -> CHAT_COMPOSER_MAX_AUDIO_DECODED_BYTES
+    mimeType.startsWith("video/", ignoreCase = true) -> CHAT_COMPOSER_MAX_VIDEO_DECODED_BYTES
+    else -> CHAT_COMPOSER_MAX_DOCUMENT_DECODED_BYTES
+  }
 
-@Composable
-private fun mobileBodyStyle() =
-  MaterialTheme.typography.bodyMedium.copy(
-    fontFamily = ai.openclaw.app.ui.mobileFontFamily,
-    fontWeight = FontWeight.Medium,
-    fontSize = 15.sp,
-    lineHeight = 22.sp,
+internal fun decodedBase64ByteCount(base64: String): Long {
+  val padding =
+    when {
+      base64.endsWith("==") -> 2
+      base64.endsWith('=') -> 1
+      else -> 0
+    }
+  return ((base64.length.toLong() * 3) / 4 - padding).coerceAtLeast(0)
+}
+
+/** Loads a complete queue head before any part of it becomes visible in the composer. */
+internal suspend fun stageChatShareDraft(
+  draft: ChatShareDraft,
+  loadAttachment: suspend (SharedAttachment) -> PendingAttachment,
+): StagedChatShare {
+  val attachments = mutableListOf<PendingAttachment>()
+  var failedAttachmentCount = 0
+  var droppedAttachmentCount = draft.droppedAttachmentCount
+  for (sharedAttachment in draft.attachments) {
+    try {
+      val candidate = loadAttachment(sharedAttachment)
+      val admission = admitChatAttachments(attachments, listOf(candidate))
+      attachments += admission.accepted
+      droppedAttachmentCount += admission.omittedCount
+    } catch (error: CancellationException) {
+      // Screen disposal must leave the queue head unacknowledged for the next ChatScreen.
+      throw error
+    } catch (_: Exception) {
+      failedAttachmentCount += 1
+    }
+  }
+  return StagedChatShare(
+    text = draft.text,
+    attachments = attachments,
+    failedAttachmentCount = failedAttachmentCount,
+    droppedAttachmentCount = droppedAttachmentCount,
   )
+}
+
+internal fun appendChatDictationTranscript(
+  currentInput: String,
+  transcript: String,
+): String {
+  val normalized = transcript.trim()
+  if (normalized.isEmpty()) return currentInput
+  return if (currentInput.isEmpty() || currentInput.last().isWhitespace()) currentInput + normalized else "$currentInput $normalized"
+}
+
+internal fun chatComposerSendEnabled(
+  voiceNoteState: VoiceNoteRecorderState,
+  talkActive: Boolean,
+  hasContent: Boolean,
+  shareStaging: Boolean,
+  sendInFlight: Boolean = false,
+  dictationActive: Boolean = false,
+  modelUnavailable: Boolean = false,
+): Boolean =
+  !talkActive &&
+    !shareStaging &&
+    !sendInFlight &&
+    !dictationActive &&
+    !modelUnavailable &&
+    voiceNoteState !is VoiceNoteRecorderState.Recording &&
+    voiceNoteState !is VoiceNoteRecorderState.Preparing &&
+    hasContent

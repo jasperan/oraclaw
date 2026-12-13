@@ -1,89 +1,213 @@
+import { parseStrictPositiveInteger } from "@openclaw/normalization-core/number-coercion";
 import type { Command } from "commander";
-import { gatewayStatusCommand } from "../../commands/gateway-status.js";
-import { formatHealthChannelLines, type HealthSummary } from "../../commands/health.js";
-import { readBestEffortConfig } from "../../config/config.js";
-import { discoverGatewayBeacons } from "../../infra/bonjour-discovery.js";
+import { formatDocsLink } from "../../../packages/terminal-core/src/links.js";
+import { colorize, isRich, theme } from "../../../packages/terminal-core/src/theme.js";
+import type { HealthSummary } from "../../commands/health.js";
+import { isReadOnlyGatewayCliCall } from "../../gateway/cli-read-policy.js";
 import type { CostUsageSummary } from "../../infra/session-cost-usage.js";
-import { resolveWideAreaDiscoveryDomain } from "../../infra/widearea-dns.js";
+import type { DiagnosticStabilitySnapshot } from "../../logging/diagnostic-stability.js";
 import { defaultRuntime } from "../../runtime.js";
-import { styleHealthChannelLine } from "../../terminal/health-style.js";
-import { formatDocsLink } from "../../terminal/links.js";
-import { colorize, isRich, theme } from "../../terminal/theme.js";
-import { formatTokenCount, formatUsd } from "../../utils/usage-format.js";
-import { runCommandWithRuntime } from "../cli-utils.js";
+import { getAsyncWorkSignal } from "../../shared/async-work-scope.js";
+import { createLazyPromise } from "../../shared/lazy-promise.js";
 import { inheritOptionFromParent } from "../command-options.js";
-import { addGatewayServiceCommands } from "../daemon-cli.js";
-import { formatHelpExamples } from "../help-format.js";
-import { withProgress } from "../progress.js";
-import { callGatewayCli, gatewayCallOpts } from "./call.js";
-import type { GatewayDiscoverOpts } from "./discover.js";
+import { addGatewayServiceCommands } from "../daemon-cli/register-service-commands.js";
 import {
-  dedupeBeacons,
-  parseDiscoverTimeoutMs,
-  pickBeaconHost,
-  pickGatewayPort,
-  renderBeaconLines,
-} from "./discover.js";
-import { addGatewayRunCommand } from "./run.js";
+  addGatewayClientOptions,
+  callGatewayFromCliWithTransport,
+  resolveGatewayRpcOptions,
+  resolveGatewayRpcOptionsWithLocalPort,
+} from "../gateway-rpc.js";
+import { formatHelpExamples } from "../help-format.js";
+import { parseOptionalPositiveInteger } from "../parse-positive-integer.js";
+import { parseTimeoutMsWithFallback } from "../parse-timeout.js";
+import { setCommandJsonMode } from "../program/json-mode.js";
+import type { GatewayDiscoverOpts } from "./discover.js";
+import { gatewayAction } from "./gateway-action.js";
+import { isGatewayMachineOutput } from "./output-mode.js";
+import { addGatewayLockRecoveryCommand } from "./register-recover-lock.js";
+import { addGatewayRestartHandoffCommands } from "./register-restart-handoff.js";
+import { addGatewayRunCommand } from "./run-command.js";
+import { normalizeStabilityBundleTarget } from "./stability-bundle-target.js";
+import { formatStabilityBytes, formatStabilityEvent } from "./stability-format.js";
+import { runGatewayResume, runGatewaySuspend } from "./suspend-cli.js";
 
-function runGatewayCommand(action: () => Promise<void>, label?: string) {
-  return runCommandWithRuntime(defaultRuntime, action, (err) => {
-    const message = String(err);
-    defaultRuntime.error(label ? `${label}: ${message}` : message);
-    defaultRuntime.exit(1);
+type GatewayRpcOpts = Parameters<typeof callGatewayFromCliWithTransport>[1] & { admin?: boolean };
+
+const loadWideAreaDnsModule = createLazyPromise(() => import("../../infra/widearea-dns.js"));
+const loadCostUsageRenderer = createLazyPromise(() => import("./usage-cost-renderer.js"));
+const loadStabilityBundleModule = createLazyPromise(
+  () => import("../../logging/diagnostic-stability-bundle.js"),
+);
+
+const DEFAULT_GATEWAY_RPC_TIMEOUT_MS = 10_000;
+const SETUP_INFERENCE_DETECT_RPC_TIMEOUT_MS = 40_000;
+
+function gatewayCallOpts(cmd: Command): Command {
+  return addGatewayClientOptions(cmd, { timeoutMs: DEFAULT_GATEWAY_RPC_TIMEOUT_MS }).option(
+    "--json",
+    "Output JSON",
+    false,
+  );
+}
+
+async function callGatewayReadOnlyCli(method: string, opts: GatewayRpcOpts, params?: unknown) {
+  return await callGatewayFromCliWithTransport(method, opts, params, {
+    defaultTimeoutMs: DEFAULT_GATEWAY_RPC_TIMEOUT_MS,
+    sharedStateMode: "read-only",
+    ...(opts.admin ? { scopes: ["operator.admin"] } : {}),
   });
 }
 
-function parseDaysOption(raw: unknown, fallback = 30): number {
+/** Ctrl+C owns the exit; a reply that lands after it must not be printed. */
+async function callGatewayReadOnlyCliUnlessAborted(
+  method: string,
+  opts: GatewayRpcOpts,
+  params?: unknown,
+): Promise<{ result: unknown } | undefined> {
+  const signal = getAsyncWorkSignal();
+  let result: unknown;
+  try {
+    result = await callGatewayReadOnlyCli(method, opts, params);
+  } catch (error) {
+    if (!signal?.aborted) {
+      throw error;
+    }
+  }
+  return signal?.aborted ? undefined : { result };
+}
+
+function parseGatewayCallParams(value = "{}"): unknown {
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    throw new Error("--params must be valid JSON.");
+  }
+}
+
+function parseDaysOption(raw: unknown): number {
   if (typeof raw === "number" && Number.isFinite(raw)) {
     return Math.max(1, Math.floor(raw));
   }
-  if (typeof raw === "string" && raw.trim() !== "") {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed)) {
-      return Math.max(1, Math.floor(parsed));
+  if (typeof raw === "string") {
+    const parsed = parseStrictPositiveInteger(raw);
+    if (parsed !== undefined) {
+      return parsed;
     }
+    // A present but malformed value is operator error, like an invalid --timeout.
+    throw new Error(`Invalid --days. Use a positive integer, e.g. --days 30. Received: "${raw}".`);
   }
-  return fallback;
+  return 30;
 }
 
-function resolveGatewayRpcOptions<T extends { token?: string; password?: string }>(
-  opts: T,
-  command?: Command,
-): T {
-  const parentToken = inheritOptionFromParent<string>(command, "token");
-  const parentPassword = inheritOptionFromParent<string>(command, "password");
-  return {
-    ...opts,
-    token: opts.token ?? parentToken,
-    password: opts.password ?? parentPassword,
-  };
+async function printGatewayResult(
+  json: boolean | undefined,
+  result: unknown,
+  render: (rich: boolean) => string[] | Promise<string[]>,
+): Promise<void> {
+  if (json) {
+    defaultRuntime.writeJson(result);
+    return;
+  }
+  for (const line of await render(isRich())) {
+    defaultRuntime.log(line);
+  }
 }
 
-function renderCostUsageSummary(summary: CostUsageSummary, days: number, rich: boolean): string[] {
-  const totalCost = formatUsd(summary.totals.totalCost) ?? "$0.00";
-  const totalTokens = formatTokenCount(summary.totals.totalTokens) ?? "0";
+function renderStabilitySummary(snapshot: DiagnosticStabilitySnapshot, rich: boolean): string[] {
   const lines = [
-    colorize(rich, theme.heading, `Usage cost (${days} days)`),
-    `${colorize(rich, theme.muted, "Total:")} ${totalCost} · ${totalTokens} tokens`,
+    colorize(rich, theme.heading, "Gateway Stability"),
+    `${colorize(rich, theme.muted, "Events:")} ${snapshot.count}/${snapshot.capacity}${
+      snapshot.dropped > 0 ? ` · dropped=${snapshot.dropped}` : ""
+    }`,
   ];
 
-  if (summary.totals.missingCostEntries > 0) {
+  const topTypes = Object.entries(snapshot.summary.byType)
+    .toSorted((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 8)
+    .map(([type, count]) => `${type}=${count}`)
+    .join(", ");
+  if (topTypes) {
+    lines.push(`${colorize(rich, theme.muted, "Types:")} ${topTypes}`);
+  }
+
+  const memory = snapshot.summary.memory;
+  if (memory) {
     lines.push(
-      `${colorize(rich, theme.muted, "Missing entries:")} ${summary.totals.missingCostEntries}`,
+      `${colorize(rich, theme.muted, "Memory:")} rss=${formatStabilityBytes(
+        memory.latest?.rssBytes,
+      )} heap=${formatStabilityBytes(memory.latest?.heapUsedBytes)} maxRss=${formatStabilityBytes(
+        memory.maxRssBytes,
+      )} pressure=${memory.pressureCount}`,
     );
   }
 
-  const latest = summary.daily.at(-1);
-  if (latest) {
-    const latestCost = formatUsd(latest.totalCost) ?? "$0.00";
-    const latestTokens = formatTokenCount(latest.totalTokens) ?? "0";
+  const payloadLarge = snapshot.summary.payloadLarge;
+  if (payloadLarge) {
+    const surfaces = Object.entries(payloadLarge.bySurface)
+      .toSorted((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([surface, count]) => `${surface}=${count}`)
+      .join(", ");
     lines.push(
-      `${colorize(rich, theme.muted, "Latest day:")} ${latest.date} · ${latestCost} · ${latestTokens} tokens`,
+      `${colorize(rich, theme.muted, "Large payloads:")} total=${payloadLarge.count} rejected=${
+        payloadLarge.rejected
+      } truncated=${payloadLarge.truncated} chunked=${payloadLarge.chunked}${
+        surfaces ? ` · ${surfaces}` : ""
+      }`,
     );
+  }
+
+  if (snapshot.events.length > 0) {
+    lines.push(colorize(rich, theme.muted, "Recent:"));
+    for (const event of snapshot.events) {
+      lines.push(`  ${formatStabilityEvent(event)}`);
+    }
   }
 
   return lines;
+}
+
+async function writeSupportExportFromCli(opts: {
+  json?: boolean;
+  output?: string;
+  logLines?: string;
+  logBytes?: string;
+  stabilityBundle?: string | false;
+  rpc?: Pick<GatewayRpcOpts, "url" | "token" | "password" | "timeout">;
+}): Promise<void> {
+  const { writeDiagnosticSupportExport } =
+    await import("../../logging/diagnostic-support-export.js");
+  const rpc = {
+    url: opts.rpc?.url,
+    token: opts.rpc?.token,
+    password: opts.rpc?.password,
+    timeout: opts.rpc?.timeout ?? "3000",
+    json: true,
+  };
+  const result = await writeDiagnosticSupportExport({
+    outputPath: opts.output,
+    logLimit: parseOptionalPositiveInteger(opts.logLines, "--log-lines", "."),
+    logMaxBytes: parseOptionalPositiveInteger(opts.logBytes, "--log-bytes", "."),
+    stabilityBundle: opts.stabilityBundle,
+    readStatusSnapshot: async () => {
+      const { gatherDaemonStatus } = await import("../daemon-cli/status.gather.js");
+      return await gatherDaemonStatus({
+        rpc,
+        probe: true,
+        requireRpc: false,
+        deep: false,
+      });
+    },
+    readHealthSnapshot: async () => await callGatewayReadOnlyCli("health", rpc),
+    readGatewayCapabilities: async () =>
+      await callGatewayReadOnlyCli("diagnostics.capabilities", rpc),
+  });
+  await printGatewayResult(opts.json, result, (rich) => [
+    colorize(rich, theme.heading, "Diagnostics export"),
+    `${colorize(rich, theme.muted, "Path:")} ${result.path}`,
+    `${colorize(rich, theme.muted, "Size:")} ${formatStabilityBytes(result.bytes)}`,
+    `${colorize(rich, theme.muted, "Files:")} ${result.manifest.contents.length}`,
+    `${colorize(rich, theme.muted, "Privacy:")} payload-free stability, sanitized logs/status/health/config`,
+  ]);
 }
 
 export function registerGatewayCli(program: Command) {
@@ -96,8 +220,10 @@ export function registerGatewayCli(program: Command) {
         () =>
           `\n${theme.heading("Examples:")}\n${formatHelpExamples([
             ["openclaw gateway run", "Run the gateway in the foreground."],
-            ["openclaw gateway status", "Show service status and probe reachability."],
+            ["openclaw gateway status", "Show service status plus connectivity/capability."],
+            ["openclaw gateway auth-token --show", "Reveal the shared token interactively."],
             ["openclaw gateway discover", "Find local and wide-area gateway beacons."],
+            ["openclaw gateway stability", "Show recent stability diagnostics."],
             ["openclaw gateway call health", "Call a gateway RPC method directly."],
           ])}\n\n${theme.muted("Docs:")} ${formatDocsLink("/cli/gateway", "docs.openclaw.ai/cli/gateway")}\n`,
       ),
@@ -108,32 +234,114 @@ export function registerGatewayCli(program: Command) {
   );
 
   addGatewayServiceCommands(gateway, {
-    statusDescription: "Show gateway service status + probe the Gateway",
+    statusDescription: "Show gateway service status + check connectivity/capability",
   });
+  addGatewayRestartHandoffCommands(gateway);
+  addGatewayLockRecoveryCommand(gateway);
+  setCommandJsonMode(gateway, "output", ({ argv }) => isGatewayMachineOutput(argv));
+
+  gateway
+    .command("auth-token")
+    .description("Reveal the configured shared Gateway token")
+    .option("--show", "Print the token to an interactive terminal", false)
+    .action(
+      gatewayAction(async (opts) => {
+        if (!opts.show) {
+          throw new Error(
+            "Pass --show to confirm that you want to print the Gateway token to this terminal.",
+          );
+        }
+        const { gatewayAuthTokenCommand } = await import("../../commands/gateway-auth-token.js");
+        await gatewayAuthTokenCommand(defaultRuntime);
+      }, "Gateway auth token failed"),
+    );
 
   gatewayCallOpts(
     gateway
       .command("call")
       .description("Call a Gateway method")
       .argument("<method>", "Method name (health/status/system-presence/cron.*)")
+      .option(
+        "--expect-url <url>",
+        "Fail if the resolved Gateway URL differs; preserves configured authentication",
+      )
       .option("--params <json>", "JSON object string for params", "{}")
-      .action(async (method, opts, command) => {
-        await runGatewayCommand(async () => {
-          const rpcOpts = resolveGatewayRpcOptions(opts, command);
-          const config = await readBestEffortConfig();
-          const params = JSON.parse(String(opts.params ?? "{}"));
-          const result = await callGatewayCli(method, { ...rpcOpts, config }, params);
+      .option(
+        "--admin",
+        "Request admin access (operator.admin), subject to Gateway approval",
+        false,
+      )
+      .action(
+        gatewayAction(async (method, opts, command) => {
+          // Setup detection owns a 30s worker deadline; its transport must
+          // leave enough grace for the Gateway to return the typed outcome.
+          const callOpts =
+            method === "openclaw.setup.detect" &&
+            command.getOptionValueSource("timeout") === "default"
+              ? { ...opts, timeout: String(SETUP_INFERENCE_DETECT_RPC_TIMEOUT_MS) }
+              : opts;
+          const rpcOpts = resolveGatewayRpcOptionsWithLocalPort(callOpts, command);
+          const params = parseGatewayCallParams(String(opts.params ?? "{}"));
+          // Established read-only methods cancel their read on Ctrl+C and do not
+          // print a reply that lands after it. Generic calls can execute writes,
+          // so their settlement receipt is preserved during cleanup.
+          const abortable = isReadOnlyGatewayCliCall(method, params);
+          const reply = abortable
+            ? await callGatewayReadOnlyCliUnlessAborted(method, rpcOpts, params)
+            : { result: await callGatewayReadOnlyCli(method, rpcOpts, params) };
+          if (!reply) {
+            return;
+          }
+          const result = reply.result;
           if (rpcOpts.json) {
-            defaultRuntime.log(JSON.stringify(result, null, 2));
+            defaultRuntime.writeJson(result);
             return;
           }
           const rich = isRich();
           defaultRuntime.log(
             `${colorize(rich, theme.heading, "Gateway call")}: ${colorize(rich, theme.muted, String(method))}`,
           );
-          defaultRuntime.log(JSON.stringify(result, null, 2));
-        }, "Gateway call failed");
-      }),
+          defaultRuntime.writeJson(result);
+        }, "Gateway call failed"),
+      ),
+  );
+
+  gatewayCallOpts(
+    gateway
+      .command("suspend")
+      .description("Prepare the Gateway for cooperative host suspension")
+      .option("--request-id <id>", "Stable suspension request id")
+      .option("--wait <seconds>", "Wait up to this many seconds for active work to drain")
+      .action(
+        gatewayAction(async (opts, command) => {
+          const rpcOpts = resolveGatewayRpcOptionsWithLocalPort(opts, command);
+          await runGatewaySuspend(
+            {
+              rpcOpts,
+              requestId: opts.requestId,
+              waitSeconds: opts.wait,
+              json: Boolean(rpcOpts.json),
+            },
+            { callGateway: callGatewayReadOnlyCli, runtime: defaultRuntime },
+          );
+        }, "Gateway suspend failed"),
+      ),
+  );
+
+  gatewayCallOpts(
+    gateway
+      .command("resume")
+      .description("Release a cooperative Gateway suspension")
+      .argument("<suspensionId>", "Suspension id returned by gateway suspend")
+      .action(
+        gatewayAction(async (suspensionId, opts, command) => {
+          const rpcOpts = resolveGatewayRpcOptionsWithLocalPort(opts, command);
+          await runGatewayResume(
+            { rpcOpts, suspensionId: String(suspensionId), json: Boolean(rpcOpts.json) },
+            { callGateway: callGatewayReadOnlyCli, runtime: defaultRuntime },
+          );
+        }, "Gateway resume failed"),
+      ),
   );
 
   gatewayCallOpts(
@@ -141,40 +349,83 @@ export function registerGatewayCli(program: Command) {
       .command("usage-cost")
       .description("Fetch usage cost summary from session logs")
       .option("--days <days>", "Number of days to include", "30")
-      .action(async (opts, command) => {
-        await runGatewayCommand(async () => {
-          const rpcOpts = resolveGatewayRpcOptions(opts, command);
+      .option("--agent <id>", "Scope the cost summary to a specific agent id")
+      .option("--all-agents", "Aggregate the cost summary across all agents", false)
+      .action(
+        gatewayAction(async (opts, command) => {
+          const rpcOpts = resolveGatewayRpcOptionsWithLocalPort(opts, command);
           const days = parseDaysOption(opts.days);
-          const config = await readBestEffortConfig();
-          const result = await callGatewayCli("usage.cost", { ...rpcOpts, config }, { days });
-          if (rpcOpts.json) {
-            defaultRuntime.log(JSON.stringify(result, null, 2));
+          const agentId = typeof opts.agent === "string" ? opts.agent.trim() : undefined;
+          // The gateway honors agentScope only when no agentId is set, so reject the
+          // ambiguous combination here instead of silently dropping --all-agents.
+          if (agentId && opts.allAgents) {
+            throw new Error("Use --agent or --all-agents, not both");
+          }
+          const reply = await callGatewayReadOnlyCliUnlessAborted("usage.cost", rpcOpts, {
+            days,
+            ...(agentId ? { agentId } : {}),
+            ...(opts.allAgents ? { agentScope: "all" } : {}),
+          });
+          if (!reply) {
             return;
           }
-          const rich = isRich();
-          const summary = result as CostUsageSummary;
-          for (const line of renderCostUsageSummary(summary, days, rich)) {
-            defaultRuntime.log(line);
-          }
-        }, "Gateway usage cost failed");
-      }),
+          const summary = reply.result as CostUsageSummary;
+          await printGatewayResult(rpcOpts.json, summary, async (rich) =>
+            (await loadCostUsageRenderer()).renderGatewayCostUsageSummary(summary, days, rich),
+          );
+        }, "Gateway usage cost failed"),
+      ),
   );
 
   gatewayCallOpts(
     gateway
       .command("health")
       .description("Fetch Gateway health")
-      .action(async (opts, command) => {
-        await runGatewayCommand(async () => {
-          const rpcOpts = resolveGatewayRpcOptions(opts, command);
-          const config = await readBestEffortConfig();
-          const result = await callGatewayCli("health", { ...rpcOpts, config });
-          if (rpcOpts.json) {
-            defaultRuntime.log(JSON.stringify(result, null, 2));
+      .action(
+        gatewayAction(async (opts, command) => {
+          const signal = getAsyncWorkSignal();
+          const rpcOpts = resolveGatewayRpcOptionsWithLocalPort(opts, command);
+          let result: unknown;
+          try {
+            result = await callGatewayReadOnlyCli("health", rpcOpts);
+          } catch (error) {
+            if (signal?.aborted) {
+              return;
+            }
+            const { emitReachableGatewayAuthDiagnostic, readNonObservingHealthConfig } =
+              await import("../../commands/health.js");
+            const handled = await emitReachableGatewayAuthDiagnostic({
+              error,
+              config: rpcOpts.config ?? (await readNonObservingHealthConfig()),
+              runtime: defaultRuntime,
+              timeoutMs: parseTimeoutMsWithFallback(rpcOpts.timeout, 10_000, {
+                invalidType: "error",
+              }),
+              token: rpcOpts.token,
+              password: rpcOpts.password,
+              localPortOverride: rpcOpts.localPortOverride,
+              json: Boolean(rpcOpts.json),
+              signal,
+            });
+            if (handled) {
+              return;
+            }
+            throw error;
+          }
+          if (signal?.aborted) {
             return;
           }
+          if (rpcOpts.json) {
+            defaultRuntime.writeJson(result);
+            return;
+          }
+          const [{ formatHealthChannelLines }, { styleHealthChannelLine }] = await Promise.all([
+            import("../../commands/health.js"),
+            import("../../../packages/terminal-core/src/health-style.js"),
+          ]);
           const rich = isRich();
-          const obj: Record<string, unknown> = result && typeof result === "object" ? result : {};
+          const obj: Record<string, unknown> =
+            result && typeof result === "object" ? (result as Record<string, unknown>) : {};
           const durationMs = typeof obj.durationMs === "number" ? obj.durationMs : null;
           defaultRuntime.log(colorize(rich, theme.heading, "Gateway Health"));
           defaultRuntime.log(
@@ -185,40 +436,250 @@ export function registerGatewayCli(program: Command) {
               defaultRuntime.log(styleHealthChannelLine(line, rich));
             }
           }
-        });
-      }),
+        }, undefined),
+      ),
   );
+
+  gatewayCallOpts(
+    gateway
+      .command("stability")
+      .description("Fetch payload-free Gateway stability diagnostics")
+      .option("--limit <limit>", "Maximum number of recent events", "25")
+      .option("--type <type>", "Filter by diagnostic event type")
+      .option("--since-seq <seq>", "Only include events after this sequence")
+      .option(
+        "--bundle [path]",
+        'Read a persisted stability bundle instead of calling Gateway; pass "latest" for newest',
+      )
+      .option("--export", "Write a shareable support diagnostics export", false)
+      .option("--output <path>", "Diagnostics export output .zip path")
+      .action(
+        gatewayAction(async (opts, command) => {
+          const { normalizeDiagnosticStabilityQuery, selectDiagnosticStabilitySnapshot } =
+            await import("../../logging/diagnostic-stability.js");
+          const rpcOpts = resolveGatewayRpcOptions(opts, command);
+          const query = normalizeDiagnosticStabilityQuery(
+            {
+              limit: opts.limit,
+              sinceSeq: opts.sinceSeq,
+              type: opts.type,
+            },
+            { defaultLimit: 25 },
+          );
+          const bundleTarget = normalizeStabilityBundleTarget(opts.bundle);
+          if (opts.export) {
+            await writeSupportExportFromCli({
+              json: rpcOpts.json,
+              output: opts.output,
+              stabilityBundle: bundleTarget ?? "latest",
+              rpc: rpcOpts,
+            });
+            return;
+          }
+          if (bundleTarget) {
+            const {
+              readDiagnosticStabilityBundleFileSync,
+              readLatestDiagnosticStabilityBundleSync,
+            } = await loadStabilityBundleModule();
+            const result =
+              bundleTarget === "latest"
+                ? readLatestDiagnosticStabilityBundleSync()
+                : readDiagnosticStabilityBundleFileSync(bundleTarget);
+            if (result.status === "missing") {
+              throw new Error(`No stability bundles found in ${result.dir}`);
+            }
+            if (result.status === "failed") {
+              throw new Error(
+                result.error instanceof Error ? result.error.message : String(result.error),
+              );
+            }
+            const snapshot = selectDiagnosticStabilitySnapshot(result.bundle.snapshot, query);
+            await printGatewayResult(
+              rpcOpts.json,
+              {
+                path: result.path,
+                mtimeMs: result.mtimeMs,
+                bundle: {
+                  ...result.bundle,
+                  snapshot,
+                },
+              },
+              (rich) => {
+                const { bundle, path } = result;
+                const processDetails = [
+                  `pid=${bundle.process.pid}`,
+                  ...(bundle.process.openclawVersion
+                    ? [`openclaw=${bundle.process.openclawVersion}`]
+                    : []),
+                  ...(bundle.process.buildId ? [`build=${bundle.process.buildId}`] : []),
+                  ...(bundle.process.commit ? [`commit=${bundle.process.commit}`] : []),
+                  `node=${bundle.process.node}`,
+                  `${bundle.process.platform}/${bundle.process.arch}`,
+                  `uptime=${Math.round(bundle.process.uptimeMs / 1000)}s`,
+                ].join(" ");
+                const lines = [
+                  colorize(rich, theme.heading, "Stability bundle"),
+                  `${colorize(rich, theme.muted, "Path:")} ${path}`,
+                  `${colorize(rich, theme.muted, "Generated:")} ${bundle.generatedAt}`,
+                  `${colorize(rich, theme.muted, "Reason:")} ${bundle.reason}`,
+                  `${colorize(rich, theme.muted, "Process:")} ${processDetails}`,
+                  `${colorize(rich, theme.muted, "Host:")} ${bundle.host.hostname}`,
+                ];
+                if (bundle.error) {
+                  const errorParts = [
+                    bundle.error.name ? `name=${bundle.error.name}` : "",
+                    bundle.error.code ? `code=${bundle.error.code}` : "",
+                  ].filter(Boolean);
+                  if (errorParts.length > 0) {
+                    lines.push(`${colorize(rich, theme.muted, "Error:")} ${errorParts.join(" ")}`);
+                  }
+                }
+                const memoryPressure = bundle.evidence?.memoryPressure;
+                if (memoryPressure) {
+                  lines.push(
+                    `${colorize(rich, theme.muted, "Memory pressure:")} ${memoryPressure.level}/${
+                      memoryPressure.reason
+                    } rss=${formatStabilityBytes(memoryPressure.memory.rssBytes)} heap=${formatStabilityBytes(
+                      memoryPressure.memory.heapUsedBytes,
+                    )} threshold=${formatStabilityBytes(memoryPressure.thresholdBytes)}`,
+                  );
+                  if (memoryPressure.heapStatistics) {
+                    lines.push(
+                      `${colorize(rich, theme.muted, "V8 heap:")} used=${formatStabilityBytes(
+                        memoryPressure.heapStatistics.usedHeapSizeBytes,
+                      )} limit=${formatStabilityBytes(
+                        memoryPressure.heapStatistics.heapSizeLimitBytes,
+                      )} available=${formatStabilityBytes(memoryPressure.heapStatistics.totalAvailableSizeBytes)}`,
+                    );
+                  }
+                  if (memoryPressure.activeResources) {
+                    const resources = Object.entries(memoryPressure.activeResources.byType)
+                      .map(([type, count]) => `${type}=${count}`)
+                      .join(", ");
+                    lines.push(
+                      `${colorize(rich, theme.muted, "Active resources:")} total=${
+                        memoryPressure.activeResources.total
+                      }${resources ? ` · ${resources}` : ""}`,
+                    );
+                  }
+                  if (memoryPressure.topSessionFiles?.length) {
+                    const files = memoryPressure.topSessionFiles
+                      .slice(0, 5)
+                      .map((file) => `${file.relativePath}=${formatStabilityBytes(file.sizeBytes)}`)
+                      .join(", ");
+                    lines.push(`${colorize(rich, theme.muted, "Largest session files:")} ${files}`);
+                  }
+                }
+                lines.push("", ...renderStabilitySummary(snapshot, rich));
+                return lines;
+              },
+            );
+            return;
+          }
+
+          const reply = await callGatewayReadOnlyCliUnlessAborted(
+            "diagnostics.stability",
+            resolveGatewayRpcOptionsWithLocalPort(rpcOpts, command),
+            {
+              limit: query.limit,
+              ...(query.type ? { type: query.type } : {}),
+              ...(query.sinceSeq !== undefined ? { sinceSeq: query.sinceSeq } : {}),
+            },
+          );
+          if (!reply) {
+            return;
+          }
+          await printGatewayResult(rpcOpts.json, reply.result, (rich) =>
+            renderStabilitySummary(reply.result as DiagnosticStabilitySnapshot, rich),
+          );
+        }, "Gateway stability failed"),
+      ),
+  );
+
+  const diagnostics = gateway
+    .command("diagnostics")
+    .description("Export local support diagnostics");
+  diagnostics
+    .command("export")
+    .description("Write a shareable, payload-free diagnostics .zip")
+    .option("--output <path>", "Output .zip path")
+    .option("--log-lines <count>", "Maximum sanitized log lines to include", "5000")
+    .option("--log-bytes <bytes>", "Maximum log bytes to inspect", "1000000")
+    .option("--url <url>", "Gateway WebSocket URL for health snapshot")
+    .option("--token <token>", "Gateway token for health snapshot")
+    .option("--password <password>", "Gateway password for health snapshot")
+    .option("--timeout <ms>", "Status/health snapshot timeout in ms", "3000")
+    .option("--no-stability-bundle", "Skip persisted stability bundle lookup")
+    .option("--json", "Output JSON", false)
+    .action(
+      gatewayAction(async (opts, command) => {
+        const rpcOpts = resolveGatewayRpcOptions(opts, command);
+        await writeSupportExportFromCli({
+          json: opts.json,
+          output: opts.output,
+          logLines: opts.logLines,
+          logBytes: opts.logBytes,
+          stabilityBundle: opts.stabilityBundle === false ? false : "latest",
+          rpc: rpcOpts,
+        });
+      }, "Gateway diagnostics export failed"),
+    );
 
   gateway
     .command("probe")
-    .description("Show gateway reachability + discovery + health + status summary (local + remote)")
-    .option("--url <url>", "Explicit Gateway WebSocket URL (still probes localhost)")
+    .description(
+      "Show gateway reachability, auth capability, and read-check summary (local + remote)",
+    )
+    .option("--url <url>", "Explicit Gateway WebSocket URL (still checks localhost)")
+    .option("--port <port>", "Local Gateway port")
     .option("--ssh <target>", "SSH target for remote gateway tunnel (user@host or user@host:port)")
     .option("--ssh-identity <path>", "SSH identity file path")
     .option("--ssh-auto", "Try to derive an SSH target from Bonjour discovery", false)
-    .option("--token <token>", "Gateway token (applies to all probes)")
-    .option("--password <password>", "Gateway password (applies to all probes)")
-    .option("--timeout <ms>", "Overall probe budget in ms", "3000")
+    .option("--token <token>", "Gateway token (applies to all checks)")
+    .option("--password <password>", "Gateway password (applies to all checks)")
+    .option("--timeout <ms>", "Overall check budget in ms", "3000")
     .option("--json", "Output JSON", false)
-    .action(async (opts, command) => {
-      await runGatewayCommand(async () => {
+    .action(
+      gatewayAction(async (opts, command) => {
         const rpcOpts = resolveGatewayRpcOptions(opts, command);
-        await gatewayStatusCommand(rpcOpts, defaultRuntime);
-      });
-    });
+        const { gatewayStatusCommand } = await import("../../commands/gateway-status.js");
+        await gatewayStatusCommand(
+          {
+            ...rpcOpts,
+            port: opts.port ?? inheritOptionFromParent(command, "port"),
+          },
+          defaultRuntime,
+        );
+      }, undefined),
+    );
 
   gateway
     .command("discover")
     .description("Discover gateways via Bonjour (local + wide-area if configured)")
     .option("--timeout <ms>", "Per-command timeout in ms", "2000")
     .option("--json", "Output JSON", false)
-    .action(async (opts: GatewayDiscoverOpts) => {
-      await runGatewayCommand(async () => {
-        const cfg = await readBestEffortConfig();
+    .action(
+      gatewayAction(async (opts: GatewayDiscoverOpts) => {
+        const [
+          { readSourceConfigBestEffort },
+          { discoverGatewayBeacons, resolveGatewayDiscoveryEndpoint },
+          { resolveWideAreaDiscoveryDomain },
+          { dedupeBeacons, renderBeaconLines },
+          { withProgress },
+        ] = await Promise.all([
+          import("../../config/read-best-effort-config.runtime.js"),
+          import("../../infra/bonjour-discovery.js"),
+          loadWideAreaDnsModule(),
+          import("./discover.js"),
+          import("../progress.js"),
+        ]);
+        const cfg = await readSourceConfigBestEffort();
         const wideAreaDomain = resolveWideAreaDiscoveryDomain({
           configDomain: cfg.discovery?.wideArea?.domain,
         });
-        const timeoutMs = parseDiscoverTimeoutMs(opts.timeout, 2000);
+        const timeoutMs = parseTimeoutMsWithFallback(opts.timeout, 2000, {
+          invalidType: "error",
+        });
         const domains = ["local.", ...(wideAreaDomain ? [wideAreaDomain] : [])];
         const beacons = await withProgress(
           {
@@ -231,29 +692,20 @@ export function registerGatewayCli(program: Command) {
         );
 
         const deduped = dedupeBeacons(beacons).toSorted((a, b) =>
-          String(a.displayName || a.instanceName).localeCompare(
-            String(b.displayName || b.instanceName),
-          ),
+          (a.displayName || a.instanceName).localeCompare(b.displayName || b.instanceName),
         );
 
         if (opts.json) {
-          const enriched = deduped.map((b) => {
-            const host = pickBeaconHost(b);
-            const port = pickGatewayPort(b);
-            return { ...b, wsUrl: host ? `ws://${host}:${port}` : null };
+          const enriched = deduped.map((beacon) => ({
+            ...beacon,
+            wsUrl: resolveGatewayDiscoveryEndpoint(beacon)?.wsUrl ?? null,
+          }));
+          defaultRuntime.writeJson({
+            timeoutMs,
+            domains,
+            count: enriched.length,
+            beacons: enriched,
           });
-          defaultRuntime.log(
-            JSON.stringify(
-              {
-                timeoutMs,
-                domains,
-                count: enriched.length,
-                beacons: enriched,
-              },
-              null,
-              2,
-            ),
-          );
           return;
         }
 
@@ -275,6 +727,6 @@ export function registerGatewayCli(program: Command) {
             defaultRuntime.log(line);
           }
         }
-      }, "gateway discover failed");
-    });
+      }, "gateway discover failed"),
+    );
 }

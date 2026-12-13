@@ -15,6 +15,7 @@ from .services.embedding_service import EmbeddingService
 from .services.memory_service import MemoryService
 from .services.session_service import SessionService
 from .services.transcript_service import TranscriptService
+from .services.object_service import ObjectService
 from .api import api_router
 
 logging.basicConfig(level=logging.INFO)
@@ -42,11 +43,13 @@ async def lifespan(app: FastAPI):
     memory_service = MemoryService(pool, embedding_service, settings) if pool else None
     session_service = SessionService(pool) if pool else None
     transcript_service = TranscriptService(pool) if pool else None
+    object_service = ObjectService(pool) if pool else None
 
     app.state.embedding_service = embedding_service
     app.state.memory_service = memory_service
     app.state.session_service = session_service
     app.state.transcript_service = transcript_service
+    app.state.object_service = object_service
 
     # Auto-init schema if configured
     if settings.auto_init and pool:

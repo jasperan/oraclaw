@@ -1,73 +1,162 @@
-import { describe, expect, it } from "vitest";
-import { NON_ENV_SECRETREF_MARKER } from "../../agents/model-auth-markers.js";
-import { resolveProviderAuthOverview } from "./list.auth-overview.js";
+import { beforeEach, expect, it, vi } from "vitest";
+import {
+  createApiKeyCredential,
+  createOAuthRefreshCredential,
+} from "../../agents/auth-profiles/credential-fixtures.test-support.js";
+import {
+  createConfigResolutionFacts,
+  setConfigResolutionFacts,
+} from "../../config/resolution-facts.js";
+import type { ModelProviderConfig } from "../../config/types.models.js";
+import { withEnvAsync } from "../../test-utils/env.js";
+import {
+  formatProviderAuthProfileCounts,
+  resolveProviderAuthOverview,
+} from "./list.auth-overview.js";
 
-describe("resolveProviderAuthOverview", () => {
-  it("does not throw when token profile only has tokenRef", () => {
-    const overview = resolveProviderAuthOverview({
+const persistedStores = vi.hoisted(() => new Map<string, { profiles: Record<string, unknown> }>());
+
+// mock-isolation: read only synthetic credential stores, never operator credentials.
+vi.mock("../../agents/auth-profiles/persisted.js", () => ({
+  loadPersistedAuthProfileStore: (agentDir?: string) => persistedStores.get(agentDir ?? "__main__"),
+}));
+
+// mock-isolation: synthetic display paths must not depend on the host state directory.
+vi.mock("../../agents/auth-profiles/paths.js", () => ({
+  resolveAuthStorePathForDisplayAsync: async (agentDir?: string) =>
+    agentDir ? `${agentDir}/auth-profiles.json` : "/tmp/auth-profiles.json",
+}));
+
+// mock-isolation: select fixture profiles without loading unrelated credential state.
+vi.mock("../../agents/auth-profiles/profiles.js", () => ({
+  listProfilesForProvider: (store: OverviewParams["store"], provider: string) =>
+    Object.keys(store.profiles).filter((id) => store.profiles[id]?.provider === provider),
+}));
+
+type OverviewParams = Parameters<typeof resolveProviderAuthOverview>[0];
+function resolveOverview(
+  provider: string,
+  profiles: OverviewParams["store"]["profiles"],
+  cfg: OverviewParams["cfg"] = {},
+  agentDir?: string,
+) {
+  return resolveProviderAuthOverview({
+    provider,
+    cfg,
+    store: { version: 1, profiles },
+    modelsPath: `${agentDir ?? "/tmp"}/models.json`,
+    agentDir,
+  });
+}
+
+function providerConfig(provider: string, entry: Omit<ModelProviderConfig, "models">) {
+  return { models: { providers: { [provider]: { ...entry, models: [] } } } };
+}
+
+beforeEach(() => persistedStores.clear());
+
+it("labels token profiles that only have tokenRef", async () => {
+  const result = await resolveOverview("github-copilot", {
+    "github-copilot:default": {
+      type: "token",
       provider: "github-copilot",
-      cfg: {},
-      store: {
-        version: 1,
+      tokenRef: { source: "env", provider: "default", id: "GITHUB_TOKEN" },
+    },
+  });
+  expect(result.profiles.labels[0]).toContain("token:ref(env:GITHUB_TOKEN)");
+});
+
+it("reports an explicit provider env SecretRef ahead of stored profiles", async () => {
+  const cfg = providerConfig("custom", {
+    apiKey: "current-provider-key",
+    baseUrl: "https://models.example/v1",
+  });
+  const envRefs = new Map([["models.providers.custom.apiKey", "CUSTOM_PROVIDER_KEY"]]);
+  setConfigResolutionFacts(cfg, createConfigResolutionFacts([], new Map(), undefined, envRefs));
+  const result = await withEnvAsync({ CUSTOM_PROVIDER_KEY: "current-provider-key" }, () =>
+    resolveOverview(
+      "custom",
+      {
+        "custom:models-json": createApiKeyCredential("custom", "stale-provider-key"),
+      },
+      cfg,
+    ),
+  );
+
+  expect(result.effective).toEqual({
+    kind: "env",
+    detail: expect.not.stringContaining("current-provider-key"),
+  });
+  expect(result.profiles.count).toBe(1);
+});
+
+it.each([
+  ["api-key", "models.json"],
+  [undefined, "profiles"],
+] as const)("reports the credential inference selects with auth %s", async (auth, kind) => {
+  const result = await resolveOverview(
+    "ollama-2",
+    {
+      "ollama-2:ambient": createApiKeyCredential("ollama-2", "ambient-key"),
+    },
+    providerConfig("ollama-2", {
+      baseUrl: "http://127.0.0.1:11434",
+      api: "ollama",
+      ...(auth ? { auth } : {}),
+      apiKey: "configured-key",
+    }),
+  );
+  expect(result.effective.kind).toBe(kind);
+});
+
+it("reports the main auth store for inherited profiles", async () => {
+  const profileId = "openai:peter@example.test";
+  persistedStores.set("__main__", { profiles: { [profileId]: {} } });
+  const result = await resolveOverview(
+    "openai",
+    { [profileId]: createOAuthRefreshCredential() },
+    {
+      auth: {
         profiles: {
-          "github-copilot:default": {
-            type: "token",
-            provider: "github-copilot",
-            tokenRef: { source: "env", provider: "default", id: "GITHUB_TOKEN" },
-          },
+          [profileId]: { provider: "openai", mode: "oauth", displayName: "Work account" },
         },
-      } as never,
-      modelsPath: "/tmp/models.json",
-    });
+      },
+    },
+    "/tmp/openclaw-agent-custom",
+  );
 
-    expect(overview.profiles.labels[0]).toContain("token:ref(env:GITHUB_TOKEN)");
+  expect(result.effective).toEqual({
+    kind: "profiles",
+    detail: "/tmp/auth-profiles.json",
   });
+  expect(result.profiles.labels).toEqual([`${profileId}=OAuth (Work account)`]);
+});
 
-  it("renders marker-backed models.json auth as marker detail", () => {
-    const overview = resolveProviderAuthOverview({
-      provider: "openai",
-      cfg: {
-        models: {
-          providers: {
-            openai: {
-              baseUrl: "https://api.openai.com/v1",
-              api: "openai-completions",
-              apiKey: NON_ENV_SECRETREF_MARKER,
-              models: [],
-            },
-          },
-        },
-      } as never,
-      store: { version: 1, profiles: {} } as never,
-      modelsPath: "/tmp/models.json",
-    });
+const marker = "marker(oauth:openai)";
+const masked = expect.not.stringMatching(/marker\(|OPENAI_API_KEY/);
+it.each([
+  ["oauth:openai", { kind: "models.json", detail: marker }, marker],
+  ["OPENAI_API_KEY", { kind: "missing", detail: "missing" }, masked],
+] as const)("displays %s without exposing credentials", async (apiKey, effective, value) => {
+  const result = await withEnvAsync({ OPENAI_API_KEY: undefined }, () =>
+    resolveOverview(
+      "openai",
+      {},
+      providerConfig("openai", {
+        apiKey,
+        baseUrl: "https://api.openai.com/v1",
+        api: "openai-completions",
+      }),
+    ),
+  );
+  expect(result.effective).toEqual(effective);
+  expect(result.modelsJson).toMatchObject({ value });
+});
 
-    expect(overview.effective.kind).toBe("models.json");
-    expect(overview.effective.detail).toContain(`marker(${NON_ENV_SECRETREF_MARKER})`);
-    expect(overview.modelsJson?.value).toContain(`marker(${NON_ENV_SECRETREF_MARKER})`);
-  });
-
-  it("keeps env-var-shaped models.json values masked to avoid accidental plaintext exposure", () => {
-    const overview = resolveProviderAuthOverview({
-      provider: "openai",
-      cfg: {
-        models: {
-          providers: {
-            openai: {
-              baseUrl: "https://api.openai.com/v1",
-              api: "openai-completions",
-              apiKey: "OPENAI_API_KEY", // pragma: allowlist secret
-              models: [],
-            },
-          },
-        },
-      } as never,
-      store: { version: 1, profiles: {} } as never,
-      modelsPath: "/tmp/models.json",
-    });
-
-    expect(overview.effective.kind).toBe("models.json");
-    expect(overview.effective.detail).not.toContain("marker(");
-    expect(overview.effective.detail).not.toContain("OPENAI_API_KEY");
-  });
+it("renders the exact profile count line and survives console secret redaction", async () => {
+  const { redactSensitiveText } = await import("../../logging/redact.js");
+  const line = formatProviderAuthProfileCounts({ count: 2, oauth: 1, token: 1, apiKey: 0 });
+  expect(line).toBe("2 (1 oauth, 1 token, 0 api-key)");
+  // key=value counts used to be mistaken for credentials by the console redactor.
+  expect(redactSensitiveText(`profiles=${line}`)).toBe(`profiles=${line}`);
 });

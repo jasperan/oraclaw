@@ -1,14 +1,14 @@
 {
   "name": "@openclaw/oracle-storage",
-  "version": "2026.2.9",
+  "version": "2026.12.10",
   "private": true,
-  "description": "Oracle AI Vector Search memory plugin with in-database ONNX embeddings",
+  "description": "OracLaw: Oracle AI Database memory, transcript mirror, and storage-location provider with in-database ONNX embeddings",
   "type": "module",
   "dependencies": {
-    "@sinclair/typebox": "0.34.48"
+    "typebox": "1.4.5"
   },
   "devDependencies": {
-    "openclaw": "workspace:*"
+    "@openclaw/plugin-sdk": "workspace:*"
   },
   "openclaw": {
     "extensions": [

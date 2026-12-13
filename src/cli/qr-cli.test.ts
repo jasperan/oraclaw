@@ -1,50 +1,99 @@
+import { writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import path from "node:path";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  closeHttpServer,
+  listenLoopback,
+} from "../../test/helpers/gateway-integration-fixtures.js";
+import { TEST_TLS_CERT_PEM, TEST_TLS_KEY_PEM } from "../../test/helpers/tls-fixture.js";
 import { encodePairingSetupCode } from "../pairing/setup-code.js";
+import {
+  FULL_ACCESS_PAIRING_SETUP_BOOTSTRAP_PROFILE,
+  PAIRING_SETUP_BOOTSTRAP_PROFILE,
+  VOICE_NODE_PAIRING_SETUP_BOOTSTRAP_PROFILE,
+} from "../shared/device-bootstrap-profile.js";
+import { PROXY_FIXTURE_CERTIFICATE } from "../test-helpers/proxy-tls-fixture.js";
+import { withTestDir } from "../test-helpers/temp-dir.js";
+import { createCliRuntimeCapture, mockRuntimeModule } from "./test-runtime-capture.js";
 
 const mocks = vi.hoisted(() => ({
-  runtime: {
-    log: vi.fn(),
-    error: vi.fn(),
-    exit: vi.fn(() => {
-      throw new Error("exit");
-    }),
-  },
   loadConfig: vi.fn(),
+  callGateway: vi.fn(async ({ params }: { params: { publicUrl: string } }) => ({
+    setupCode: encodePairingSetupCode({
+      url: params.publicUrl,
+      bootstrapToken: "issued-by-target",
+    }),
+    auth: "token",
+    urlSource: "request.publicUrl",
+    access: "full",
+  })),
   runCommandWithTimeout: vi.fn(),
   resolveCommandSecretRefsViaGateway: vi.fn(async ({ config }: { config: unknown }) => ({
     resolvedConfig: config,
     diagnostics: [] as string[],
   })),
-  qrGenerate: vi.fn((_input: unknown, _opts: unknown, cb: (output: string) => void) => {
-    cb("ASCII-QR");
-  }),
+  renderTerminal: vi.fn(async () => "ASCII-QR"),
+  issueDevicePairSetupBootstrapToken: vi.fn(async () => ({
+    token: "bootstrap-123",
+    expiresAtMs: 123,
+    setupId: "setup-123",
+  })),
 }));
+const { defaultRuntime: runtime, resetRuntimeCapture } = createCliRuntimeCapture();
+const runtimeLog = runtime.log;
+const runtimeError = runtime.error;
+const runtimeExit = runtime.exit;
 
-vi.mock("../runtime.js", () => ({ defaultRuntime: mocks.runtime }));
-vi.mock("../config/config.js", () => ({ loadConfig: mocks.loadConfig }));
+vi.doMock("../runtime.js", async () => {
+  return mockRuntimeModule(
+    () => vi.importActual<typeof import("../runtime.js")>("../runtime.js"),
+    runtime,
+  );
+});
+// mock-isolation: QR setup resolves fixture config and secrets without host credentials.
+vi.mock("../config/config.js", async () => {
+  const { createTestConfigReadMocks } = await import("../commands/test-runtime-config-helpers.js");
+  return {
+    ...createTestConfigReadMocks(mocks, "loadConfig"),
+  };
+});
+vi.mock("../gateway/call.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../gateway/call.js")>()),
+  callGateway: mocks.callGateway,
+}));
 vi.mock("../process/exec.js", () => ({ runCommandWithTimeout: mocks.runCommandWithTimeout }));
+vi.mock("../media/qr-terminal.ts", () => ({
+  renderQrTerminal: mocks.renderTerminal,
+}));
 vi.mock("./command-secret-gateway.js", () => ({
   resolveCommandSecretRefsViaGateway: mocks.resolveCommandSecretRefsViaGateway,
 }));
-vi.mock("qrcode-terminal", () => ({
-  default: {
-    generate: mocks.qrGenerate,
-  },
+vi.mock("../infra/device-bootstrap.js", () => ({
+  issueDevicePairSetupBootstrapToken: mocks.issueDevicePairSetupBootstrapToken,
 }));
-
-const runtime = mocks.runtime;
 const loadConfig = mocks.loadConfig;
 const runCommandWithTimeout = mocks.runCommandWithTimeout;
 const resolveCommandSecretRefsViaGateway = mocks.resolveCommandSecretRefsViaGateway;
-const qrGenerate = mocks.qrGenerate;
+const issueDevicePairSetupBootstrapToken = mocks.issueDevicePairSetupBootstrapToken;
 
 const { registerQrCli } = await import("./qr-cli.js");
 
-function createRemoteQrConfig(params?: { withTailscale?: boolean }) {
+function createTokenGatewayConfig(customBindHost = "127.0.0.1") {
   return {
     gateway: {
-      ...(params?.withTailscale ? { tailscale: { mode: "serve" } } : {}),
+      bind: "custom",
+      customBindHost,
+      auth: { mode: "token", token: "tok" },
+    },
+  };
+}
+
+function createRemoteQrConfig() {
+  return {
+    gateway: {
+      publicOrigin: "https://gateway.example.test",
       remote: { url: "wss://remote.example.com:444", token: "remote-tok" },
       auth: { mode: "token", token: "local-tok" },
     },
@@ -63,6 +112,7 @@ function createRemoteQrConfig(params?: { withTailscale?: boolean }) {
 function createTailscaleRemoteRefConfig() {
   return {
     gateway: {
+      publicOrigin: "https://gateway.example.test",
       tailscale: { mode: "serve" },
       remote: {
         token: { source: "env", provider: "default", id: "REMOTE_GATEWAY_TOKEN" },
@@ -85,7 +135,7 @@ function createLocalGatewayConfigWithAuth(auth: Record<string, unknown>) {
     secrets: createDefaultSecretProvider(),
     gateway: {
       bind: "custom",
-      customBindHost: "gateway.local",
+      customBindHost: "127.0.0.1",
       auth,
     },
   };
@@ -94,6 +144,12 @@ function createLocalGatewayConfigWithAuth(auth: Record<string, unknown>) {
 function createLocalGatewayPasswordRefAuth(secretId: string) {
   return {
     mode: "password",
+    password: { source: "env", provider: "default", id: secretId },
+  };
+}
+
+function createLocalGatewayEnvPasswordRefAuth(secretId: string) {
+  return {
     password: { source: "env", provider: "default", id: secretId },
   };
 }
@@ -114,89 +170,204 @@ describe("registerQrCli", () => {
     await expect(runQr(args)).rejects.toThrow("exit");
   }
 
+  function readRuntimeCallText(call: unknown[] | undefined): string {
+    const value = call?.[0];
+    if (typeof value === "string") {
+      return value;
+    }
+    return value === undefined ? "" : JSON.stringify(value);
+  }
+
   function parseLastLoggedQrJson() {
-    return JSON.parse(String(runtime.log.mock.calls.at(-1)?.[0] ?? "{}")) as {
+    const calls = runtimeLog.mock.calls;
+    const raw = calls[calls.length - 1]?.[0];
+    return JSON.parse(typeof raw === "string" ? raw : "{}") as {
       setupCode?: string;
       gatewayUrl?: string;
       auth?: string;
       urlSource?: string;
+      access?: "full" | "limited";
+      accessDowngraded?: boolean;
     };
   }
 
-  function mockTailscaleStatusLookup() {
-    runCommandWithTimeout.mockResolvedValue({
-      code: 0,
-      stdout: '{"Self":{"DNSName":"ts-host.tailnet.ts.net."}}',
-      stderr: "",
+  function expectLoggedSetupCode(url: string) {
+    const expected = encodePairingSetupCode({
+      url,
+      bootstrapToken: "bootstrap-123",
+      expiresAtMs: 123,
     });
+    expect(runtime.log).toHaveBeenCalledWith(expected);
+  }
+
+  function expectLoggedLocalSetupCode() {
+    expectLoggedSetupCode("ws://127.0.0.1:18789");
+  }
+
+  function expectLimitedTransportWarning() {
+    const output = runtimeError.mock.calls.map((call) => readRuntimeCallText(call)).join("\n");
+    expect(output).toContain("setup code was limited for safety");
+    expect(output).toContain("Use wss:// or Tailscale Serve");
   }
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetRuntimeCapture();
     vi.stubEnv("OPENCLAW_GATEWAY_TOKEN", "");
-    vi.stubEnv("CLAWDBOT_GATEWAY_TOKEN", "");
     vi.stubEnv("OPENCLAW_GATEWAY_PASSWORD", "");
-    vi.stubEnv("CLAWDBOT_GATEWAY_PASSWORD", "");
+    runtimeExit.mockImplementation(() => {
+      throw new Error("exit");
+    });
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
   });
 
-  it("prints setup code only when requested", async () => {
-    loadConfig.mockReturnValue({
-      gateway: {
-        bind: "custom",
-        customBindHost: "gateway.local",
-        auth: { mode: "token", token: "tok" },
-      },
+  it("advertises the running Gateway port in a bind-derived pairing URL", async () => {
+    const { gateway } = createTokenGatewayConfig("192.168.1.10");
+    loadConfig.mockReturnValue({ gateway: { ...gateway, port: 18789 } });
+    vi.stubEnv("OPENCLAW_GATEWAY_PORT", "");
+    const gatewayLock = await import("../infra/gateway-lock.js");
+    using _ = vi.spyOn(gatewayLock, "readActiveGatewayLockPort").mockResolvedValue(19001);
+
+    await runQr(["--json"]);
+
+    expect(parseLastLoggedQrJson().gatewayUrl).toBe("ws://192.168.1.10:19001");
+  });
+
+  it("does not issue a setup code pinned to a certificate the listener does not serve", async () => {
+    await withTestDir({ prefix: "openclaw-qr-tls-" }, async (dir) => {
+      const server = createServer({ cert: TEST_TLS_CERT_PEM, key: TEST_TLS_KEY_PEM }, (_, res) =>
+        res.end(),
+      );
+      const port = Number(new URL(await listenLoopback(server)).port);
+      try {
+        const certPath = path.join(dir, "cert.pem");
+        await writeFile(certPath, PROXY_FIXTURE_CERTIFICATE);
+        const { gateway } = createTokenGatewayConfig();
+        loadConfig.mockReturnValue({
+          gateway: { ...gateway, port, tls: { enabled: true, certPath } },
+        });
+        vi.stubEnv("OPENCLAW_GATEWAY_PORT", String(port));
+        const gatewayLock = await import("../infra/gateway-lock.js");
+        using _ = vi.spyOn(gatewayLock, "readActiveGatewayLockPort").mockResolvedValue(port);
+        await expect(runQr(["--setup-code-only"])).rejects.toThrow(/certificate/i);
+        expect(issueDevicePairSetupBootstrapToken).not.toHaveBeenCalled();
+        expect(runtimeLog).not.toHaveBeenCalled();
+      } finally {
+        await closeHttpServer(server);
+      }
     });
+  });
+
+  it.each([
+    { profile: "", container: "", command: "openclaw" },
+    { profile: "work", container: "", command: "openclaw --profile work" },
+    { profile: "work", container: "demo", command: "openclaw --container demo" },
+  ])("prints approval hints for $command", async ({ profile, container, command }) => {
+    vi.stubEnv("OPENCLAW_PROFILE", profile);
+    vi.stubEnv("OPENCLAW_CONTAINER_HINT", container);
+    loadConfig.mockReturnValue(createTokenGatewayConfig());
+
+    await runQr(["--no-ascii"]);
+
+    expect(runtime.writeStdout).toHaveBeenCalledWith(
+      expect.stringContaining(
+        `  ${command} devices list\n  ${command} devices approve <requestId>`,
+      ),
+    );
+  });
+
+  it.each([
+    { args: [], profile: FULL_ACCESS_PAIRING_SETUP_BOOTSTRAP_PROFILE, access: "full" },
+    {
+      args: ["--voice-node"],
+      profile: VOICE_NODE_PAIRING_SETUP_BOOTSTRAP_PROFILE,
+      access: "limited",
+    },
+  ])(
+    "issues trusted-proxy QR output with the existing $args grant",
+    async ({ args, profile, access }) => {
+      loadConfig.mockReturnValue(createLocalGatewayConfigWithAuth({ mode: "trusted-proxy" }));
+
+      await runQr(["--json", "--url", "wss://gateway.example.test", ...args]);
+
+      expect(runtime.writeJson).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          auth: "trusted-proxy",
+          gatewayUrl: "wss://gateway.example.test",
+          access,
+        }),
+      );
+      expect(issueDevicePairSetupBootstrapToken).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ profile }),
+      );
+      expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses the bounded bootstrap profile with --limited", async () => {
+    loadConfig.mockReturnValue(createTokenGatewayConfig());
+
+    await runQr(["--setup-code-only", "--limited"]);
+
+    expect(issueDevicePairSetupBootstrapToken).toHaveBeenCalledWith(
+      expect.objectContaining({
+        profile: {
+          roles: ["node", "operator"],
+          scopes: [
+            "operator.approvals",
+            "operator.questions",
+            "operator.read",
+            "operator.talk.secrets",
+            "operator.write",
+          ],
+        },
+      }),
+    );
+  });
+
+  const conflictingQrOptions = [
+    {
+      name: "access profiles",
+      args: ["--limited", "--voice-node"],
+      message: "Use either --limited or --voice-node, not both.",
+    },
+    {
+      name: "authentication overrides",
+      args: ["--token", "test-token", "--password", "test-password"],
+      message: "Use either --token or --password, not both.",
+    },
+  ];
+
+  it.each(conflictingQrOptions)("rejects conflicting $name in human mode", async (testCase) => {
+    await expect(runQr(["--setup-code-only", ...testCase.args])).rejects.toThrow(testCase.message);
+
+    expect(runtimeError).not.toHaveBeenCalled();
+    expect(runtimeExit).not.toHaveBeenCalled();
+    expect(loadConfig).not.toHaveBeenCalled();
+  });
+
+  it("fails fast for insecure remote mobile pairing setup urls", async () => {
+    loadConfig.mockReturnValue(createTokenGatewayConfig("gateway.example"));
+
+    await expect(runQr(["--setup-code-only"])).rejects.toThrow(
+      /secure gateway URL.*gateway\.tailscale\.mode=serve/u,
+    );
+    expect(issueDevicePairSetupBootstrapToken).not.toHaveBeenCalled();
+  });
+
+  it("allows private LAN IP cleartext setup urls", async () => {
+    loadConfig.mockReturnValue(createTokenGatewayConfig("192.168.1.8"));
 
     await runQr(["--setup-code-only"]);
 
-    const expected = encodePairingSetupCode({
-      url: "ws://gateway.local:18789",
-      token: "tok",
-    });
-    expect(runtime.log).toHaveBeenCalledWith(expected);
-    expect(qrGenerate).not.toHaveBeenCalled();
-    expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
-  });
-
-  it("renders ASCII QR by default", async () => {
-    loadConfig.mockReturnValue({
-      gateway: {
-        bind: "custom",
-        customBindHost: "gateway.local",
-        auth: { mode: "token", token: "tok" },
-      },
-    });
-
-    await runQr([]);
-
-    expect(qrGenerate).toHaveBeenCalledTimes(1);
-    const output = runtime.log.mock.calls.map((call) => String(call[0] ?? "")).join("\n");
-    expect(output).toContain("Pairing QR");
-    expect(output).toContain("ASCII-QR");
-    expect(output).toContain("Gateway:");
-    expect(output).toContain("openclaw devices approve <requestId>");
-  });
-
-  it("accepts --token override when config has no auth", async () => {
-    loadConfig.mockReturnValue({
-      gateway: {
-        bind: "custom",
-        customBindHost: "gateway.local",
-      },
-    });
-
-    await runQr(["--setup-code-only", "--token", "override-token"]);
-
-    const expected = encodePairingSetupCode({
-      url: "ws://gateway.local:18789",
-      token: "override-token",
-    });
-    expect(runtime.log).toHaveBeenCalledWith(expected);
+    expectLoggedSetupCode("ws://192.168.1.8:18789");
+    expect(issueDevicePairSetupBootstrapToken).toHaveBeenCalledWith(
+      expect.objectContaining({ profile: PAIRING_SETUP_BOOTSTRAP_PROFILE }),
+    );
+    expectLimitedTransportWarning();
   });
 
   it("skips local password SecretRef resolution when --token override is provided", async () => {
@@ -208,11 +379,7 @@ describe("registerQrCli", () => {
 
     await runQr(["--setup-code-only", "--token", "override-token"]);
 
-    const expected = encodePairingSetupCode({
-      url: "ws://gateway.local:18789",
-      token: "override-token",
-    });
-    expect(runtime.log).toHaveBeenCalledWith(expected);
+    expectLoggedLocalSetupCode();
   });
 
   it("resolves local gateway auth password SecretRefs before setup code generation", async () => {
@@ -225,15 +392,11 @@ describe("registerQrCli", () => {
 
     await runQr(["--setup-code-only"]);
 
-    const expected = encodePairingSetupCode({
-      url: "ws://gateway.local:18789",
-      password: "local-password-secret", // pragma: allowlist secret
-    });
-    expect(runtime.log).toHaveBeenCalledWith(expected);
+    expectLoggedLocalSetupCode();
     expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
   });
 
-  it("uses OPENCLAW_GATEWAY_PASSWORD without resolving local password SecretRef", async () => {
+  it("does not let OPENCLAW_GATEWAY_PASSWORD mask a local password SecretRef", async () => {
     vi.stubEnv("OPENCLAW_GATEWAY_PASSWORD", "password-from-env");
     loadConfig.mockReturnValue(
       createLocalGatewayConfigWithAuth(
@@ -241,13 +404,9 @@ describe("registerQrCli", () => {
       ),
     );
 
-    await runQr(["--setup-code-only"]);
-
-    const expected = encodePairingSetupCode({
-      url: "ws://gateway.local:18789",
-      password: "password-from-env", // pragma: allowlist secret
-    });
-    expect(runtime.log).toHaveBeenCalledWith(expected);
+    await expectQrExit(["--setup-code-only"]);
+    const output = runtimeError.mock.calls.map((call) => readRuntimeCallText(call)).join("\n");
+    expect(output).toContain("MISSING_LOCAL_GATEWAY_PASSWORD");
     expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
   });
 
@@ -256,35 +415,13 @@ describe("registerQrCli", () => {
       createLocalGatewayConfigWithAuth({
         mode: "token",
         token: "token-123",
-        password: { source: "env", provider: "default", id: "MISSING_LOCAL_GATEWAY_PASSWORD" },
+        ...createLocalGatewayEnvPasswordRefAuth("MISSING_LOCAL_GATEWAY_PASSWORD"),
       }),
     );
 
     await runQr(["--setup-code-only"]);
 
-    const expected = encodePairingSetupCode({
-      url: "ws://gateway.local:18789",
-      token: "token-123",
-    });
-    expect(runtime.log).toHaveBeenCalledWith(expected);
-    expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
-  });
-
-  it("resolves local password SecretRef when auth mode is inferred", async () => {
-    vi.stubEnv("QR_INFERRED_GATEWAY_PASSWORD", "inferred-password");
-    loadConfig.mockReturnValue(
-      createLocalGatewayConfigWithAuth({
-        password: { source: "env", provider: "default", id: "QR_INFERRED_GATEWAY_PASSWORD" },
-      }),
-    );
-
-    await runQr(["--setup-code-only"]);
-
-    const expected = encodePairingSetupCode({
-      url: "ws://gateway.local:18789",
-      password: "inferred-password", // pragma: allowlist secret
-    });
-    expect(runtime.log).toHaveBeenCalledWith(expected);
+    expectLoggedLocalSetupCode();
     expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
   });
 
@@ -307,134 +444,130 @@ describe("registerQrCli", () => {
     });
 
     await expectQrExit(["--setup-code-only"]);
-    const output = runtime.error.mock.calls.map((call) => String(call[0] ?? "")).join("\n");
+    const output = runtimeError.mock.calls.map((call) => readRuntimeCallText(call)).join("\n");
     expect(output).toContain("gateway.auth.mode is unset");
     expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
   });
 
-  it("exits with error when gateway config is not pairable", async () => {
+  it("rejects invalid gateway.remote.url before printing remote setup codes", async () => {
     loadConfig.mockReturnValue({
       gateway: {
-        bind: "loopback",
-        auth: { mode: "token", token: "tok" },
+        bind: "custom",
+        customBindHost: "127.0.0.1",
+        remote: { url: "http://localhost:notaport", token: "remote-tok" },
+        auth: { mode: "token", token: "local-tok" },
       },
     });
 
-    await expectQrExit([]);
-
-    const output = runtime.error.mock.calls.map((call) => String(call[0] ?? "")).join("\n");
-    expect(output).toContain("only bound to loopback");
+    await expect(runQr(["--setup-code-only", "--remote"])).rejects.toThrow(
+      "Configured gateway.remote.url is invalid.",
+    );
+    expect(issueDevicePairSetupBootstrapToken).not.toHaveBeenCalled();
+    expect(runtime.log).not.toHaveBeenCalled();
   });
 
-  it("uses gateway.remote.url when --remote is set (ignores device-pair publicUrl)", async () => {
+  it("does not issue a local code when the configured Gateway refuses the request", async () => {
     loadConfig.mockReturnValue(createRemoteQrConfig());
-    await runQr(["--setup-code-only", "--remote"]);
+    mocks.callGateway.mockRejectedValueOnce(new Error("not authorized"));
 
-    const expected = encodePairingSetupCode({
-      url: "wss://remote.example.com:444",
-      token: "remote-tok",
+    await expectQrExit(["--remote", "--json", "--public-url", "wss://phone.example.test"]);
+
+    expect(mocks.callGateway.mock.lastCall?.[0]).toMatchObject({
+      config: { gateway: { mode: "remote", remote: { url: "wss://remote.example.com:444" } } },
+      params: { publicUrl: "wss://phone.example.test" },
     });
-    expect(runtime.log).toHaveBeenCalledWith(expected);
-    expect(resolveCommandSecretRefsViaGateway).toHaveBeenCalledWith(
-      expect.objectContaining({
-        commandName: "qr --remote",
-        targetIds: new Set(["gateway.remote.token", "gateway.remote.password"]),
+    expect(issueDevicePairSetupBootstrapToken).not.toHaveBeenCalled();
+    expect(runtime.writeJson).not.toHaveBeenCalled();
+  });
+
+  it("logs remote secret diagnostics in non-json output mode", async () => {
+    loadConfig.mockReturnValue(createTokenGatewayConfig());
+    resolveCommandSecretRefsViaGateway.mockResolvedValueOnce({
+      resolvedConfig: createTokenGatewayConfig(),
+      diagnostics: ["gateway.remote.token inactive"] as string[],
+    });
+
+    await runQr(["--remote", "--url", "wss://phone.example.test"]);
+
+    expect(
+      runtimeLog.mock.calls.some((call) =>
+        readRuntimeCallText(call).includes("gateway.remote.token inactive"),
+      ),
+    ).toBe(true);
+  });
+
+  it("routes remote secret diagnostics to stderr for json output", async () => {
+    loadConfig.mockReturnValue(createTokenGatewayConfig());
+    resolveCommandSecretRefsViaGateway.mockResolvedValueOnce({
+      resolvedConfig: createTokenGatewayConfig(),
+      diagnostics: ["gateway.remote.password inactive"] as string[],
+    });
+    await runQr(["--json", "--remote", "--url", "wss://phone.example.test"]);
+
+    const payload = parseLastLoggedQrJson();
+    expect(payload.gatewayUrl).toBe("wss://phone.example.test");
+    expect(
+      runtimeError.mock.calls.some((call) =>
+        readRuntimeCallText(call).includes("gateway.remote.password inactive"),
+      ),
+    ).toBe(true);
+  });
+
+  it("uses the configured issuer's credential and SSH port independently of the advertised URL", async () => {
+    vi.stubEnv("QR_ISSUER_TOKEN", "issuer-token");
+    vi.stubEnv("OPENCLAW_GATEWAY_URL", "wss://other.example.test");
+    const url = "wss://127.0.0.1:443";
+    const pin = "ab".repeat(32);
+    loadConfig.mockReturnValue({
+      gateway: {
+        remote: {
+          url,
+          sshTarget: "host.test",
+          tlsFingerprint: pin,
+          token: { source: "env", provider: "default", id: "QR_ISSUER_TOKEN" },
+        },
+      },
+    });
+    await runQr(["--remote", "--json"]);
+    expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
+    expect(mocks.callGateway.mock.lastCall?.[0]).toMatchObject({
+      token: "issuer-token",
+      ignoreEnvUrlOverride: true,
+      config: { gateway: { remote: { url } } },
+    });
+    expect(parseLastLoggedQrJson().setupCode).toBe(
+      encodePairingSetupCode({
+        url: "wss://127.0.0.1",
+        bootstrapToken: "issued-by-target",
+        tlsFingerprint: pin,
       }),
     );
   });
 
-  it("logs remote secret diagnostics in non-json output mode", async () => {
-    loadConfig.mockReturnValue(createRemoteQrConfig());
-    resolveCommandSecretRefsViaGateway.mockResolvedValueOnce({
-      resolvedConfig: createRemoteQrConfig(),
-      diagnostics: ["gateway.remote.token inactive"] as string[],
+  it("rejects a present but empty remote TLS pin before connecting", async () => {
+    const cfg = createRemoteQrConfig();
+    loadConfig.mockReturnValue({
+      gateway: { ...cfg.gateway, remote: { ...cfg.gateway.remote, tlsFingerprint: "" } },
     });
-
-    await runQr(["--remote"]);
-
-    expect(
-      runtime.log.mock.calls.some((call) =>
-        String(call[0] ?? "").includes("gateway.remote.token inactive"),
-      ),
-    ).toBe(true);
-  });
-
-  it("routes remote secret diagnostics to stderr for setup-code-only output", async () => {
-    loadConfig.mockReturnValue(createRemoteQrConfig());
-    resolveCommandSecretRefsViaGateway.mockResolvedValueOnce({
-      resolvedConfig: createRemoteQrConfig(),
-      diagnostics: ["gateway.remote.token inactive"] as string[],
-    });
-
-    await runQr(["--setup-code-only", "--remote"]);
-
-    expect(
-      runtime.error.mock.calls.some((call) =>
-        String(call[0] ?? "").includes("gateway.remote.token inactive"),
-      ),
-    ).toBe(true);
-    const expected = encodePairingSetupCode({
-      url: "wss://remote.example.com:444",
-      token: "remote-tok",
-    });
-    expect(runtime.log).toHaveBeenCalledWith(expected);
-  });
-
-  it.each([
-    { name: "without tailscale configured", withTailscale: false },
-    { name: "when tailscale is configured", withTailscale: true },
-  ])("reports gateway.remote.url as source in --remote json output ($name)", async (testCase) => {
-    loadConfig.mockReturnValue(createRemoteQrConfig({ withTailscale: testCase.withTailscale }));
-    mockTailscaleStatusLookup();
-
-    await runQr(["--json", "--remote"]);
-
-    const payload = parseLastLoggedQrJson();
-    expect(payload.gatewayUrl).toBe("wss://remote.example.com:444");
-    expect(payload.auth).toBe("token");
-    expect(payload.urlSource).toBe("gateway.remote.url");
-    expect(runCommandWithTimeout).not.toHaveBeenCalled();
-  });
-
-  it("routes remote secret diagnostics to stderr for json output", async () => {
-    loadConfig.mockReturnValue(createRemoteQrConfig());
-    resolveCommandSecretRefsViaGateway.mockResolvedValueOnce({
-      resolvedConfig: createRemoteQrConfig(),
-      diagnostics: ["gateway.remote.password inactive"] as string[],
-    });
-    mockTailscaleStatusLookup();
-
-    await runQr(["--json", "--remote"]);
-
-    const payload = parseLastLoggedQrJson();
-    expect(payload.gatewayUrl).toBe("wss://remote.example.com:444");
-    expect(
-      runtime.error.mock.calls.some((call) =>
-        String(call[0] ?? "").includes("gateway.remote.password inactive"),
-      ),
-    ).toBe(true);
+    await expectQrExit(["--remote", "--json"]);
+    expect(mocks.callGateway).not.toHaveBeenCalled();
+    expect(runtime.writeJson).not.toHaveBeenCalled();
   });
 
   it("errors when --remote is set but no remote URL is configured", async () => {
-    loadConfig.mockReturnValue({
-      gateway: {
-        bind: "custom",
-        customBindHost: "gateway.local",
-        auth: { mode: "token", token: "tok" },
-      },
-    });
+    loadConfig.mockReturnValue(createTokenGatewayConfig("gateway.local"));
 
-    await expectQrExit(["--remote"]);
-    const output = runtime.error.mock.calls.map((call) => String(call[0] ?? "")).join("\n");
-    expect(output).toContain("qr --remote requires");
+    await expect(runQr(["--remote"])).rejects.toThrow("qr --remote requires");
+    expect(issueDevicePairSetupBootstrapToken).not.toHaveBeenCalled();
     expect(resolveCommandSecretRefsViaGateway).not.toHaveBeenCalled();
   });
 
-  it("supports --remote with tailscale serve when remote token ref resolves", async () => {
+  it("preserves --remote Tailscale Serve with publicOrigin and no remote URL", async () => {
     loadConfig.mockReturnValue(createTailscaleRemoteRefConfig());
     resolveCommandSecretRefsViaGateway.mockResolvedValueOnce({
       resolvedConfig: {
         gateway: {
+          publicOrigin: "https://gateway.example.test",
           tailscale: { mode: "serve" },
           remote: {
             token: "tailscale-remote-token",
@@ -452,11 +585,7 @@ describe("registerQrCli", () => {
 
     await runQr(["--json", "--remote"]);
 
-    const payload = JSON.parse(String(runtime.log.mock.calls.at(-1)?.[0] ?? "{}")) as {
-      gatewayUrl?: string;
-      auth?: string;
-      urlSource?: string;
-    };
+    const payload = parseLastLoggedQrJson();
     expect(payload.gatewayUrl).toBe("wss://ts-host.tailnet.ts.net");
     expect(payload.auth).toBe("token");
     expect(payload.urlSource).toBe("gateway.tailscale.mode=serve");

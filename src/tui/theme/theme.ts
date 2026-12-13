@@ -3,63 +3,103 @@ import type {
   MarkdownTheme,
   SelectListTheme,
   SettingsListTheme,
-} from "@mariozechner/pi-tui";
+} from "@earendil-works/pi-tui";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 import chalk from "chalk";
-import { highlight, supportsLanguage } from "cli-highlight";
 import type { SearchableSelectListTheme } from "../components/searchable-select-list.js";
-import { createSyntaxTheme } from "./syntax-theme.js";
 
+const DARK_TEXT = "#E8E3D5";
+const LIGHT_TEXT = "#1E1E1E";
+
+function xtermCubeLevel(index: number): number {
+  return index === 0 ? 0 : 55 + index * 40;
+}
+
+function channelToSrgb(value: number): number {
+  const normalized = value / 255;
+  return normalized <= 0.03928 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+}
+
+function relativeLuminanceRgb(r: number, g: number, b: number): number {
+  const red = channelToSrgb(r);
+  const green = channelToSrgb(g);
+  const blue = channelToSrgb(b);
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+function contrastRatio(background: number, foregroundHex: string): number {
+  const foreground = relativeLuminanceRgb(
+    Number.parseInt(foregroundHex.slice(1, 3), 16),
+    Number.parseInt(foregroundHex.slice(3, 5), 16),
+    Number.parseInt(foregroundHex.slice(5, 7), 16),
+  );
+  const lighter = Math.max(background, foreground);
+  const darker = Math.min(background, foreground);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function isLightBackground(): boolean {
+  const explicit = normalizeOptionalLowercaseString(process.env.OPENCLAW_THEME);
+  if (explicit === "light") {
+    return true;
+  }
+  if (explicit === "dark") {
+    return false;
+  }
+
+  const colorfgbg = process.env.COLORFGBG;
+  if (colorfgbg && colorfgbg.length <= 64) {
+    const sep = colorfgbg.lastIndexOf(";");
+    const bg = Number.parseInt(sep >= 0 ? colorfgbg.slice(sep + 1) : colorfgbg, 10);
+    if (bg >= 0 && bg <= 255) {
+      if (bg <= 15) {
+        return bg === 7 || bg === 15;
+      }
+      if (bg >= 232) {
+        return bg >= 244;
+      }
+      const cubeIndex = bg - 16;
+      const background = relativeLuminanceRgb(
+        xtermCubeLevel(Math.floor(cubeIndex / 36)),
+        xtermCubeLevel(Math.floor(cubeIndex / 6) % 6),
+        xtermCubeLevel(cubeIndex % 6),
+      );
+      return contrastRatio(background, LIGHT_TEXT) >= contrastRatio(background, DARK_TEXT);
+    }
+  }
+  return false;
+}
+
+const lightMode = isLightBackground();
+
+const color = (dark: string, light: string) => (lightMode ? light : dark);
 const palette = {
-  text: "#E8E3D5",
-  dim: "#7B7F87",
-  accent: "#F6C453",
-  accentSoft: "#F2A65A",
-  border: "#3C414B",
-  userBg: "#2B2F36",
-  userText: "#F3EEE0",
-  systemText: "#9BA3B2",
-  toolPendingBg: "#1F2A2F",
-  toolSuccessBg: "#1E2D23",
-  toolErrorBg: "#2F1F1F",
-  toolTitle: "#F6C453",
-  toolOutput: "#E1DACB",
-  quote: "#8CC8FF",
-  quoteBorder: "#3B4D6B",
-  code: "#F0C987",
-  codeBlock: "#1E232A",
-  codeBorder: "#343A45",
-  link: "#7DD3A5",
-  error: "#F97066",
-  success: "#7DD3A5",
+  text: color("#E8E3D5", "#1E1E1E"),
+  dim: color("#7B7F87", "#5B6472"),
+  accent: color("#F6C453", "#B45309"),
+  accentSoft: color("#F2A65A", "#C2410C"),
+  border: color("#3C414B", "#5B6472"),
+  userBg: color("#2B2F36", "#F3F0E8"),
+  userText: color("#F3EEE0", "#1E1E1E"),
+  systemText: color("#9BA3B2", "#4B5563"),
+  toolPendingBg: color("#1F2A2F", "#EFF6FF"),
+  toolSuccessBg: color("#1E2D23", "#ECFDF5"),
+  toolErrorBg: color("#2F1F1F", "#FEF2F2"),
+  toolTitle: color("#F6C453", "#B45309"),
+  toolOutput: color("#E1DACB", "#374151"),
+  quote: color("#8CC8FF", "#1D4ED8"),
+  quoteBorder: color("#3B4D6B", "#2563EB"),
+  code: color("#F0C987", "#92400E"),
+  codeBorder: color("#343A45", "#92400E"),
+  link: color("#7DD3A5", "#047857"),
+  error: color("#F97066", "#DC2626"),
+  success: color("#7DD3A5", "#047857"),
 };
 
 const fg = (hex: string) => (text: string) => chalk.hex(hex)(text);
 const bg = (hex: string) => (text: string) => chalk.bgHex(hex)(text);
 
-const syntaxTheme = createSyntaxTheme(fg(palette.code));
-
-/**
- * Highlight code with syntax coloring.
- * Returns an array of lines with ANSI escape codes.
- */
-function highlightCode(code: string, lang?: string): string[] {
-  try {
-    // Auto-detect can be slow for very large blocks; prefer explicit language when available.
-    // Check if language is supported, fall back to auto-detect
-    const language = lang && supportsLanguage(lang) ? lang : undefined;
-    const highlighted = highlight(code, {
-      language,
-      theme: syntaxTheme,
-      ignoreIllegals: true,
-    });
-    return highlighted.split("\n");
-  } catch {
-    // If highlighting fails, return plain code
-    return code.split("\n").map((line) => fg(palette.code)(line));
-  }
-}
-
-export const theme = {
+export const tuiTheme = {
   fg: fg(palette.text),
   assistantText: (text: string) => text,
   dim: fg(palette.dim),
@@ -82,55 +122,53 @@ export const theme = {
 };
 
 export const markdownTheme: MarkdownTheme = {
-  heading: (text) => chalk.bold(fg(palette.accent)(text)),
-  link: (text) => fg(palette.link)(text),
+  heading: tuiTheme.header,
+  link: fg(palette.link),
   linkUrl: (text) => chalk.dim(text),
-  code: (text) => fg(palette.code)(text),
-  codeBlock: (text) => fg(palette.code)(text),
-  codeBlockBorder: (text) => fg(palette.codeBorder)(text),
-  quote: (text) => fg(palette.quote)(text),
-  quoteBorder: (text) => fg(palette.quoteBorder)(text),
-  hr: (text) => fg(palette.border)(text),
-  listBullet: (text) => fg(palette.accentSoft)(text),
-  bold: (text) => chalk.bold(text),
-  italic: (text) => chalk.italic(text),
+  code: fg(palette.code),
+  codeBlock: fg(palette.code),
+  codeBlockBorder: fg(palette.codeBorder),
+  quote: fg(palette.quote),
+  quoteBorder: fg(palette.quoteBorder),
+  hr: tuiTheme.border,
+  listBullet: tuiTheme.accentSoft,
+  bold: tuiTheme.bold,
+  italic: tuiTheme.italic,
   strikethrough: (text) => chalk.strikethrough(text),
   underline: (text) => chalk.underline(text),
-  highlightCode,
+  highlightCode: (code) => code.split("\n").map((line) => fg(palette.code)(line)),
 };
 
-const baseSelectListTheme: SelectListTheme = {
-  selectedPrefix: (text) => fg(palette.accent)(text),
-  selectedText: (text) => chalk.bold(fg(palette.accent)(text)),
-  description: (text) => fg(palette.dim)(text),
-  scrollInfo: (text) => fg(palette.dim)(text),
-  noMatch: (text) => fg(palette.dim)(text),
+export const selectListTheme: SelectListTheme = {
+  selectedPrefix: tuiTheme.accent,
+  selectedText: tuiTheme.header,
+  description: tuiTheme.dim,
+  scrollInfo: tuiTheme.dim,
+  noMatch: tuiTheme.dim,
 };
-
-export const selectListTheme: SelectListTheme = baseSelectListTheme;
 
 export const filterableSelectListTheme = {
-  ...baseSelectListTheme,
-  filterLabel: (text: string) => fg(palette.dim)(text),
+  ...selectListTheme,
+  filterLabel: tuiTheme.dim,
 };
 
 export const settingsListTheme: SettingsListTheme = {
   label: (text, selected) =>
     selected ? chalk.bold(fg(palette.accent)(text)) : fg(palette.text)(text),
   value: (text, selected) => (selected ? fg(palette.accentSoft)(text) : fg(palette.dim)(text)),
-  description: (text) => fg(palette.systemText)(text),
+  description: tuiTheme.system,
   cursor: fg(palette.accent)("→ "),
-  hint: (text) => fg(palette.dim)(text),
+  hint: tuiTheme.dim,
 };
 
 export const editorTheme: EditorTheme = {
-  borderColor: (text) => fg(palette.border)(text),
+  borderColor: tuiTheme.border,
   selectList: selectListTheme,
 };
 
 export const searchableSelectListTheme: SearchableSelectListTheme = {
-  ...baseSelectListTheme,
-  searchPrompt: (text) => fg(palette.accentSoft)(text),
-  searchInput: (text) => fg(palette.text)(text),
-  matchHighlight: (text) => chalk.bold(fg(palette.accent)(text)),
+  ...selectListTheme,
+  searchPrompt: tuiTheme.accentSoft,
+  searchInput: tuiTheme.fg,
+  matchHighlight: tuiTheme.header,
 };

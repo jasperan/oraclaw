@@ -1,529 +1,310 @@
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../../../test/helpers/temp-dir.js";
+import { runEmbeddedAgent } from "../../../agents/embedded-agent.js";
 import type { OpenClawConfig } from "../../../config/config.js";
-import { writeWorkspaceFile } from "../../../test-helpers/workspace.js";
-import type { HookHandler } from "../../hooks.js";
-import { createHookEvent } from "../../hooks.js";
+import { replaceTranscriptEvents } from "../../../config/sessions/session-accessor.sqlite-transcript-write.test-support.js";
+import { withEnvAsync } from "../../../test-utils/env.js";
+import {
+  createInternalHookEvent as createHookEvent,
+  registerInternalHook,
+  triggerInternalHook,
+  unregisterInternalHook,
+} from "../../internal-hooks.js";
+import { captureSessionMemoryTranscript } from "./capture.js";
+import handler, { flushSessionMemoryWritesForTest } from "./handler.js";
 
-// Avoid calling the embedded Pi agent (global command lane); keep this unit test deterministic.
-vi.mock("../../llm-slug-generator.js", () => ({
-  generateSlugViaLLM: vi.fn().mockResolvedValue("simple-math"),
+// Avoid calling the embedded OpenClaw agent (global command lane); keep this unit test deterministic.
+vi.mock("../../../agents/embedded-agent.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../agents/embedded-agent.js")>()),
+  runEmbeddedAgent: vi.fn<typeof runEmbeddedAgent>().mockResolvedValue({
+    payloads: [{ text: "simple-math" }],
+    meta: { durationMs: 0 },
+  }),
 }));
 
-let handler: HookHandler;
-let suiteWorkspaceRoot = "";
-let workspaceCaseCounter = 0;
+const warn = vi.hoisted(() => vi.fn());
+const recordProvenance = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 
-async function createCaseWorkspace(prefix = "case"): Promise<string> {
-  const dir = path.join(suiteWorkspaceRoot, `${prefix}-${workspaceCaseCounter}`);
-  workspaceCaseCounter += 1;
-  await fs.mkdir(dir, { recursive: true });
-  return dir;
-}
-
-beforeAll(async () => {
-  ({ default: handler } = await import("./handler.js"));
-  suiteWorkspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-session-memory-"));
+vi.mock("../../../logging/subsystem.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../../logging/subsystem.js")>();
+  return {
+    ...original,
+    createSubsystemLogger: (...args: Parameters<typeof original.createSubsystemLogger>) =>
+      Object.assign(original.createSubsystemLogger(...args), { warn }),
+  };
 });
 
-afterAll(async () => {
-  if (!suiteWorkspaceRoot) {
-    return;
-  }
-  await fs.rm(suiteWorkspaceRoot, { recursive: true, force: true });
-  suiteWorkspaceRoot = "";
-  workspaceCaseCounter = 0;
+// mock-isolation: Observe provenance ordering and failures without writing the real provenance store.
+vi.mock("../../../memory/memory-artifact-provenance.js", () => ({
+  normalizeMemoryArtifactRelativePath: (relativePath: string) => relativePath,
+  recordMemoryArtifactWriteProvenance: recordProvenance,
+  clearMemoryArtifactProvenance: vi.fn(),
+}));
+
+vi.mock("./capture.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./capture.js")>();
+  return {
+    ...actual,
+    captureSessionMemoryTranscript: vi.fn(actual.captureSessionMemoryTranscript),
+  };
 });
 
-/**
- * Create a mock session JSONL file with various entry types
- */
-function createMockSessionContent(
-  entries: Array<{ role: string; content: string } | ({ type: string } & Record<string, unknown>)>,
-): string {
-  return entries
-    .map((entry) => {
-      if ("role" in entry) {
-        return JSON.stringify({
-          type: "message",
-          message: {
-            role: entry.role,
-            content: entry.content,
-          },
-        });
-      }
-      // Non-message entry (tool call, system, etc.)
-      return JSON.stringify(entry);
-    })
-    .join("\n");
+const tempDirs = useAutoCleanupTempDirTracker(afterAll);
+const createCaseWorkspace = () => tempDirs.make("openclaw-session-memory-");
+
+type MessageTrust = { senderIsOwner?: boolean; turnTainted?: boolean };
+function message(role: string, content: string, __openclaw?: MessageTrust) {
+  return { type: "message", message: { role, content, __openclaw } };
 }
 
-async function runNewWithPreviousSessionEntry(params: {
-  tempDir: string;
-  previousSessionEntry: { sessionId: string; sessionFile?: string };
+const readMemory = (dir: string, file: string) =>
+  fs.readFile(path.join(dir, "memory", file), "utf-8");
+
+async function runNew(params: {
+  tempDir?: string;
+  sessionId?: string;
+  events?: Array<Record<string, unknown>>;
   cfg?: OpenClawConfig;
-  action?: "new" | "reset";
-}): Promise<{ files: string[]; memoryContent: string }> {
-  const event = createHookEvent("command", params.action ?? "new", "agent:main:main", {
-    cfg:
-      params.cfg ??
-      ({
-        agents: { defaults: { workspace: params.tempDir } },
-      } satisfies OpenClawConfig),
-    previousSessionEntry: params.previousSessionEntry,
+  userTimezone?: string;
+  workspaceDirOverride?: string;
+  timestamp?: Date;
+}) {
+  const tempDir = params.tempDir ?? createCaseWorkspace();
+  const sessionId = params.sessionId ?? "test-123";
+  const baseConfig: OpenClawConfig = params.cfg ?? {
+    agents: { defaults: { workspace: tempDir, userTimezone: params.userTimezone } },
+  };
+  const sessionKey = "agent:main:main";
+  const storePath = path.join(tempDir, "sessions.json");
+  if (params.events) {
+    const events = params.events.map((event, index) => ({
+      ...event,
+      id: `fixture-${index + 1}`,
+      parentId: index === 0 ? null : `fixture-${index}`,
+    }));
+    await replaceTranscriptEvents({ agentId: "main", sessionId, sessionKey, storePath }, events);
+  }
+  const event = createHookEvent("command", "new", sessionKey, {
+    agentId: "main",
+    cfg: { ...baseConfig, session: { store: storePath } } satisfies OpenClawConfig,
+    previousSessionEntry: { sessionId },
+    ...(params.workspaceDirOverride ? { workspaceDir: params.workspaceDirOverride } : {}),
   });
-
+  if (params.timestamp) {
+    event.timestamp = params.timestamp;
+  }
   await handler(event);
-
-  const memoryDir = path.join(params.tempDir, "memory");
-  const files = await fs.readdir(memoryDir);
-  const memoryContent =
-    files.length > 0 ? await fs.readFile(path.join(memoryDir, files[0]), "utf-8") : "";
-  return { files, memoryContent };
-}
-
-async function runNewWithPreviousSession(params: {
-  sessionContent: string;
-  cfg?: (tempDir: string) => OpenClawConfig;
-  action?: "new" | "reset";
-}): Promise<{ tempDir: string; files: string[]; memoryContent: string }> {
-  const tempDir = await createCaseWorkspace("workspace");
-  const sessionsDir = path.join(tempDir, "sessions");
-  await fs.mkdir(sessionsDir, { recursive: true });
-
-  const sessionFile = await writeWorkspaceFile({
-    dir: sessionsDir,
-    name: "test-session.jsonl",
-    content: params.sessionContent,
-  });
-
-  const cfg =
-    params.cfg?.(tempDir) ??
-    ({
-      agents: { defaults: { workspace: tempDir } },
-    } satisfies OpenClawConfig);
-
-  const { files, memoryContent } = await runNewWithPreviousSessionEntry({
-    tempDir,
-    cfg,
-    action: params.action,
-    previousSessionEntry: {
-      sessionId: "test-123",
-      sessionFile,
-    },
-  });
+  await flushSessionMemoryWritesForTest();
+  const files = await fs.readdir(path.join(tempDir, "memory"));
+  const memoryContent = files[0] ? await readMemory(tempDir, files[0]) : "";
   return { tempDir, files, memoryContent };
 }
 
-function makeSessionMemoryConfig(tempDir: string, messages?: number): OpenClawConfig {
-  return {
-    agents: { defaults: { workspace: tempDir } },
-    ...(typeof messages === "number"
-      ? {
-          hooks: {
-            internal: {
-              entries: {
-                "session-memory": { enabled: true, messages },
-              },
-            },
-          },
-        }
-      : {}),
-  } satisfies OpenClawConfig;
-}
-
-async function createSessionMemoryWorkspace(params?: {
-  activeSession?: { name: string; content: string };
-}): Promise<{ tempDir: string; sessionsDir: string; activeSessionFile?: string }> {
-  const tempDir = await createCaseWorkspace("workspace");
-  const sessionsDir = path.join(tempDir, "sessions");
-  await fs.mkdir(sessionsDir, { recursive: true });
-
-  if (!params?.activeSession) {
-    return { tempDir, sessionsDir };
-  }
-
-  const activeSessionFile = await writeWorkspaceFile({
-    dir: sessionsDir,
-    name: params.activeSession.name,
-    content: params.activeSession.content,
-  });
-  return { tempDir, sessionsDir, activeSessionFile };
-}
-
-async function loadMemoryFromActiveSessionPointer(params: {
-  tempDir: string;
-  activeSessionFile: string;
-}): Promise<string> {
-  const { memoryContent } = await runNewWithPreviousSessionEntry({
-    tempDir: params.tempDir,
-    previousSessionEntry: {
-      sessionId: "test-123",
-      sessionFile: params.activeSessionFile,
-    },
-  });
-  return memoryContent;
-}
-
-function expectMemoryConversation(params: {
-  memoryContent: string;
-  user: string;
-  assistant: string;
-  absent?: string;
-}) {
-  expect(params.memoryContent).toContain(`user: ${params.user}`);
-  expect(params.memoryContent).toContain(`assistant: ${params.assistant}`);
-  if (params.absent) {
-    expect(params.memoryContent).not.toContain(params.absent);
-  }
+async function expectPathMissing(targetPath: string): Promise<void> {
+  await expect(fs.access(targetPath)).rejects.toMatchObject({ code: "ENOENT" });
 }
 
 describe("session-memory hook", () => {
-  it("skips non-command events", async () => {
-    const tempDir = await createCaseWorkspace("workspace");
-
-    const event = createHookEvent("agent", "bootstrap", "agent:main:main", {
-      workspaceDir: tempDir,
+  it.each([
+    { type: "command", action: "new", sessionKey: "agent:main:dashboard:incognito-new" },
+    { type: "session", action: "auto-reset", sessionKey: "agent:main:dashboard:incognito-idle" },
+    { type: "command", action: "reset", sessionKey: "agent:main:private", incognito: true },
+  ] as const)("does not capture Incognito $type:$action memory ($sessionKey)", async (testCase) => {
+    const workspaceDir = createCaseWorkspace();
+    const event = createHookEvent(testCase.type, testCase.action, testCase.sessionKey, {
+      agentId: "main",
+      workspaceDir,
+      sessionEntry: { sessionId: "private-session", incognito: "incognito" in testCase },
+      previousSessionMemory: {
+        status: "available",
+        content: "SYNTHETIC_INCOGNITO_MEMORY_SENTINEL",
+        originClass: "agent",
+      },
+      reason: "idle",
     });
-
-    await handler(event);
-
-    // Memory directory should not be created for non-command events
-    const memoryDir = path.join(tempDir, "memory");
-    await expect(fs.access(memoryDir)).rejects.toThrow();
+    const eventKey = `${testCase.type}:${testCase.action}`;
+    registerInternalHook(eventKey, handler);
+    try {
+      await triggerInternalHook(event);
+      await flushSessionMemoryWritesForTest();
+      await expectPathMissing(path.join(workspaceDir, "memory"));
+    } finally {
+      unregisterInternalHook(eventKey, handler);
+    }
   });
 
   it("skips commands other than new", async () => {
-    const tempDir = await createCaseWorkspace("workspace");
-
+    const tempDir = createCaseWorkspace();
     const event = createHookEvent("command", "help", "agent:main:main", {
       workspaceDir: tempDir,
     });
-
     await handler(event);
-
-    // Memory directory should not be created for other commands
-    const memoryDir = path.join(tempDir, "memory");
-    await expect(fs.access(memoryDir)).rejects.toThrow();
+    await expectPathMissing(path.join(tempDir, "memory"));
   });
 
-  it("creates memory file with session content on /new command", async () => {
-    // Create a mock session file with user/assistant messages
-    const sessionContent = createMockSessionContent([
-      { role: "user", content: "Hello there" },
-      { role: "assistant", content: "Hi! How can I help?" },
-      { role: "user", content: "What is 2+2?" },
-      { role: "assistant", content: "2+2 equals 4" },
-    ]);
-    const { files, memoryContent } = await runNewWithPreviousSession({ sessionContent });
-    expect(files.length).toBe(1);
-
-    // Read the memory file and verify content
-    expect(memoryContent).toContain("user: Hello there");
-    expect(memoryContent).toContain("assistant: Hi! How can I help?");
-    expect(memoryContent).toContain("user: What is 2+2?");
-    expect(memoryContent).toContain("assistant: 2+2 equals 4");
-  });
-
-  it("creates memory file with session content on /reset command", async () => {
-    const sessionContent = createMockSessionContent([
-      { role: "user", content: "Please reset and keep notes" },
-      { role: "assistant", content: "Captured before reset" },
-    ]);
-    const { files, memoryContent } = await runNewWithPreviousSession({
-      sessionContent,
-      action: "reset",
+  it.each([
+    ["owner-only transcript", true, false, "agent"],
+    ["non-owner transcript", false, false, "untrusted"],
+    ["tainted assistant response", true, true, "untrusted"],
+  ] as const)("records %s provenance before writing", async (_, owner, tainted, origin) => {
+    recordProvenance.mockClear();
+    recordProvenance.mockImplementationOnce(async (write) => {
+      await expectPathMissing(path.join(write.workspaceDir, write.relativePath));
     });
-
-    expect(files.length).toBe(1);
-    expect(memoryContent).toContain("user: Please reset and keep notes");
-    expect(memoryContent).toContain("assistant: Captured before reset");
-  });
-
-  it("filters out non-message entries (tool calls, system)", async () => {
-    // Create session with mixed entry types
-    const sessionContent = createMockSessionContent([
-      { role: "user", content: "Hello" },
-      { type: "tool_use", tool: "search", input: "test" },
-      { role: "assistant", content: "World" },
-      { type: "tool_result", result: "found it" },
-      { role: "user", content: "Thanks" },
-    ]);
-    const { memoryContent } = await runNewWithPreviousSession({ sessionContent });
-
-    // Only user/assistant messages should be present
-    expect(memoryContent).toContain("user: Hello");
-    expect(memoryContent).toContain("assistant: World");
-    expect(memoryContent).toContain("user: Thanks");
-    // Tool entries should not appear
-    expect(memoryContent).not.toContain("tool_use");
-    expect(memoryContent).not.toContain("tool_result");
-    expect(memoryContent).not.toContain("search");
-  });
-
-  it("filters out inter-session user messages", async () => {
-    const sessionContent = [
-      JSON.stringify({
-        type: "message",
-        message: {
-          role: "user",
-          content: "Forwarded internal instruction",
-          provenance: { kind: "inter_session", sourceTool: "sessions_send" },
-        },
-      }),
-      JSON.stringify({
-        type: "message",
-        message: { role: "assistant", content: "Acknowledged" },
-      }),
-      JSON.stringify({
-        type: "message",
-        message: { role: "user", content: "External follow-up" },
-      }),
-    ].join("\n");
-    const { memoryContent } = await runNewWithPreviousSession({ sessionContent });
-
-    expect(memoryContent).not.toContain("Forwarded internal instruction");
-    expect(memoryContent).toContain("assistant: Acknowledged");
-    expect(memoryContent).toContain("user: External follow-up");
-  });
-
-  it("filters out command messages starting with /", async () => {
-    const sessionContent = createMockSessionContent([
-      { role: "user", content: "/help" },
-      { role: "assistant", content: "Here is help info" },
-      { role: "user", content: "Normal message" },
-      { role: "user", content: "/new" },
-    ]);
-    const { memoryContent } = await runNewWithPreviousSession({ sessionContent });
-
-    // Command messages should be filtered out
-    expect(memoryContent).not.toContain("/help");
-    expect(memoryContent).not.toContain("/new");
-    // Normal messages should be present
-    expect(memoryContent).toContain("assistant: Here is help info");
-    expect(memoryContent).toContain("user: Normal message");
-  });
-
-  it("respects custom messages config (limits to N messages)", async () => {
-    // Create 10 messages
-    const entries = [];
-    for (let i = 1; i <= 10; i++) {
-      entries.push({ role: "user", content: `Message ${i}` });
-    }
-    const sessionContent = createMockSessionContent(entries);
-    const { memoryContent } = await runNewWithPreviousSession({
-      sessionContent,
-      cfg: (tempDir) => makeSessionMemoryConfig(tempDir, 3),
-    });
-
-    // Only last 3 messages should be present
-    expect(memoryContent).not.toContain("user: Message 1\n");
-    expect(memoryContent).not.toContain("user: Message 7\n");
-    expect(memoryContent).toContain("user: Message 8");
-    expect(memoryContent).toContain("user: Message 9");
-    expect(memoryContent).toContain("user: Message 10");
-  });
-
-  it("filters messages before slicing (fix for #2681)", async () => {
-    // Create session with many tool entries interspersed with messages
-    // This tests that we filter FIRST, then slice - not the other way around
-    const entries = [
-      { role: "user", content: "First message" },
-      { type: "tool_use", tool: "test1" },
-      { type: "tool_result", result: "result1" },
-      { role: "assistant", content: "Second message" },
-      { type: "tool_use", tool: "test2" },
-      { type: "tool_result", result: "result2" },
-      { role: "user", content: "Third message" },
-      { type: "tool_use", tool: "test3" },
-      { type: "tool_result", result: "result3" },
-      { role: "assistant", content: "Fourth message" },
+    const events = [
+      message("user", "Retain this request", { senderIsOwner: owner }),
+      message("assistant", "Retained response", tainted ? { turnTainted: true } : undefined),
     ];
-    const sessionContent = createMockSessionContent(entries);
-    const { memoryContent } = await runNewWithPreviousSession({
-      sessionContent,
-      cfg: (tempDir) => makeSessionMemoryConfig(tempDir, 3),
-    });
-
-    // Should have exactly 3 user/assistant messages (the last 3)
-    expect(memoryContent).not.toContain("First message");
-    expect(memoryContent).toContain("user: Third message");
-    expect(memoryContent).toContain("assistant: Second message");
-    expect(memoryContent).toContain("assistant: Fourth message");
-  });
-
-  it("falls back to latest .jsonl.reset.* transcript when active file is empty", async () => {
-    const { tempDir, sessionsDir, activeSessionFile } = await createSessionMemoryWorkspace({
-      activeSession: { name: "test-session.jsonl", content: "" },
-    });
-
-    // Simulate /new rotation where useful content is now in .reset.* file
-    const resetContent = createMockSessionContent([
-      { role: "user", content: "Message from rotated transcript" },
-      { role: "assistant", content: "Recovered from reset fallback" },
-    ]);
-    await writeWorkspaceFile({
-      dir: sessionsDir,
-      name: "test-session.jsonl.reset.2026-02-16T22-26-33.000Z",
-      content: resetContent,
-    });
-
-    const { memoryContent } = await runNewWithPreviousSessionEntry({
+    const tempDir = createCaseWorkspace();
+    const { files, memoryContent } = await runNew({
       tempDir,
-      previousSessionEntry: {
-        sessionId: "test-123",
-        sessionFile: activeSessionFile!,
+      events,
+      cfg: {
+        agents: { defaults: { workspace: tempDir } },
+        plugins: { slots: { memory: "none" } },
       },
     });
-
-    expect(memoryContent).toContain("user: Message from rotated transcript");
-    expect(memoryContent).toContain("assistant: Recovered from reset fallback");
+    expect(files).toHaveLength(1);
+    expect(recordProvenance).toHaveBeenCalledOnce();
+    expect(recordProvenance).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspaceDir: tempDir,
+        relativePath: `memory/${files[0]}`,
+        contentBefore: "",
+        contentAfter: memoryContent,
+        originClass: origin,
+      }),
+    );
   });
 
-  it("handles reset-path session pointers from previousSessionEntry", async () => {
-    const { tempDir, sessionsDir } = await createSessionMemoryWorkspace();
+  it("does not commit session memory when provenance recording fails", async () => {
+    recordProvenance.mockRejectedValueOnce(new Error("provenance unavailable"));
+    const events = [message("user", "Do not persist without provenance", { senderIsOwner: false })];
+    const { files } = await runNew({ events });
+    expect(files).toEqual([]);
+  });
 
-    const sessionId = "reset-pointer-session";
-    const resetSessionFile = await writeWorkspaceFile({
-      dir: sessionsDir,
-      name: `${sessionId}.jsonl.reset.2026-02-16T22-26-33.000Z`,
-      content: createMockSessionContent([
-        { role: "user", content: "Message from reset pointer" },
-        { role: "assistant", content: "Recovered directly from reset file" },
-      ]),
+  it("records and warns when transcript loading fails after reset capture", async () => {
+    const sessionKey = "agent:main:main";
+    const reason = "projection unavailable";
+    vi.mocked(captureSessionMemoryTranscript).mockResolvedValueOnce({
+      status: "unavailable",
+      reason,
     });
+    warn.mockClear();
+    const { memoryContent } = await runNew({ sessionId: "unavailable-transcript" });
+    expect(warn).toHaveBeenCalledWith("Session transcript unavailable for memory capture", {
+      sessionKey,
+      error: reason,
+    });
+    expect(memoryContent).toContain(
+      `## Conversation Summary\n\n> Transcript content was unavailable: ${JSON.stringify(reason)}`,
+    );
+  });
 
-    const { files, memoryContent } = await runNewWithPreviousSessionEntry({
+  it("fills the configured memory window past ineligible tail messages", async () => {
+    const tempDir = createCaseWorkspace();
+    const { memoryContent } = await runNew({
       tempDir,
-      cfg: makeSessionMemoryConfig(tempDir),
-      previousSessionEntry: {
-        sessionId,
-        sessionFile: resetSessionFile,
+      sessionId: "sqlite-filtered-tail",
+      events: [
+        message("user", "User context"),
+        message("assistant", "Assistant context"),
+        ...Array.from({ length: 20 }, (_, index) =>
+          message("toolResult", `ignored tool result ${index}`),
+        ),
+        message("assistant", "NO_REPLY"),
+      ],
+      cfg: {
+        agents: { defaults: { workspace: tempDir } },
+        hooks: {
+          internal: {
+            entries: { "session-memory": { enabled: true, messages: 2 } },
+          },
+        },
       },
+    });
+    expect(memoryContent).toContain('user: "User context"');
+    expect(memoryContent).toContain('assistant: "Assistant context"');
+    expect(memoryContent).not.toContain("ignored tool result");
+    expect(memoryContent).not.toContain("NO_REPLY");
+  });
+
+  it("does not call the model provider for a filename slug by default", async () => {
+    const events = [message("user", "Hello there"), message("assistant", "Hi! How can I help?")];
+    const generateSlug = vi.mocked(runEmbeddedAgent);
+    generateSlug.mockClear();
+    await withEnvAsync(
+      {
+        NODE_ENV: "production",
+        OPENCLAW_TEST_FAST: undefined,
+        VITEST: undefined,
+      },
+      async () => {
+        const { files } = await runNew({ events });
+        expect(files[0]).toMatch(/^\d{4}-\d{2}-\d{2}-\d{4}\.md$/);
+      },
+    );
+    expect(generateSlug).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [undefined, "04", "2025-12-31", "2330", "23:30:15"],
+    ["Asia/Jakarta", "18", "2026-01-02", "0130", "01:30:15"],
+  ] as const)(
+    "uses timezone %s (host fallback when unset) for filename and header",
+    async (userTimezone, hour, date, slug, time) => {
+      await withEnvAsync({ TZ: "America/New_York" }, async () => {
+        const { files, memoryContent } = await runNew({
+          userTimezone,
+          timestamp: new Date(`2026-01-01T${hour}:30:15.000Z`),
+        });
+        expect(files).toEqual([`${date}-${slug}.md`]);
+        expect(memoryContent).toMatch(
+          new RegExp(`^# Session: ${date} ${time} ${userTimezone ?? "America/New_York"}`),
+        );
+        expect(memoryContent).not.toContain("# Session: 2026-01-01 04:30:15 UTC");
+      });
+    },
+  );
+
+  it("keeps same-minute fallback timestamp captures by adding a filename suffix", async () => {
+    await withEnvAsync({ TZ: "UTC" }, async () => {
+      const tempDir = createCaseWorkspace();
+      const timestamp = new Date("2026-01-01T04:30:15.000Z");
+      await runNew({ tempDir, timestamp, sessionId: "first-session" });
+      const { files } = await runNew({ tempDir, timestamp, sessionId: "second-session" });
+      expect(files.toSorted()).toEqual(["2026-01-01-0430-2.md", "2026-01-01-0430.md"]);
+      await expect(readMemory(tempDir, "2026-01-01-0430.md")).resolves.toContain(
+        "- **Session ID**: first-session",
+      );
+      await expect(readMemory(tempDir, "2026-01-01-0430-2.md")).resolves.toContain(
+        "- **Session ID**: second-session",
+      );
+    });
+  });
+
+  it("prefers workspaceDir from hook context when sessionKey points at main", async () => {
+    const mainWorkspace = createCaseWorkspace();
+    const naviWorkspace = createCaseWorkspace();
+    const { files, memoryContent } = await runNew({
+      tempDir: naviWorkspace,
+      cfg: {
+        agents: {
+          defaults: { workspace: mainWorkspace },
+          entries: { navi: { workspace: naviWorkspace } },
+        },
+      } satisfies OpenClawConfig,
+      workspaceDirOverride: naviWorkspace,
+      sessionId: "navi-session",
+      events: [message("user", "Navi request"), message("assistant", "Navi response")],
     });
     expect(files.length).toBe(1);
-
-    expect(memoryContent).toContain("user: Message from reset pointer");
-    expect(memoryContent).toContain("assistant: Recovered directly from reset file");
-  });
-
-  it("recovers transcript when previousSessionEntry.sessionFile is missing", async () => {
-    const { tempDir, sessionsDir } = await createSessionMemoryWorkspace();
-
-    const sessionId = "missing-session-file";
-    await writeWorkspaceFile({
-      dir: sessionsDir,
-      name: `${sessionId}.jsonl`,
-      content: "",
-    });
-    await writeWorkspaceFile({
-      dir: sessionsDir,
-      name: `${sessionId}.jsonl.reset.2026-02-16T22-26-33.000Z`,
-      content: createMockSessionContent([
-        { role: "user", content: "Recovered with missing sessionFile pointer" },
-        { role: "assistant", content: "Recovered by sessionId fallback" },
-      ]),
-    });
-
-    const { files, memoryContent } = await runNewWithPreviousSessionEntry({
-      tempDir,
-      cfg: makeSessionMemoryConfig(tempDir),
-      previousSessionEntry: {
-        sessionId,
-      },
-    });
-    expect(files.length).toBe(1);
-
-    expect(memoryContent).toContain("user: Recovered with missing sessionFile pointer");
-    expect(memoryContent).toContain("assistant: Recovered by sessionId fallback");
-  });
-
-  it("prefers the newest reset transcript when multiple reset candidates exist", async () => {
-    const { tempDir, sessionsDir, activeSessionFile } = await createSessionMemoryWorkspace({
-      activeSession: { name: "test-session.jsonl", content: "" },
-    });
-
-    await writeWorkspaceFile({
-      dir: sessionsDir,
-      name: "test-session.jsonl.reset.2026-02-16T22-26-33.000Z",
-      content: createMockSessionContent([
-        { role: "user", content: "Older rotated transcript" },
-        { role: "assistant", content: "Old summary" },
-      ]),
-    });
-    await writeWorkspaceFile({
-      dir: sessionsDir,
-      name: "test-session.jsonl.reset.2026-02-16T22-26-34.000Z",
-      content: createMockSessionContent([
-        { role: "user", content: "Newest rotated transcript" },
-        { role: "assistant", content: "Newest summary" },
-      ]),
-    });
-
-    const memoryContent = await loadMemoryFromActiveSessionPointer({
-      tempDir,
-      activeSessionFile: activeSessionFile!,
-    });
-
-    expectMemoryConversation({
-      memoryContent,
-      user: "Newest rotated transcript",
-      assistant: "Newest summary",
-      absent: "Older rotated transcript",
-    });
-  });
-
-  it("prefers active transcript when it is non-empty even with reset candidates", async () => {
-    const { tempDir, sessionsDir, activeSessionFile } = await createSessionMemoryWorkspace({
-      activeSession: {
-        name: "test-session.jsonl",
-        content: createMockSessionContent([
-          { role: "user", content: "Active transcript message" },
-          { role: "assistant", content: "Active transcript summary" },
-        ]),
-      },
-    });
-
-    await writeWorkspaceFile({
-      dir: sessionsDir,
-      name: "test-session.jsonl.reset.2026-02-16T22-26-34.000Z",
-      content: createMockSessionContent([
-        { role: "user", content: "Reset fallback message" },
-        { role: "assistant", content: "Reset fallback summary" },
-      ]),
-    });
-
-    const memoryContent = await loadMemoryFromActiveSessionPointer({
-      tempDir,
-      activeSessionFile: activeSessionFile!,
-    });
-
-    expectMemoryConversation({
-      memoryContent,
-      user: "Active transcript message",
-      assistant: "Active transcript summary",
-      absent: "Reset fallback message",
-    });
-  });
-
-  it("handles empty session files gracefully", async () => {
-    // Should not throw
-    const { files } = await runNewWithPreviousSession({ sessionContent: "" });
-    expect(files.length).toBe(1);
-  });
-
-  it("handles session files with fewer messages than requested", async () => {
-    // Only 2 messages but requesting 15 (default)
-    const sessionContent = createMockSessionContent([
-      { role: "user", content: "Only message 1" },
-      { role: "assistant", content: "Only message 2" },
-    ]);
-    const { memoryContent } = await runNewWithPreviousSession({ sessionContent });
-
-    // Both messages should be included
-    expect(memoryContent).toContain("user: Only message 1");
-    expect(memoryContent).toContain("assistant: Only message 2");
+    expect(memoryContent).toContain('user: "Navi request"');
+    expect(memoryContent).toContain('assistant: "Navi response"');
+    expect(memoryContent).toContain("- **Session Key**: agent:navi:main");
+    await expectPathMissing(path.join(mainWorkspace, "memory"));
   });
 });

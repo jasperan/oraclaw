@@ -1,0 +1,176 @@
+import type { CodexAppServerClient } from "./client.js";
+import type { CodexAppServerConnectionClass } from "./config-contracts.js";
+import { normalizeCodexDynamicToolName } from "./dynamic-tool-profile.js";
+import {
+  DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS,
+  listAllCodexAppServerModels,
+  type CodexAppServerModel,
+} from "./models.js";
+import type { CodexAppServerScopedRequest } from "./request.js";
+import type { CodexAppServerThreadBinding } from "./session-binding.js";
+import type {
+  CodexPluginThreadConfigProvider,
+  CodexStartOrResumeThreadParams,
+} from "./thread-lifecycle-types.js";
+
+export function shouldRotateCodexAppServerBindingForRuntime(params: {
+  connectionClass: CodexAppServerConnectionClass;
+  current?: string;
+  binding?: string;
+}): boolean {
+  if (!params.current || params.binding === params.current) {
+    return false;
+  }
+  return params.connectionClass === "remote" || Boolean(params.binding);
+}
+
+type CodexMultiAgentVersions = ReadonlyMap<
+  string,
+  NonNullable<CodexAppServerModel["multiAgentVersion"]>
+>;
+
+const multiAgentVersionSnapshots = new WeakMap<
+  CodexAppServerClient,
+  Promise<CodexMultiAgentVersions>
+>();
+
+async function readCodexMultiAgentVersions(
+  client: CodexAppServerClient,
+  signal: AbortSignal | undefined,
+): Promise<CodexMultiAgentVersions> {
+  const cached = multiAgentVersionSnapshots.get(client);
+  if (cached) {
+    return await cached.catch(() => new Map());
+  }
+  const versions = listAllCodexAppServerModels({
+    includeHidden: true,
+    request: <T>({ method, requestParams }: Parameters<CodexAppServerScopedRequest>[0]) =>
+      client.request<T>(method, requestParams, {
+        signal,
+        timeoutMs: DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS,
+      }),
+  }).then(
+    ({ models }) =>
+      new Map(
+        models.flatMap((model) =>
+          model.multiAgentVersion
+            ? [
+                [model.id.toLowerCase(), model.multiAgentVersion] as const,
+                [model.model.toLowerCase(), model.multiAgentVersion] as const,
+              ]
+            : [],
+        ),
+      ),
+  );
+  multiAgentVersionSnapshots.set(client, versions);
+  try {
+    return await versions;
+  } catch {
+    if (multiAgentVersionSnapshots.get(client) === versions) {
+      multiAgentVersionSnapshots.delete(client);
+    }
+    signal?.throwIfAborted();
+    return new Map();
+  }
+}
+
+function resolveCodexMultiAgentVersion(versions: CodexMultiAgentVersions, modelRef: string) {
+  let modelId = modelRef.trim().toLowerCase();
+  const slashIndex = modelId.indexOf("/");
+  if (slashIndex > 0) {
+    const provider = modelId.slice(0, slashIndex);
+    if (provider !== "openai" && provider !== "codex") {
+      return undefined;
+    }
+    modelId = modelId.slice(slashIndex + 1);
+  }
+  return versions.get(modelId);
+}
+
+export async function shouldRotateCodexMultiAgentBinding(params: {
+  client: CodexAppServerClient;
+  signal: AbortSignal | undefined;
+  binding: CodexAppServerThreadBinding;
+  requestedModel: string;
+}): Promise<boolean> {
+  const bindingModel = params.binding.model;
+  if (
+    !bindingModel ||
+    bindingModel === params.requestedModel ||
+    params.binding.connectionScope === "supervision"
+  ) {
+    return false;
+  }
+  const versions = await readCodexMultiAgentVersions(params.client, params.signal);
+  const bindingVersion = resolveCodexMultiAgentVersion(versions, bindingModel);
+  const requestedVersion = resolveCodexMultiAgentVersion(versions, params.requestedModel);
+  return Boolean(bindingVersion && requestedVersion && bindingVersion !== requestedVersion);
+}
+
+export function isTransientWebSearchRestriction(
+  params: Pick<
+    CodexStartOrResumeThreadParams,
+    "params" | "nativeProviderWebSearchSupport" | "persistentWebSearchAllowed" | "webSearchAllowed"
+  >,
+): boolean {
+  if (params.nativeProviderWebSearchSupport === "unknown") {
+    return true;
+  }
+  if (params.params.config?.tools?.web?.search?.enabled === false) {
+    return false;
+  }
+  if (params.params.disableTools === true) {
+    return true;
+  }
+  if (params.webSearchAllowed !== false) {
+    return false;
+  }
+  if (params.persistentWebSearchAllowed !== undefined) {
+    return params.persistentWebSearchAllowed;
+  }
+  if (params.params.toolsAllow === undefined) {
+    return false;
+  }
+  return !params.params.toolsAllow.some((name) => {
+    const normalized = normalizeCodexDynamicToolName(name);
+    return normalized === "*" || normalized === "web_search";
+  });
+}
+export function shouldRecheckRecoverablePluginBinding(params: {
+  binding: CodexAppServerThreadBinding;
+  pluginThreadConfig?: CodexPluginThreadConfigProvider;
+}): boolean {
+  if (!params.pluginThreadConfig?.enabled) {
+    return false;
+  }
+  if (
+    !params.binding.pluginAppsFingerprint ||
+    !params.binding.pluginAppsInputFingerprint ||
+    params.binding.pluginAppsInputFingerprint !== params.pluginThreadConfig.inputFingerprint
+  ) {
+    return false;
+  }
+  const policyContext = params.binding.pluginAppPolicyContext;
+  if (!policyContext) {
+    return false;
+  }
+  const enabledPluginConfigKeys = params.pluginThreadConfig.enabledPluginConfigKeys ?? [];
+  const recoverablePluginConfigKeys =
+    params.pluginThreadConfig.recoverablePluginConfigKeys ?? enabledPluginConfigKeys;
+  const recoverablePluginConfigKeySet = new Set(recoverablePluginConfigKeys);
+  const bindingContainsSettledPlugin = enabledPluginConfigKeys.some(
+    (configKey) =>
+      !recoverablePluginConfigKeySet.has(configKey) &&
+      ((policyContext.pluginAppIds[configKey]?.length ?? 0) > 0 ||
+        Object.values(policyContext.apps).some(
+          (app) => app.source !== "account" && app.configKey === configKey,
+        )),
+  );
+  const accountAppRecoveryEnabled =
+    params.pluginThreadConfig.accountAppRecoveryEnabled ?? enabledPluginConfigKeys.length === 0;
+  return (
+    bindingContainsSettledPlugin ||
+    (accountAppRecoveryEnabled && Object.keys(policyContext.apps).length === 0) ||
+    recoverablePluginConfigKeys.length > 0
+  );
+}

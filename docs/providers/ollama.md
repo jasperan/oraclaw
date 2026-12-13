@@ -1,282 +1,161 @@
 ---
-summary: "Run OpenClaw with Ollama (local LLM runtime)"
+summary: "Run OpenClaw with Ollama (cloud and local models)"
 read_when:
-  - You want to run OpenClaw with local models via Ollama
+  - You want to run OpenClaw with cloud or local models via Ollama
   - You need Ollama setup and configuration guidance
+  - You want Ollama vision models for image understanding
 title: "Ollama"
 ---
 
-# Ollama
+OpenClaw talks to Ollama's native API (`/api/chat`), not the OpenAI-compatible
+`/v1` endpoint. Three setups are supported:
 
-Ollama is a local LLM runtime that makes it easy to run open-source models on your machine. OpenClaw integrates with Ollama's native API (`/api/chat`), supporting streaming and tool calling, and can **auto-discover tool-capable models** when you opt in with `OLLAMA_API_KEY` (or an auth profile) and do not define an explicit `models.providers.ollama` entry.
+| Setup         | What it uses                                                                     |
+| ------------- | -------------------------------------------------------------------------------- |
+| Cloud + Local | A reachable Ollama host, serving local models and (if signed in) `:cloud` models |
+| Local only    | A reachable Ollama host, local models only                                       |
+| Ollama Cloud  | `https://ollama.com` directly through the `ollama-cloud` provider, no daemon     |
 
-<Warning>
-**Remote Ollama users**: Do not use the `/v1` OpenAI-compatible URL (`http://host:11434/v1`) with OpenClaw. This breaks tool calling and models may output raw tool JSON as plain text. Use the native Ollama API URL instead: `baseUrl: "http://host:11434"` (no `/v1`).
-</Warning>
-
-## Quick start
-
-1. Install Ollama: [https://ollama.ai](https://ollama.ai)
-
-2. Pull a model:
-
-```bash
-ollama pull gpt-oss:20b
-# or
-ollama pull llama3.3
-# or
-ollama pull qwen2.5-coder:32b
-# or
-ollama pull deepseek-r1:32b
-```
-
-3. Enable Ollama for OpenClaw (any value works; Ollama doesn't require a real key):
-
-```bash
-# Set environment variable
-export OLLAMA_API_KEY="ollama-local"
-
-# Or configure in your config file
-openclaw config set models.providers.ollama.apiKey "ollama-local"
-```
-
-4. Use Ollama models:
-
-```json5
-{
-  agents: {
-    defaults: {
-      model: { primary: "ollama/gpt-oss:20b" },
-    },
-  },
-}
-```
-
-## Model discovery (implicit provider)
-
-When you set `OLLAMA_API_KEY` (or an auth profile) and **do not** define `models.providers.ollama`, OpenClaw discovers models from the local Ollama instance at `http://127.0.0.1:11434`:
-
-- Queries `/api/tags` and `/api/show`
-- Keeps only models that report `tools` capability
-- Marks `reasoning` when the model reports `thinking`
-- Reads `contextWindow` from `model_info["<arch>.context_length"]` when available
-- Sets `maxTokens` to 10× the context window
-- Sets all costs to `0`
-
-This avoids manual model entries while keeping the catalog aligned with Ollama's capabilities.
-
-To see what models are available:
-
-```bash
-ollama list
-openclaw models list
-```
-
-To add a new model, simply pull it with Ollama:
-
-```bash
-ollama pull mistral
-```
-
-The new model will be automatically discovered and available to use.
-
-If you set `models.providers.ollama` explicitly, auto-discovery is skipped and you must define models manually (see below).
-
-## Configuration
-
-### Basic setup (implicit discovery)
-
-The simplest way to enable Ollama is via environment variable:
-
-```bash
-export OLLAMA_API_KEY="ollama-local"
-```
-
-### Explicit setup (manual models)
-
-Use explicit config when:
-
-- Ollama runs on another host/port.
-- You want to force specific context windows or model lists.
-- You want to include models that do not report tool support.
-
-```json5
-{
-  models: {
-    providers: {
-      ollama: {
-        baseUrl: "http://ollama-host:11434",
-        apiKey: "ollama-local",
-        api: "ollama",
-        models: [
-          {
-            id: "gpt-oss:20b",
-            name: "GPT-OSS 20B",
-            reasoning: false,
-            input: ["text"],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow: 8192,
-            maxTokens: 8192 * 10
-          }
-        ]
-      }
-    }
-  }
-}
-```
-
-If `OLLAMA_API_KEY` is set, you can omit `apiKey` in the provider entry and OpenClaw will fill it for availability checks.
-
-### Custom base URL (explicit config)
-
-If Ollama is running on a different host or port (explicit config disables auto-discovery, so define models manually):
-
-```json5
-{
-  models: {
-    providers: {
-      ollama: {
-        apiKey: "ollama-local",
-        baseUrl: "http://ollama-host:11434", // No /v1 - use native Ollama API URL
-        api: "ollama", // Set explicitly to guarantee native tool-calling behavior
-      },
-    },
-  },
-}
-```
+Hosted-only access is its own **Ollama Cloud** setup choice; see
+[Ollama Cloud](/providers/ollama-cloud). Its `ollama-cloud/<model>` refs keep
+cloud routing separate from the local `ollama` provider.
 
 <Warning>
-Do not add `/v1` to the URL. The `/v1` path uses OpenAI-compatible mode, where tool calling is not reliable. Use the base Ollama URL without a path suffix.
+Do not use the `/v1` OpenAI-compatible URL (`http://host:11434/v1`). It breaks tool calling and models can emit raw tool-call JSON as plain text. Use the native URL: `baseUrl: "http://host:11434"` (no `/v1`).
 </Warning>
 
-### Model selection
+In `openclaw.json`, use `baseUrl` for `models.providers.ollama`. The `baseURL`
+spelling is rejected by config validation.
 
-Once configured, all your Ollama models are available:
+This page is an index. Ollama is documented on nine pages, one per reader
+job. Open the page that matches your task.
 
-```json5
-{
-  agents: {
-    defaults: {
-      model: {
-        primary: "ollama/gpt-oss:20b",
-        fallbacks: ["ollama/llama3.3", "ollama/qwen2.5-coder:32b"],
-      },
-    },
-  },
-}
-```
+| Page                                                                  | Read it when                                                                                                                |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| [Ollama setup](/providers/ollama/setup)                               | You are connecting an account: auth rules per host type, onboarding and manual setup, and the hybrid cloud-plus-local flow. |
+| [Ollama model discovery](/providers/ollama/model-discovery)           | You want to know how models are found: the implicit-discovery table, capability detection, and smoke-test checks.           |
+| [Ollama node-local inference](/providers/ollama/node-local-inference) | You are running models on a paired node: setup steps, model filtering, and direct verification commands.                    |
+| [Ollama vision and image description](/providers/ollama/vision)       | You are describing or understanding images through a local or hosted Ollama vision model.                                   |
+| [Ollama configuration](/providers/ollama/configuration)               | You are writing the provider entry: implicit discovery, an explicit model list, or a custom base URL.                       |
+| [Ollama config recipes](/providers/ollama/recipes)                    | You want a working config to copy: per-scenario recipes, model selection, and quick verification.                           |
+| [Ollama Web Search](/providers/ollama/web-search)                     | You are using Ollama as the `web_search` provider: host, auth, and requirement rules.                                       |
+| [Ollama advanced configuration](/providers/ollama/advanced)           | You are tuning behavior: context windows, thinking control, reasoning, costs, embeddings, and streaming.                    |
+| [Ollama troubleshooting](/providers/ollama/troubleshooting)           | Something is broken: detection, connection, tool-JSON, garbled output, timeouts, and WSL2 crash loops.                      |
 
-## Advanced
+## Pull a model from the Control UI
 
-### Reasoning models
+**Settings > Models** has a **Pull a model** section that asks your Ollama server (or llmman) to download a model onto that server. Pick **Ollama**, type a model such as `gemma4:e4b`, and press **Pull**. The configured provider is preselected (llmman when both or neither are configured), and nothing downloads until you press the button. It follows `models.providers.ollama.baseUrl` when set, shows live progress with Cancel, and ends with a success, failure or cancelled message. With Ollama, Cancel, closing the browser and losing the Gateway connection all stop the download with the request. llmman differs: its button is **Stop watching**, and its server may keep downloading. See [Pull a model from the Control UI](/providers/llmman#pull-a-model-from-the-control-ui) for the full behavior.
 
-OpenClaw marks models as reasoning-capable when Ollama reports `thinking` in `/api/show`:
+## Where each section moved
 
-```bash
-ollama pull deepseek-r1:32b
-```
+Every anchor the single-page version published still resolves here, so an
+existing link such as `/providers/ollama#node-local-inference` keeps working.
+Each entry points at the page that now holds the content.
 
-### Model Costs
+**[Ollama setup](/providers/ollama/setup)**
 
-Ollama is free and runs locally, so all model costs are set to $0.
+- <a id="auth-rules" />[Auth rules](/providers/ollama/setup#auth-rules)
+- <a id="getting-started" />[Getting started](/providers/ollama/setup#getting-started)
+- <a id="cloud-models-through-a-local-host" />[Cloud models through a local host](/providers/ollama/setup#cloud-models-through-a-local-host)
+- <a id="local-and-lan-hosts" />[Local and LAN hosts](/providers/ollama/setup#local-and-lan-hosts)
+- <a id="remote-and-ollama-cloud-hosts" />[Remote and Ollama Cloud hosts](/providers/ollama/setup#remote-and-ollama-cloud-hosts)
+- <a id="custom-provider-ids" />[Custom provider ids](/providers/ollama/setup#custom-provider-ids)
+- <a id="auth-profiles" />[Auth profiles](/providers/ollama/setup#auth-profiles)
+- <a id="memory-embedding-scope" />[Memory embedding scope](/providers/ollama/setup#memory-embedding-scope)
+- <a id="onboarding-recommended" />[Onboarding (recommended)](/providers/ollama/setup#onboarding-recommended)
+- <a id="run-onboarding" />[Run onboarding](/providers/ollama/setup#run-onboarding)
+- <a id="select-a-model" />[Select a model](/providers/ollama/setup#select-a-model)
+- <a id="verify" />[Verify](/providers/ollama/setup#verify)
+- <a id="manual-setup" />[Manual setup](/providers/ollama/setup#manual-setup)
+- <a id="install-and-start-ollama" />[Install and start Ollama](/providers/ollama/setup#install-and-start-ollama)
+- <a id="set-a-credential" />[Set a credential](/providers/ollama/setup#set-a-credential)
+- <a id="select-the-model" />[Select the model](/providers/ollama/setup#select-the-model)
 
-### Streaming Configuration
+**[Ollama model discovery](/providers/ollama/model-discovery)**
 
-OpenClaw's Ollama integration uses the **native Ollama API** (`/api/chat`) by default, which fully supports streaming and tool calling simultaneously. No special configuration is needed.
+- <a id="model-discovery-(implicit-provider)" /><a id="model-discovery-implicit-provider" />[Model discovery (implicit provider)](/providers/ollama/model-discovery#model-discovery-implicit-provider)
+- <a id="smoke-tests" />[Smoke tests](/providers/ollama/model-discovery#smoke-tests)
 
-#### Legacy OpenAI-Compatible Mode
+**[Ollama node-local inference](/providers/ollama/node-local-inference)**
 
-<Warning>
-**Tool calling is not reliable in OpenAI-compatible mode.** Use this mode only if you need OpenAI format for a proxy and do not depend on native tool calling behavior.
-</Warning>
+- <a id="node-local-inference" />[Node-local inference](/providers/ollama/node-local-inference#node-local-inference)
+- <a id="start-ollama-on-the-node" />[Start Ollama on the node](/providers/ollama/node-local-inference#start-ollama-on-the-node)
+- <a id="connect-the-node-host" />[Connect the node host](/providers/ollama/node-local-inference#connect-the-node-host)
+- <a id="use-it-from-an-agent" />[Use it from an agent](/providers/ollama/node-local-inference#use-it-from-an-agent)
 
-If you need to use the OpenAI-compatible endpoint instead (e.g., behind a proxy that only supports OpenAI format), set `api: "openai-completions"` explicitly:
+**[Ollama vision and image description](/providers/ollama/vision)**
 
-```json5
-{
-  models: {
-    providers: {
-      ollama: {
-        baseUrl: "http://ollama-host:11434/v1",
-        api: "openai-completions",
-        injectNumCtxForOpenAICompat: true, // default: true
-        apiKey: "ollama-local",
-        models: [...]
-      }
-    }
-  }
-}
-```
+- <a id="vision-and-image-description" />[Vision and image description](/providers/ollama/vision#vision-and-image-description)
 
-This mode may not support streaming + tool calling simultaneously. You may need to disable streaming with `params: { streaming: false }` in model config.
+**[Ollama configuration](/providers/ollama/configuration)**
 
-When `api: "openai-completions"` is used with Ollama, OpenClaw injects `options.num_ctx` by default so Ollama does not silently fall back to a 4096 context window. If your proxy/upstream rejects unknown `options` fields, disable this behavior:
+- <a id="configuration" />[Configuration](/providers/ollama/configuration#configuration)
+- <a id="basic-implicit-discovery" />[Basic (implicit discovery)](/providers/ollama/configuration#basic-implicit-discovery)
+- <a id="explicit-manual-models" />[Explicit (manual models)](/providers/ollama/configuration#explicit-manual-models)
+- <a id="custom-base-url" />[Custom base URL](/providers/ollama/configuration#custom-base-url)
 
-```json5
-{
-  models: {
-    providers: {
-      ollama: {
-        baseUrl: "http://ollama-host:11434/v1",
-        api: "openai-completions",
-        injectNumCtxForOpenAICompat: false,
-        apiKey: "ollama-local",
-        models: [...]
-      }
-    }
-  }
-}
-```
+**[Ollama config recipes](/providers/ollama/recipes)**
 
-### Context windows
+- <a id="common-recipes" />[Common recipes](/providers/ollama/recipes#common-recipes)
+- <a id="model-selection" />[Model selection](/providers/ollama/recipes#model-selection)
+- <a id="quick-verification" />[Quick verification](/providers/ollama/recipes#quick-verification)
+- <a id="local-model-with-auto-discovery" />[Local model with auto-discovery](/providers/ollama/recipes#local-model-with-auto-discovery)
+- <a id="lan-ollama-host-with-manual-models" />[LAN Ollama host with manual models](/providers/ollama/recipes#lan-ollama-host-with-manual-models)
+- <a id="ollama-cloud-only" />[Ollama Cloud only](/providers/ollama/recipes#ollama-cloud-only)
+- <a id="cloud-plus-local-through-a-signed-in-daemon" />[Cloud plus local through a signed-in daemon](/providers/ollama/recipes#cloud-plus-local-through-a-signed-in-daemon)
+- <a id="multiple-ollama-hosts" />[Multiple Ollama hosts](/providers/ollama/recipes#multiple-ollama-hosts)
+- <a id="small-local-model-profile" />[Small local model profile](/providers/ollama/recipes#small-local-model-profile)
 
-For auto-discovered models, OpenClaw uses the context window reported by Ollama when available, otherwise it defaults to `8192`. You can override `contextWindow` and `maxTokens` in explicit provider config.
+**[Ollama Web Search](/providers/ollama/web-search)**
 
-## Troubleshooting
+- <a id="ollama-web-search" />[Ollama Web Search](/providers/ollama/web-search#ollama-web-search)
 
-### Ollama not detected
+**[Ollama advanced configuration](/providers/ollama/advanced)**
 
-Make sure Ollama is running and that you set `OLLAMA_API_KEY` (or an auth profile), and that you did **not** define an explicit `models.providers.ollama` entry:
+- <a id="advanced-configuration" />[Advanced configuration](/providers/ollama/advanced#advanced-configuration)
+- <a id="legacy-openai-compatible-mode" />[Legacy OpenAI-compatible mode](/providers/ollama/advanced#legacy-openai-compatible-mode)
+- <a id="context-windows" />[Context windows](/providers/ollama/advanced#context-windows)
+- <a id="thinking-control" />[Thinking control](/providers/ollama/advanced#thinking-control)
+- <a id="reasoning-models" />[Reasoning models](/providers/ollama/advanced#reasoning-models)
+- <a id="model-costs" />[Model costs](/providers/ollama/advanced#model-costs)
+- <a id="memory-embeddings" />[Memory embeddings](/providers/ollama/advanced#memory-embeddings)
+- <a id="streaming-configuration" />[Streaming configuration](/providers/ollama/advanced#streaming-configuration)
 
-```bash
-ollama serve
-```
+**[Ollama troubleshooting](/providers/ollama/troubleshooting)**
 
-And that the API is accessible:
+- <a id="troubleshooting" />[Troubleshooting](/providers/ollama/troubleshooting#troubleshooting)
+- <a id="wsl2-crash-loop-repeated-reboots" />[WSL2 crash loop (repeated reboots)](/providers/ollama/troubleshooting#wsl2-crash-loop-repeated-reboots)
+- <a id="ollama-not-detected" />[Ollama not detected](/providers/ollama/troubleshooting#ollama-not-detected)
+- <a id="no-models-available" />[No models available](/providers/ollama/troubleshooting#no-models-available)
+- <a id="connection-refused" />[Connection refused](/providers/ollama/troubleshooting#connection-refused)
+- <a id="remote-host-works-with-curl-but-not-openclaw" />[Remote host works with curl but not OpenClaw](/providers/ollama/troubleshooting#remote-host-works-with-curl-but-not-openclaw)
+- <a id="model-outputs-tool-json-as-text" />[Model outputs tool calls as text](/providers/ollama/troubleshooting#model-outputs-tool-calls-as-text)
+- <a id="kimi-or-glm-returns-garbled-symbols" />[Kimi or GLM returns garbled symbols](/providers/ollama/troubleshooting#kimi-or-glm-returns-garbled-symbols)
+- <a id="cold-local-model-times-out" />[Cold local model times out](/providers/ollama/troubleshooting#cold-local-model-times-out)
+- <a id="large-context-model-is-too-slow-or-runs-out-of-memory" />[Large-context model is too slow or runs out of memory](/providers/ollama/troubleshooting#large-context-model-is-too-slow-or-runs-out-of-memory)
 
-```bash
-curl http://localhost:11434/api/tags
-```
+## Related
 
-### No models available
-
-OpenClaw only auto-discovers models that report tool support. If your model isn't listed, either:
-
-- Pull a tool-capable model, or
-- Define the model explicitly in `models.providers.ollama`.
-
-To add models:
-
-```bash
-ollama list  # See what's installed
-ollama pull gpt-oss:20b  # Pull a tool-capable model
-ollama pull llama3.3     # Or another model
-```
-
-### Connection refused
-
-Check that Ollama is running on the correct port:
-
-```bash
-# Check if Ollama is running
-ps aux | grep ollama
-
-# Or restart Ollama
-ollama serve
-```
-
-## See Also
-
-- [Model Providers](/concepts/model-providers) - Overview of all providers
-- [Model Selection](/concepts/models) - How to choose models
-- [Configuration](/gateway/configuration) - Full config reference
+<CardGroup cols={2}>
+  <Card title="Ollama Cloud" href="/providers/ollama-cloud" icon="cloud">
+    Cloud-only setup with the dedicated `ollama-cloud` provider.
+  </Card>
+  <Card title="Model providers" href="/concepts/model-providers" icon="layers">
+    Overview of all providers, model refs, and failover behavior.
+  </Card>
+  <Card title="Model selection" href="/concepts/models" icon="brain">
+    How to choose and configure models.
+  </Card>
+  <Card title="Ollama Web Search" href="/tools/ollama-search" icon="magnifying-glass">
+    Full setup and behavior details for Ollama-powered web search.
+  </Card>
+  <Card title="LM Studio" href="/providers/lmstudio" icon="desktop">
+    Another local runner for GGUF or MLX models, as a GUI app or a headless server.
+  </Card>
+  <Card title="Memory LanceDB" href="/plugins/memory-lancedb" icon="database">
+    Long-term memory in LanceDB, with local Ollama-compatible embeddings.
+  </Card>
+  <Card title="Configuration" href="/gateway/configuration" icon="gear">
+    Full config reference.
+  </Card>
+</CardGroup>

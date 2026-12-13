@@ -1,198 +1,240 @@
-import { loadModelCatalog } from "../../agents/model-catalog.js";
+import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { resolveAgentDir, resolveDefaultAgentId } from "../../agents/agent-scope.js";
+import { prepareAuthProfileProvider } from "../../agents/auth-profiles/store-runtime.js";
+import type { ModelCatalogEntry } from "../../agents/model-catalog.types.js";
+import { resolveModelRefFromString } from "../../agents/model-selection-shared.js";
+import { createModelVisibilityPolicy } from "../../agents/model-visibility-policy.js";
+import type { InternalSessionEntry as SessionEntry } from "../../config/sessions.js";
+import { SessionWorkStartInvalidatedError } from "../../config/sessions/lifecycle.js";
 import {
-  buildAllowedModelSet,
+  adoptPersistedSessionSnapshot,
+  SESSION_MODEL_OVERRIDE_TRANSACTION_FIELDS,
+} from "../../config/sessions/session-snapshot-merge.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { applyModelOverrideWithAuthProfileCompatibility } from "../../sessions/auth-profile-preservation.js";
+import { ModelSelectionLockedError } from "../../sessions/model-overrides.js";
+import {
+  projectChannelCommandText,
+  readChannelCommandSource,
+  sliceChannelCommandSource,
+  trimChannelCommandSource,
+} from "../command-source.js";
+import type { TemplateContext } from "../templating.js";
+import { createCommandSourceCleanup } from "./directive-parsing.js";
+import { isKnownModelSelectionProvider } from "./model-runtime-normalization.js";
+import {
   modelKey,
-  normalizeProviderId,
-  resolveModelRefFromString,
+  resolveModelDirectiveSelection,
   type ModelAliasIndex,
-} from "../../agents/model-selection.js";
-import type { OpenClawConfig } from "../../config/config.js";
-import type { SessionEntry } from "../../config/sessions.js";
-import { updateSessionStore } from "../../config/sessions.js";
-import { applyModelOverrideToSessionEntry } from "../../sessions/model-overrides.js";
-import type { MsgContext, TemplateContext } from "../templating.js";
-import { resolveModelDirectiveSelection, type ModelDirectiveSelection } from "./model-selection.js";
-
-type ResetModelResult = {
-  selection?: ModelDirectiveSelection;
-  cleanedBody?: string;
-};
-
-function splitBody(body: string) {
-  const tokens = body.split(/\s+/).filter(Boolean);
-  return {
-    tokens,
-    first: tokens[0],
-    second: tokens[1],
-    rest: tokens.slice(2),
-  };
-}
-
-function buildSelectionFromExplicit(params: {
-  raw: string;
-  defaultProvider: string;
-  defaultModel: string;
-  aliasIndex: ModelAliasIndex;
-  allowedModelKeys: Set<string>;
-}): ModelDirectiveSelection | undefined {
-  const resolved = resolveModelRefFromString({
-    raw: params.raw,
-    defaultProvider: params.defaultProvider,
-    aliasIndex: params.aliasIndex,
-  });
-  if (!resolved) {
-    return undefined;
-  }
-  const key = modelKey(resolved.ref.provider, resolved.ref.model);
-  if (params.allowedModelKeys.size > 0 && !params.allowedModelKeys.has(key)) {
-    return undefined;
-  }
-  const isDefault =
-    resolved.ref.provider === params.defaultProvider && resolved.ref.model === params.defaultModel;
-  return {
-    provider: resolved.ref.provider,
-    model: resolved.ref.model,
-    isDefault,
-    ...(resolved.alias ? { alias: resolved.alias } : undefined),
-  };
-}
-
-function applySelectionToSession(params: {
-  selection: ModelDirectiveSelection;
-  sessionEntry?: SessionEntry;
-  sessionStore?: Record<string, SessionEntry>;
-  sessionKey?: string;
-  storePath?: string;
-}) {
-  const { selection, sessionEntry, sessionStore, sessionKey, storePath } = params;
-  if (!sessionEntry || !sessionStore || !sessionKey) {
-    return;
-  }
-  const { updated } = applyModelOverrideToSessionEntry({
-    entry: sessionEntry,
-    selection,
-  });
-  if (!updated) {
-    return;
-  }
-  sessionStore[sessionKey] = sessionEntry;
-  if (storePath) {
-    updateSessionStore(storePath, (store) => {
-      store[sessionKey] = sessionEntry;
-    }).catch(() => {
-      // Ignore persistence errors; session still proceeds.
-    });
-  }
-}
+  type ModelDirectiveSelection,
+} from "./model-selection-directive.js";
+import { publishReplySessionEntry, type ReplySessionEntryHandle } from "./session-entry-handle.js";
 
 export async function applyResetModelOverride(params: {
   cfg: OpenClawConfig;
-  resetTriggered: boolean;
+  agentId?: string;
+  agentDir?: string;
+  workspaceDir?: string;
   bodyStripped?: string;
   sessionCtx: TemplateContext;
-  ctx: MsgContext;
   sessionEntry?: SessionEntry;
+  sessionEntryHandle?: ReplySessionEntryHandle;
   sessionStore?: Record<string, SessionEntry>;
   sessionKey?: string;
   storePath?: string;
   defaultProvider: string;
-  defaultModel: string;
+  defaultModel: string | undefined;
   aliasIndex: ModelAliasIndex;
-}): Promise<ResetModelResult> {
-  if (!params.resetTriggered) {
-    return {};
-  }
-  const rawBody = params.bodyStripped?.trim();
+  modelCatalog?: ModelCatalogEntry[];
+}): Promise<void> {
+  const renderedBody = normalizeOptionalString(params.bodyStripped);
+  const source = readChannelCommandSource(params.sessionCtx);
+  const payloadSource =
+    renderedBody && source?.text.endsWith(renderedBody)
+      ? sliceChannelCommandSource(source, source.text.length - renderedBody.length)
+      : undefined;
+  const projectedPayload = payloadSource ? projectChannelCommandText(payloadSource) : undefined;
+  const rawBody = projectedPayload?.trim() ?? renderedBody;
   if (!rawBody) {
-    return {};
+    return;
   }
 
-  const { tokens, first, second } = splitBody(rawBody);
+  // Only the leading one or two words can name a model; keep the prompt's own
+  // line breaks and indentation intact after them.
+  const leading = /^(\S+)(?:\s+(\S+))?/.exec(rawBody);
+  const [, first, second] = leading ?? [];
   if (!first) {
-    return {};
+    return;
   }
 
-  const catalog = await loadModelCatalog({ config: params.cfg });
-  const allowed = buildAllowedModelSet({
+  let catalog = params.modelCatalog;
+  if (!catalog) {
+    const { readPreparedModelCatalog } = await import("../../agents/prepared-model-catalog.js");
+    catalog = await readPreparedModelCatalog({
+      config: params.cfg,
+      ...(params.agentId ? { agentId: params.agentId } : {}),
+      ...(params.agentDir ? { agentDir: params.agentDir } : {}),
+      ...(params.workspaceDir ? { workspaceDir: params.workspaceDir } : {}),
+      readOnly: true,
+    });
+  }
+  const modelPolicy = createModelVisibilityPolicy({
     cfg: params.cfg,
     catalog,
     defaultProvider: params.defaultProvider,
-    defaultModel: params.defaultModel,
+    defaultModel: params.defaultModel
+      ? { provider: params.defaultProvider, model: params.defaultModel }
+      : undefined,
+    agentId: params.agentId,
   });
-  const allowedModelKeys = allowed.allowedKeys;
-  if (allowedModelKeys.size === 0) {
-    return {};
-  }
-
-  const providers = new Set<string>();
-  for (const key of allowedModelKeys) {
-    const slash = key.indexOf("/");
-    if (slash <= 0) {
-      continue;
+  const allowedModelKeys = modelPolicy.allowedKeys;
+  const providers = new Set([...allowedModelKeys].map((key) => key.split("/", 1)[0]));
+  const resolveSelection = (raw: string, explicitRef = false) => {
+    const parsed = resolveModelRefFromString({
+      cfg: params.cfg,
+      agentId: params.agentId,
+      raw,
+      defaultProvider: params.defaultProvider,
+      aliasIndex: params.aliasIndex,
+    });
+    if (!parsed) {
+      return undefined;
     }
-    providers.add(normalizeProviderId(key.slice(0, slash)));
-  }
-
-  const resolveSelection = (raw: string) =>
-    resolveModelDirectiveSelection({
+    const exact =
+      explicitRef ||
+      parsed.alias ||
+      allowedModelKeys.has(modelKey(parsed.ref.provider, parsed.ref.model));
+    if (
+      (exact && !modelPolicy.allows(parsed.ref)) ||
+      (!exact && !providers.has(normalizeProviderId(raw)) && raw.length < 6)
+    ) {
+      return undefined;
+    }
+    const resolved = resolveModelDirectiveSelection({
       raw,
       defaultProvider: params.defaultProvider,
       defaultModel: params.defaultModel,
       aliasIndex: params.aliasIndex,
       allowedModelKeys,
-    });
+      modelPolicy,
+      cfg: params.cfg,
+      agentId: params.agentId,
+    }).selection;
+    // Bare text needs a finite hint match; explicit refs and configured aliases
+    // use policy independently of inventory. Neither can invent a provider.
+    return resolved &&
+      (exact || allowedModelKeys.has(modelKey(resolved.provider, resolved.model))) &&
+      isKnownModelSelectionProvider({ cfg: params.cfg, catalog, provider: resolved.provider })
+      ? resolved
+      : undefined;
+  };
 
   let selection: ModelDirectiveSelection | undefined;
-  let consumed = 0;
+  let consumed = 1;
 
-  if (providers.has(normalizeProviderId(first)) && second) {
+  // `/new default` mirrors `/model default`: clear a pinned session model so
+  // the fresh session resolves the configured default.
+  if (/^default$/i.test(first) && params.defaultModel) {
+    selection = {
+      provider: params.defaultProvider,
+      model: params.defaultModel,
+      isDefault: true,
+      resetToDefault: true,
+    };
+  }
+
+  if (!selection && providers.has(normalizeProviderId(first)) && second) {
+    // Inventory disambiguates `provider model prompt` from `provider prompt`.
+    // Uncataloged model ids remain explicit through provider/model syntax.
     const composite = `${normalizeProviderId(first)}/${second}`;
-    const resolved = resolveSelection(composite);
-    if (resolved.selection) {
-      selection = resolved.selection;
+    selection = resolveSelection(composite);
+    if (selection) {
       consumed = 2;
     }
   }
 
   if (!selection) {
-    selection = buildSelectionFromExplicit({
-      raw: first,
-      defaultProvider: params.defaultProvider,
-      defaultModel: params.defaultModel,
-      aliasIndex: params.aliasIndex,
-      allowedModelKeys,
-    });
-    if (selection) {
-      consumed = 1;
-    }
+    selection = resolveSelection(first, first.includes("/"));
   }
 
   if (!selection) {
-    const resolved = resolveSelection(first);
-    const allowFuzzy = providers.has(normalizeProviderId(first)) || first.trim().length >= 6;
-    if (allowFuzzy) {
-      selection = resolved.selection;
-      if (selection) {
-        consumed = 1;
-      }
-    }
+    return;
   }
 
-  if (!selection) {
-    return {};
+  const consumedPattern = consumed === 2 ? /^\S+\s+\S+/ : /^\S+/;
+  let cleanedBody = rawBody.replace(consumedPattern, "").trim();
+  let commandBody = cleanedBody;
+  if (payloadSource && projectedPayload !== undefined) {
+    const cleanup = createCommandSourceCleanup(payloadSource);
+    cleanup.remove(
+      0,
+      projectedPayload.length -
+        projectedPayload.trimStart().length +
+        consumedPattern.exec(rawBody)![0].length,
+    );
+    const cleanedSource = trimChannelCommandSource(cleanup.finishSource());
+    cleanedBody = cleanedSource.text;
+    commandBody = projectChannelCommandText(cleanedSource).trimStart();
+    params.sessionCtx.ChannelContext = {
+      ...params.sessionCtx.ChannelContext,
+      chat: {
+        ...params.sessionCtx.ChannelContext?.chat,
+        commandSource: cleanedSource,
+        commandInvocationText: cleanedBody,
+      },
+    };
   }
-
-  const cleanedBody = tokens.slice(consumed).join(" ").trim();
+  params.sessionCtx.commandText = commandBody;
+  params.sessionCtx.agentText = cleanedBody;
   params.sessionCtx.BodyStripped = cleanedBody;
-  params.sessionCtx.BodyForCommands = cleanedBody;
+  params.sessionCtx.BodyForCommands = commandBody;
 
-  applySelectionToSession({
+  const agentDir =
+    params.agentDir ??
+    resolveAgentDir(params.cfg, params.agentId ?? resolveDefaultAgentId(params.cfg));
+  const { sessionEntryHandle, sessionStore, sessionKey, storePath } = params;
+  const sessionEntry = sessionEntryHandle?.getCurrent() ?? params.sessionEntry;
+  if (!sessionEntry || !sessionKey) {
+    return;
+  }
+  const pinnedProfile = sessionEntry.authProfileOverride?.trim();
+  const recordedProvider = pinnedProfile
+    ? await prepareAuthProfileProvider({ agentDir, profileId: pinnedProfile })
+    : undefined;
+  const initialSessionEntry = { ...sessionEntry };
+  const nextSessionEntry = { ...sessionEntry };
+  applyModelOverrideWithAuthProfileCompatibility({
+    cfg: params.cfg,
+    agentDir,
+    entry: nextSessionEntry,
+    currentProvider:
+      sessionEntry.providerOverride?.trim() ||
+      sessionEntry.modelProvider?.trim() ||
+      params.defaultProvider,
     selection,
-    sessionEntry: params.sessionEntry,
-    sessionStore: params.sessionStore,
-    sessionKey: params.sessionKey,
-    storePath: params.storePath,
+    explicitDefaultSelection: selection.isDefault,
+    recordedProvider,
   });
-
-  return { selection, cleanedBody };
+  let appliedEntry = nextSessionEntry;
+  if (storePath) {
+    const { persistReplySessionEntry } = await import("./session-entry-persistence.js");
+    const persistence = await persistReplySessionEntry({
+      storePath,
+      sessionKey,
+      initialEntry: initialSessionEntry,
+      entry: nextSessionEntry,
+      touchedFields: SESSION_MODEL_OVERRIDE_TRANSACTION_FIELDS,
+      requireModelSelectionUnlocked: true,
+    });
+    if (persistence.status === "lifecycle-invalidated") {
+      throw new SessionWorkStartInvalidatedError(persistence.error);
+    }
+    if (persistence.status === "model-selection-locked") {
+      throw new ModelSelectionLockedError();
+    }
+    appliedEntry = persistence.entry;
+  }
+  adoptPersistedSessionSnapshot(sessionEntry, appliedEntry);
+  publishReplySessionEntry({ sessionEntryHandle, sessionStore, sessionKey }, sessionEntry);
 }

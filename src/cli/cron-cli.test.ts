@@ -1,717 +1,876 @@
 import { Command } from "commander";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { GatewayClientRequestError } from "../../packages/gateway-client/src/request-error.js";
+import { stripAnsi } from "../../packages/terminal-core/src/ansi.js";
+import type { CronRunLogEntry } from "../cron/run-log-types.js";
+import { cronTestJob } from "../cron/service.fixture-builders.test-support.js";
+import type { CronDeliveryPreview, CronJob, CronJobCreate, CronJobPatch } from "../cron/types.js";
+import { ExitError } from "../runtime.js";
+import { AsyncWorkScope } from "../shared/async-work-scope.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { registerCronCli } from "./cron-cli.js";
+import { ExpectedCliError } from "./expected-cli-error.js";
+import { formatCliFailureLines, formatCliJsonFailure } from "./failure-output.js";
 
-const CRON_CLI_TEST_TIMEOUT_MS = 15_000;
-
-const defaultGatewayMock = async (
-  method: string,
-  _opts: unknown,
-  params?: unknown,
-  _timeoutMs?: number,
-) => {
-  if (method === "cron.status") {
-    return { enabled: true };
-  }
-  return { ok: true, params };
-};
-const callGatewayFromCli = vi.fn(defaultGatewayMock);
-
-vi.mock("./gateway-rpc.js", async () => {
-  const actual = await vi.importActual<typeof import("./gateway-rpc.js")>("./gateway-rpc.js");
+const mocks = vi.hoisted(() => {
+  const defaultRuntime = {
+    log: vi.fn(),
+    error: vi.fn(),
+    writeStdout: vi.fn<(value: string) => void>(),
+    writeJson: vi.fn((value: unknown, space = 2) => {
+      defaultRuntime.writeStdout(JSON.stringify(value, null, space > 0 ? space : undefined));
+    }),
+    exit: vi.fn((code: number) => {
+      throw new Error(`__exit__:${code}`);
+    }),
+  };
   return {
-    ...actual,
-    callGatewayFromCli: (method: string, opts: unknown, params?: unknown, extra?: unknown) =>
-      callGatewayFromCli(method, opts, params, extra as number | undefined),
+    defaultRuntime,
+    callGatewayFromCli: vi.fn(),
   };
 });
 
-vi.mock("../runtime.js", () => ({
-  defaultRuntime: {
-    log: vi.fn(),
-    error: vi.fn(),
-    exit: (code: number) => {
-      throw new Error(`__exit__:${code}`);
-    },
-  },
+const { defaultRuntime, callGatewayFromCli } = mocks;
+
+const defaultGatewayMock = async (method: string, _opts: unknown, params?: unknown) => {
+  if (method === "cron.status") {
+    return { enabled: true };
+  }
+  if (method === "cron.list") {
+    return cronPage([]);
+  }
+  if (method === "system.info") {
+    return { platform: "linux" };
+  }
+  return { ok: true, params };
+};
+callGatewayFromCli.mockImplementation(defaultGatewayMock);
+
+afterEach(vi.useRealTimers);
+
+vi.mock("./gateway-rpc.js", async () => {
+  const actual = await vi.importActual<typeof import("./gateway-rpc.js")>("./gateway-rpc.js");
+  return { ...actual, callGatewayFromCli: mocks.callGatewayFromCli };
+});
+
+vi.mock("../runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../runtime.js")>()),
+  defaultRuntime: mocks.defaultRuntime,
 }));
 
-const { registerCronCli } = await import("./cron-cli.js");
-
-type CronUpdatePatch = {
-  patch?: {
-    schedule?: { kind?: string; expr?: string; tz?: string; staggerMs?: number };
-    payload?: {
-      kind?: string;
-      message?: string;
-      model?: string;
-      thinking?: string;
-      lightContext?: boolean;
-    };
-    delivery?: {
-      mode?: string;
-      channel?: string;
-      to?: string;
-      accountId?: string;
-      bestEffort?: boolean;
-    };
-  };
-};
-
-type CronAddParams = {
-  schedule?: { kind?: string; staggerMs?: number };
-  payload?: { model?: string; thinking?: string; lightContext?: boolean };
-  delivery?: { mode?: string; accountId?: string };
-  deleteAfterRun?: boolean;
-  agentId?: string;
-  sessionTarget?: string;
-};
-
-function buildProgram() {
-  const program = new Command();
-  program.exitOverride();
-  registerCronCli(program);
-  return program;
+function resetGatewayMock() {
+  callGatewayFromCli.mockClear().mockImplementation(defaultGatewayMock);
+  for (const mock of Object.values(defaultRuntime)) {
+    mock.mockClear();
+  }
 }
 
-function resetGatewayMock() {
-  callGatewayFromCli.mockClear();
-  callGatewayFromCli.mockImplementation(defaultGatewayMock);
+function stdoutText(): string {
+  return defaultRuntime.writeStdout.mock.calls.map(([value]) => value).join("\n");
+}
+
+function expectRuntimeErrorContaining(text: string): void {
+  expect(defaultRuntime.error.mock.calls.flat().join("\n")).toContain(text);
+}
+
+// oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- Test helper lets each assertion ascribe expected RPC params.
+function rpcParams<T>(method: string): T {
+  return callGatewayFromCli.mock.calls.find(([name]) => name === method)?.[2] as T;
 }
 
 async function runCronCommand(args: string[]): Promise<void> {
   resetGatewayMock();
-  const program = buildProgram();
-  await program.parseAsync(args, { from: "user" });
+  await parse(args);
+}
+
+function parse(args: string[]) {
+  const program = new Command().enablePositionalOptions().exitOverride();
+  registerCronCli(program);
+  return program.parseAsync(args, { from: "user" });
+}
+
+const CREATE = ["cron", "add", "--name", "job"];
+const ADD = [...CREATE, "--cron", "* * * * *"];
+const EDIT = ["cron", "edit", "job-1"];
+const RUN_WAIT = ["cron", "run", "job-1", "--wait"];
+const AGENT_ADD = [...ADD, "--message", "hello"];
+const EVENT_ADD = [...ADD, "--system-event", "tick"];
+const telegramOptions = {
+  "--deliver": true,
+  "--channel": "telegram",
+  "--to": "-100123",
+  "--thread-id": "42",
+  "--account": "  coordinator  ",
+} as const;
+const telegramDelivery = {
+  mode: "announce",
+  channel: "telegram",
+  to: "-100123",
+  threadId: 42,
+  accountId: "coordinator",
+} as const;
+
+async function add(...args: string[]): Promise<CronJobCreate> {
+  await runCronCommand(["cron", "add", ...args]);
+  return rpcParams("cron.add");
+}
+
+async function namedAdd(...args: string[]): Promise<CronJobCreate> {
+  return add(...ADD.slice(2), ...args);
+}
+const addOptions = (options: Record<string, string | true>, ...positionals: string[]) =>
+  add(...positionals, ...flags(options));
+const editOptions = (options: Record<string, string | true>) => edit(...flags(options));
+
+async function edit(...args: string[]): Promise<CronJobPatch> {
+  await runCronCommand([...EDIT, ...args]);
+  return rpcParams<{ patch: CronJobPatch }>("cron.update").patch;
 }
 
 async function expectCronCommandExit(args: string[]): Promise<void> {
-  await expect(runCronCommand(args)).rejects.toThrow("__exit__:1");
+  await expect(runCronCommand(args)).rejects.toMatchObject({ name: "ExitError", code: 1 });
 }
 
-async function runCronEditAndGetPatch(editArgs: string[]): Promise<CronUpdatePatch> {
-  await runCronCommand(["cron", "edit", "job-1", ...editArgs]);
-  const updateCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.update");
-  return (updateCall?.[2] ?? {}) as CronUpdatePatch;
+const createCronJob = (id: string, name: string) => cronTestJob({ id, name });
+
+function mockExistingJob(job: Partial<CronJob>): void {
+  resetGatewayMock();
+  callGatewayFromCli.mockImplementation(async (method: string, opts: unknown, params?: unknown) =>
+    method === "cron.get"
+      ? { ...createCronJob("job-1", "Existing"), ...job }
+      : await defaultGatewayMock(method, opts, params),
+  );
 }
 
-async function runCronAddAndGetParams(addArgs: string[]): Promise<CronAddParams> {
-  await runCronCommand(["cron", "add", ...addArgs]);
-  const addCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.add");
-  return (addCall?.[2] ?? {}) as CronAddParams;
+async function editSchedule(
+  schedule: CronJob["schedule"],
+  ...args: string[]
+): Promise<CronJobPatch> {
+  mockExistingJob({ schedule });
+  await parse([...EDIT, ...args]);
+  return rpcParams<{ patch: CronJobPatch }>("cron.update").patch;
 }
 
-async function runCronSimpleAndGetUpdatePatch(
-  command: "enable" | "disable",
-): Promise<{ enabled?: boolean }> {
-  await runCronCommand(["cron", command, "job-1"]);
-  const updateCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.update");
-  return ((updateCall?.[2] as { patch?: { enabled?: boolean } } | undefined)?.patch ?? {}) as {
-    enabled?: boolean;
+function mockQueuedRun(...history: Array<Partial<CronRunLogEntry> | undefined>) {
+  resetGatewayMock();
+  callGatewayFromCli
+    .mockResolvedValueOnce({ ok: true, enqueued: true, runId: "manual:job-1:123:0" })
+    .mockImplementation(async () => ({ entries: history.splice(0, 1).filter(Boolean) }));
+}
+
+async function parseExit(args: string[]): Promise<number | undefined> {
+  try {
+    await parse(args);
+    return undefined;
+  } catch (error) {
+    if (!(error instanceof ExitError)) {
+      throw error;
+    }
+    return error.code;
+  }
+}
+
+function flags(options: Record<string, string | true>): string[] {
+  return Object.entries(options).flatMap(([flag, value]) =>
+    value === true ? [flag] : [flag, value],
+  );
+}
+
+function cronPage(
+  jobs: CronJob[],
+  offset = 0,
+  total = jobs.length,
+  deliveryPreviews?: Record<string, CronDeliveryPreview>,
+) {
+  const next = offset + jobs.length;
+  return {
+    jobs,
+    snapshotRevision: "test-stable-cron-inventory",
+    total,
+    offset,
+    limit: 200,
+    hasMore: next < total,
+    nextOffset: next < total ? next : null,
+    deliveryPreviews,
   };
 }
 
-function mockCronEditJobLookup(schedule: unknown): void {
+it("resolves Gateway options with leaf overrides", async () => {
+  await runCronCommand([
+    "automations",
+    ...flags({ "--port": "65267", "--token": "parent-token" }),
+    "create",
+    ...AGENT_ADD.slice(2),
+    ...flags({ "--port": "65268", "--token": "leaf-token" }),
+  ]);
+  expect(callGatewayFromCli).toHaveBeenCalledWith(
+    "cron.add",
+    expect.objectContaining({ port: "65268", token: "leaf-token" }),
+    expect.anything(),
+  );
+});
+
+it.each([{ enqueued: true }, { ran: false }])("returns run exit status for %j", async (result) => {
+  resetGatewayMock();
+  callGatewayFromCli.mockResolvedValueOnce({ ok: true, ...result });
+  expect(await parseExit(["cron", "run", "job-1"])).toBe("enqueued" in result ? 0 : 1);
+  expect(defaultRuntime.error).not.toHaveBeenCalled();
+});
+
+it("waits for stored failed completion", async () => {
+  mockQueuedRun({ status: "ok", completionStatus: "failed" });
+  expect(await parseExit([...RUN_WAIT, "--wait-timeout", "1s", "--poll-interval", "1ms"])).toBe(1);
+  expect(defaultRuntime.error).not.toHaveBeenCalled();
+  expect(rpcParams("cron.runs")).toEqual({ id: "job-1", runId: "manual:job-1:123:0", limit: 1 });
+  expect(JSON.parse(stdoutText())).toMatchObject({
+    completed: true,
+    status: "ok",
+    completionStatus: "failed",
+  });
+  expect(callGatewayFromCli.mock.calls.some(([method]) => method === "cron.get")).toBe(false);
+});
+
+it("reduces each history RPC timeout after the system clock jumps backward", async () => {
+  vi.useFakeTimers();
+  const monotonicNow = performance.now.bind(performance);
+  let monotonicSample = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => monotonicNow() + ++monotonicSample / 1_000);
+  const startedAt = new Date("2026-07-27T12:00:00.000Z");
+  vi.setSystemTime(startedAt);
+
+  mockQueuedRun(undefined, { status: "ok", deliveryStatus: "not-requested" });
+  const pendingRun = parseExit([...RUN_WAIT, "--wait-timeout", "100ms", "--poll-interval", "25ms"]);
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(callGatewayFromCli.mock.calls.filter(([method]) => method === "cron.runs")).toHaveLength(
+    1,
+  );
+  vi.setSystemTime(new Date(startedAt.getTime() - 3_600_000));
+  await vi.advanceTimersByTimeAsync(25);
+
+  expect(await pendingRun).toBe(0);
+  expect(defaultRuntime.error).not.toHaveBeenCalled();
+  const pollTimeouts = callGatewayFromCli.mock.calls
+    .filter(([method]) => method === "cron.runs")
+    .map(([, options]) => Number((options as { timeout?: string }).timeout));
+
+  expect(callGatewayFromCli.mock.calls[0]?.[1]).toMatchObject({ timeout: "600000" });
+  expect(pollTimeouts).toHaveLength(2);
+  expect(pollTimeouts.every(Number.isSafeInteger)).toBe(true);
+  expect(pollTimeouts[0]).toBeLessThanOrEqual(100);
+  expect(pollTimeouts[1]).toBeLessThanOrEqual(75);
+  expect(pollTimeouts[1]).toBeLessThan(pollTimeouts[0] ?? 0);
+});
+
+it("bounds oversized poll intervals by the wait timeout", async () => {
+  vi.useFakeTimers();
+  mockQueuedRun();
+  const run = parse([
+    ...RUN_WAIT,
+    "--wait-timeout",
+    "10ms",
+    "--poll-interval",
+    "999999999999999ms",
+  ]).catch((error: unknown) => error);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(callGatewayFromCli.mock.calls.some(([method]) => method === "cron.runs")).toBe(true);
+  await vi.advanceTimersByTimeAsync(10);
+  const error = await run;
+  expect(formatCliFailureLines({ title: "CLI failure", error }).map(stripAnsi)).toEqual([
+    "OpenClaw stopped waiting, but didn’t cancel the automation run.",
+    "To check the result on the same Gateway, use `openclaw automations runs` with the automation ID and `--run-id manual:job-1:123:0`.",
+  ]);
+  expect(formatCliJsonFailure(error)).toEqual({
+    ok: false,
+    error: { type: "cli_error", message: "timed out waiting for cron run manual:job-1:123:0" },
+  });
+});
+
+it.each(["sleep", "completion"])("cancels cron wait during %s", async (phase) => {
+  vi.useFakeTimers();
+  resetGatewayMock();
+  const scope = new AsyncWorkScope();
+  const completed = { entries: [{ status: "ok", completionStatus: "succeeded" }] } as const;
+  const read = createDeferredCore<typeof completed>();
+  callGatewayFromCli.mockImplementation(async (method) => {
+    if (method === "cron.run") {
+      return { ok: true, enqueued: true, runId: "queued-run" };
+    }
+    return phase === "sleep" ? { entries: [] } : read.promise;
+  });
+  const running = scope.track(() => parse(RUN_WAIT));
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    scope.beginClose(new DOMException("CLI stopping (SIGINT)", "AbortError"));
+    if (phase === "completion") {
+      read.resolve(completed);
+    }
+    await running;
+    for (const output of [defaultRuntime.writeStdout, defaultRuntime.error, defaultRuntime.exit]) {
+      expect(output).not.toHaveBeenCalled();
+    }
+    expect(callGatewayFromCli.mock.calls.filter(([method]) => method !== "cron.run")).toHaveLength(
+      1,
+    );
+  } finally {
+    read.resolve(completed);
+    await scope.drain();
+  }
+});
+
+it.each([
+  ["rm", "cron.remove"],
+  ["scratch", "cron.scratch.get"],
+  ["runs", "cron.runs"],
+])("preserves canonical lookup errors for %s", async (command, method) => {
+  resetGatewayMock();
+  callGatewayFromCli.mockRejectedValueOnce(
+    Object.assign(new Error("gateway cron lookup failed"), {
+      details: { code: "CRON_JOB_NOT_FOUND", jobId: "missing" },
+    }),
+  );
+  await expect(parse(["cron", command, "missing"])).rejects.toMatchObject({
+    name: "ExitError",
+    code: 1,
+  });
+  expect(callGatewayFromCli.mock.calls[0]?.[0]).toBe(method);
+  expectRuntimeErrorContaining(
+    "OpenClaw couldn’t find the automation “missing”. Run `openclaw cron list --all` to see IDs for enabled and disabled automations.",
+  );
+});
+
+it("composes run-history IDs, Gateway options, filters, and JSON output", async () => {
+  await runCronCommand([
+    "automations",
+    ...flags({ "--port": "65267" }),
+    "runs",
+    "job-1",
+    ...flags({ "--id": "job-1", "--limit": "5", "--run-id": "run-1", "--json": true }),
+  ]);
+  const call = callGatewayFromCli.mock.calls.find(([method]) => method === "cron.runs");
+  expect(call?.[1]).toMatchObject({ port: "65267" });
+  expect(call?.[2]).toEqual({ id: "job-1", runId: "run-1", limit: 5 });
+  expect(defaultRuntime.writeJson).toHaveBeenCalledOnce();
+});
+
+it("lists jobs with normalized agent filter", async () => {
+  await runCronCommand(["cron", "list", "--agent", " Ops "]);
+  expect(rpcParams("cron.list")).toEqual({
+    includeDisabled: false,
+    agentId: "ops",
+    limit: 200,
+    offset: 0,
+  });
+});
+
+it("paginates cron show lookups", async () => {
+  resetGatewayMock();
   callGatewayFromCli.mockImplementation(
     async (method: string, _opts: unknown, params?: unknown) => {
-      if (method === "cron.status") {
-        return { enabled: true };
-      }
       if (method === "cron.list") {
-        return {
-          ok: true,
-          params: {},
-          jobs: [{ id: "job-1", schedule }],
-        };
+        const offset = (params as { offset?: number }).offset ?? 0;
+        if (offset === 0) {
+          return cronPage(
+            Array.from({ length: 200 }, (_, index) =>
+              createCronJob(`first-page-${index}`, `First Page ${index}`),
+            ),
+            0,
+            201,
+          );
+        }
+        const targetJob = createCronJob("target-job", "Target Job");
+        targetJob.state.lastDiagnosticSummary = "exec stderr tail";
+        return cronPage([targetJob], 200, 201, {
+          "target-job": {
+            label: "announce -> telegram:-100",
+            detail: "resolved from last, main session",
+          },
+        });
       }
       return { ok: true, params };
     },
   );
-}
 
-function getGatewayCallParams<T>(method: string): T {
-  const call = callGatewayFromCli.mock.calls.find((entry) => entry[0] === method);
-  return (call?.[2] ?? {}) as T;
-}
+  await parse(["cron", "show", "Target Job"]);
 
-async function runCronEditWithScheduleLookup(
-  schedule: unknown,
-  editArgs: string[],
-): Promise<CronUpdatePatch> {
+  const listParams = callGatewayFromCli.mock.calls
+    .filter((call) => call[0] === "cron.list")
+    .map((call) => call[2]);
+  expect(listParams).toEqual([
+    { includeDisabled: true, limit: 200, offset: 0 },
+    { includeDisabled: true, limit: 200, offset: 200 },
+  ]);
+  expect(defaultRuntime.log).toHaveBeenCalledWith("id: target-job");
+  expect(defaultRuntime.log).toHaveBeenCalledWith(
+    "delivery: announce -> telegram:-100 (resolved from last, main session)",
+  );
+  expect(defaultRuntime.log).toHaveBeenCalledWith("diagnostic: exec stderr tail");
+});
+
+it.each([false, true])(
+  "renders cron show without state (missing payload: %s)",
+  async (missingPayload) => {
+    mockExistingJob({ state: undefined, ...(missingPayload ? { payload: undefined } : {}) });
+    await parse(["cron", "show", "job-1"]);
+    expect(defaultRuntime.log.mock.calls).toEqual(
+      expect.arrayContaining(
+        ["id: job-1", "next: -", "last: -", "status: idle", "last error: -", "diagnostic: -"].map(
+          (line) => [line],
+        ),
+      ),
+    );
+    expect(defaultRuntime.error).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps the ambiguous cron show name error when a matching row has no schedule", async () => {
   resetGatewayMock();
-  mockCronEditJobLookup(schedule);
-  const program = buildProgram();
-  await program.parseAsync(["cron", "edit", "job-1", ...editArgs], { from: "user" });
-  return getGatewayCallParams<CronUpdatePatch>("cron.update");
-}
-
-async function expectCronEditWithScheduleLookupExit(
-  schedule: unknown,
-  editArgs: string[],
-): Promise<void> {
-  resetGatewayMock();
-  mockCronEditJobLookup(schedule);
-  const program = buildProgram();
-  await expect(
-    program.parseAsync(["cron", "edit", "job-1", ...editArgs], { from: "user" }),
-  ).rejects.toThrow("__exit__:1");
-}
-
-async function runCronRunAndCaptureExit(params: { ran: boolean; args?: string[] }) {
-  resetGatewayMock();
-  callGatewayFromCli.mockImplementation(
-    async (method: string, _opts: unknown, callParams?: unknown) => {
-      if (method === "cron.status") {
-        return { enabled: true };
-      }
-      if (method === "cron.run") {
-        return { ok: true, params: callParams, ran: params.ran };
-      }
-      return { ok: true, params: callParams };
-    },
+  callGatewayFromCli.mockImplementation(async (method: string) =>
+    method === "cron.list"
+      ? {
+          ...cronPage([]),
+          total: 2,
+          jobs: [
+            { id: "broken", name: "Duplicate", enabled: true },
+            createCronJob("second", "Duplicate"),
+          ],
+        }
+      : undefined,
   );
 
-  const runtimeModule = await import("../runtime.js");
-  const runtime = runtimeModule.defaultRuntime as { exit: (code: number) => void };
-  const originalExit = runtime.exit;
-  const exitSpy = vi.fn();
-  runtime.exit = exitSpy;
+  await expect(parse(["cron", "show", "Duplicate"])).rejects.toMatchObject({
+    name: "ExitError",
+    code: 1,
+  });
+  expectRuntimeErrorContaining("Multiple automations match this name.");
+});
+
+it("creates a configured agent job from a positional cron schedule and prompt", async () => {
+  const params = await addOptions(
+    {
+      "--name": "job",
+      "--agent": " Ops ",
+      "--session": "SESSION:agent:ops:telegram:group:-100123:topic:42",
+      "--model": "  opus  ",
+      "--thinking": "  low  ",
+      "--light-context": true,
+      "--fallbacks": "openrouter/gpt-4.1-mini openai/gpt-5",
+      "--tools": "read write",
+      "--timeout-seconds": "0",
+      "--stagger": "45s",
+      ...telegramOptions,
+      "--thread-id": " 42 ",
+    },
+    "0 2 * * *",
+    "    code\r\n    line\r\n",
+  );
+  expect(params).toMatchObject({
+    name: "job",
+    agentId: "ops",
+    sessionTarget: "session:agent:ops:telegram:group:-100123:topic:42",
+    schedule: { kind: "cron", expr: "0 2 * * *", staggerMs: 45_000 },
+    payload: {
+      kind: "agentTurn",
+      message: "    code\r\n    line\r\n",
+      model: "opus",
+      thinking: "low",
+      lightContext: true,
+      fallbacks: ["openrouter/gpt-4.1-mini", "openai/gpt-5"],
+      timeoutSeconds: 0,
+      toolsAllow: ["read", "write"],
+    },
+    delivery: telegramDelivery,
+  });
+  expect(defaultRuntime.error).not.toHaveBeenCalled();
+});
+
+it("keeps the default-agent warning off JSON stdout and preserves an empty tool grant", async () => {
+  const params = await namedAdd("--message", "    code\r\n    line\r\n", "--tools", "", "--json");
+  expect(params).toMatchObject({
+    sessionTarget: "isolated",
+    payload: { kind: "agentTurn", message: "    code\r\n    line\r\n", toolsAllow: [] },
+  });
+  expect(params.payload).toHaveProperty("timeoutSeconds", undefined);
+  expectRuntimeErrorContaining("No --agent specified");
+  expectRuntimeErrorContaining("configured default agent");
+  expect(stdoutText()).not.toContain("No --agent specified");
+  expect(JSON.parse(stdoutText())).toMatchObject({
+    ok: true,
+    params: { name: "job", payload: { message: "    code\r\n    line\r\n" } },
+  });
+});
+
+it("creates a one-shot webhook system event with an explicit keep policy", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-05-25T00:00:00.000Z"));
+  const params = await addOptions(
+    {
+      "--at": "+30m",
+      "--system-event": "hi",
+      "--webhook": " https://example.invalid/openclaw ",
+      "--keep-after-run": true,
+    },
+    "Reminder",
+  );
+  expect(params).toMatchObject({
+    name: "Reminder",
+    sessionTarget: "main",
+    deleteAfterRun: false,
+    schedule: { kind: "at", at: "2026-05-25T00:30:00.000Z" },
+    payload: { kind: "systemEvent", text: "hi" },
+  });
+  expect(params.delivery).toEqual({
+    mode: "webhook",
+    to: "https://example.invalid/openclaw",
+    channel: undefined,
+    threadId: undefined,
+    accountId: undefined,
+    bestEffort: undefined,
+  });
+  expect(defaultRuntime.error).not.toHaveBeenCalled();
+});
+
+it("creates exact system events with a tool allowlist", async () => {
+  expect(
+    await namedAdd("--system-event", "tick", "--exact", "--tools", "read,write"),
+  ).toMatchObject({
+    sessionTarget: "main",
+    schedule: { kind: "cron", staggerMs: 0 },
+    payload: { kind: "systemEvent", text: "tick", toolsAllow: ["read", "write"] },
+  });
+});
+
+it("keeps invalid add target/payload guidance in JSON mode before RPC", async () => {
+  const argv = process.argv;
+  const args = [
+    ...CREATE,
+    ...flags({
+      "--at": "+3m",
+      "--session": "current",
+      "--system-event": "resume",
+      "--json": true,
+    }),
+  ];
+  process.argv = [...argv.slice(0, 2), ...args];
   try {
-    const program = buildProgram();
-    await program.parseAsync(params.args ?? ["cron", "run", "job-1"], { from: "user" });
+    const failure = await runCronCommand(args).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ExpectedCliError);
+    expect(formatCliJsonFailure(failure)).toEqual({
+      ok: false,
+      error: {
+        type: "cli_error",
+        message:
+          'cron sessionTarget "current" cannot run systemEvent: systemEvent only runs in the main session; for sessionTarget "current" use payload {kind:"agentTurn",message}',
+      },
+    });
+    expect(callGatewayFromCli).not.toHaveBeenCalled();
   } finally {
-    runtime.exit = originalExit;
+    process.argv = argv;
   }
-  const runCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.run");
-  return {
-    exitSpy,
-    runOpts: (runCall?.[1] ?? {}) as { timeout?: string },
-  };
+});
+
+it("accepts a positional every interval without delivery", async () => {
+  expect(await add("every 1h", "summary", "--name", "job", "--no-deliver")).toMatchObject({
+    schedule: { kind: "every", everyMs: 3_600_000 },
+    payload: { kind: "agentTurn", message: "summary" },
+    delivery: { mode: "none" },
+  });
+});
+
+function answerSystemInfo(answer: () => unknown) {
+  callGatewayFromCli.mockImplementation(async (method: string, opts: unknown, params?: unknown) =>
+    method === "system.info" ? answer() : defaultGatewayMock(method, opts, params),
+  );
 }
 
-describe("cron cli", () => {
-  it.each([
+it.each(["add", "edit"])("%s uses the Gateway shell", async (mode) => {
+  for (const [platform, flag, input, argv] of [
+    ["linux", "--command", "echo ok", ["sh", "-lc", "echo ok"]],
+    ["win32", "--command", "echo ok", ["cmd.exe", "/d", "/s", "/c", "echo ok"]],
+    ["win32", "--command-argv", '["sh","-c","echo ok"]', ["sh", "-c", "echo ok"]],
+  ] as const) {
+    resetGatewayMock();
+    answerSystemInfo(() => ({ platform }));
+    await parse([
+      ...(mode === "add" ? [...CREATE, "--every", "10m"] : EDIT),
+      ...flags({
+        [flag]: input,
+        "--command-cwd": "/srv/app",
+        "--command-env": "FOO=bar",
+        "--timeout-seconds": "0",
+        "--no-output-timeout-seconds": "5",
+        "--output-max-bytes": "4096",
+        "--tools": "read write",
+        "--no-deliver": true,
+      }),
+    ]);
+    const params = rpcParams<{ payload?: unknown; patch?: CronJobPatch }>(
+      `cron.${mode === "add" ? "add" : "update"}`,
+    );
+    expect(params.payload ?? params.patch?.payload).toMatchObject({
+      kind: "command",
+      argv,
+      cwd: "/srv/app",
+      env: { FOO: "bar" },
+      timeoutSeconds: 0,
+      noOutputTimeoutSeconds: 5,
+      outputMaxBytes: 4096,
+      toolsAllow: ["read", "write"],
+    });
+    if (flag === "--command-argv") {
+      expect(callGatewayFromCli.mock.calls.some(([method]) => method === "system.info")).toBe(
+        false,
+      );
+    }
+    expect(defaultRuntime.error).not.toHaveBeenCalled();
+  }
+});
+
+it.each([undefined, {}])("requires a Gateway platform (%j)", async (info) => {
+  resetGatewayMock();
+  answerSystemInfo(() => {
+    if (info) {
+      return info;
+    }
+    throw new GatewayClientRequestError({
+      code: "INVALID_REQUEST",
+      message: "unknown method: system.info",
+    });
+  });
+  await expect(parse([...CREATE, "--every", "10m", "--command", "echo ok"])).rejects.toMatchObject({
+    name: "ExitError",
+    code: 1,
+  });
+  expectRuntimeErrorContaining("--command-argv");
+  expect(rpcParams("cron.add")).toBeUndefined();
+});
+
+it("creates stream schedules from exact argv flags", async () => {
+  expect(
+    await addOptions({
+      "--name": "events",
+      "--stream-command": '["node","events.mjs"]',
+      "--stream-cwd": "/srv/app",
+      "--stream-mode": "match",
+      "--stream-match": "^ready:",
+      "--stream-batch-ms": "100",
+      "--stream-max-batch-bytes": "2048",
+      "--message": "handle events",
+      "--session": "isolated",
+    }),
+  ).toHaveProperty("schedule", {
+    kind: "stream",
+    command: ["node", "events.mjs"],
+    cwd: "/srv/app",
+    mode: "match",
+    match: "^ready:",
+    batchMs: 100,
+    maxBatchBytes: 2_048,
+  });
+});
+
+it("updates configured agent payload fields", async () => {
+  const patch = await editOptions({
+    "--message": "hello",
+    "--model": "  opus  ",
+    "--thinking": "  high  ",
+    "--fallbacks": "openrouter/gpt-4.1-mini,openai/gpt-5",
+    "--tools": "exec read write",
+    "--light-context": true,
+    "--timeout-seconds": "0",
+  });
+  expect(patch.payload).toEqual({
+    kind: "agentTurn",
+    message: "hello",
+    model: "opus",
+    thinking: "high",
+    fallbacks: ["openrouter/gpt-4.1-mini", "openai/gpt-5"],
+    toolsAllow: ["exec", "read", "write"],
+    lightContext: true,
+    timeoutSeconds: 0,
+  });
+  expect(patch).not.toHaveProperty("delivery");
+});
+
+it.each([
+  [
+    "sets agent routing",
+    ["--agent", " Ops ", "--session", "SESSION:Project-Alpha"],
+    { agentId: "ops", sessionTarget: "session:Project-Alpha" },
+  ],
+  ["clears agent routing", ["--clear-agent"], { agentId: null }],
+  [
+    "retargets Telegram delivery without replacing the payload",
+    flags(telegramOptions),
+    { delivery: telegramDelivery },
+  ],
+  ["disables delivery", ["--no-deliver"], { delivery: { mode: "none" } }],
+  [
+    "sets webhook delivery",
+    ["--webhook", " https://example.invalid/cron ", "--best-effort-deliver"],
+    { delivery: { mode: "webhook", to: "https://example.invalid/cron", bestEffort: true } },
+  ],
+  [
+    "implies announcement when enabling best-effort on a message edit",
+    ["--message", "hello", "--best-effort-deliver"],
     {
-      name: "exits 0 for cron run when job executes successfully",
-      ran: true,
-      expectedExitCode: 0,
+      payload: { kind: "agentTurn", message: "hello" },
+      delivery: { mode: "announce", bestEffort: true },
     },
+  ],
+  [
+    "patches failure-alert settings",
+    flags({
+      "--failure-alert-after": "3",
+      "--failure-alert-cooldown": "1h",
+      "--failure-alert-channel": "telegram",
+      "--failure-alert-to": "19098680",
+      "--failure-alert-thread-id": "42",
+      "--failure-alert-mode": "webhook",
+      "--failure-alert-account-id": "bot-a",
+      "--failure-alert-include-skipped": true,
+    }),
     {
-      name: "exits 1 for cron run when job does not execute",
-      ran: false,
-      expectedExitCode: 1,
+      failureAlert: {
+        after: 3,
+        cooldownMs: 3_600_000,
+        channel: "telegram",
+        to: "19098680",
+        threadId: "42",
+        mode: "webhook",
+        accountId: "bot-a",
+        includeSkipped: true,
+      },
     },
-  ])("$name", async ({ ran, expectedExitCode }) => {
-    const { exitSpy } = await runCronRunAndCaptureExit({ ran });
-    expect(exitSpy).toHaveBeenCalledWith(expectedExitCode);
+  ],
+  ["disables failure alerts", ["--no-failure-alert"], { failureAlert: false }],
+  [
+    "converts to a zoned one-shot with keep-after-run",
+    ["--at", "+002027-01-15T12:00:00", "--tz", "America/New_York", "--keep-after-run"],
+    { schedule: { kind: "at", at: "2027-01-15T17:00:00.000Z" }, deleteAfterRun: false },
+  ],
+] satisfies Array<[string, string[], Record<string, unknown>]>)(
+  "%s",
+  async (_name, args, expected) => {
+    expect(await edit(...args)).toEqual(expected);
+  },
+);
+
+it("normalizes offset one-shot creation independently of timezone", async () => {
+  const params = await addOptions({
+    "--name": "job",
+    "--at": "+002027-01-15T12:00:00+02:00",
+    "--message": "hello",
+    "--tz": "America/New_York",
   });
+  expect(params.schedule).toEqual({ kind: "at", at: "2027-01-15T10:00:00.000Z" });
+});
 
-  it("trims model and thinking on cron add", { timeout: CRON_CLI_TEST_TIMEOUT_MS }, async () => {
-    await runCronCommand([
-      "cron",
-      "add",
-      "--name",
-      "Daily",
-      "--cron",
-      "* * * * *",
-      "--session",
-      "isolated",
-      "--message",
-      "hello",
-      "--model",
-      "  opus  ",
-      "--thinking",
-      "  low  ",
-    ]);
-
-    const addCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.add");
-    const params = addCall?.[2] as {
-      payload?: { model?: string; thinking?: string };
-    };
-
-    expect(params?.payload?.model).toBe("opus");
-    expect(params?.payload?.thinking).toBe("low");
-  });
-
-  it("defaults isolated cron add to announce delivery", async () => {
-    await runCronCommand([
-      "cron",
-      "add",
-      "--name",
-      "Daily",
-      "--cron",
-      "* * * * *",
-      "--session",
-      "isolated",
-      "--message",
-      "hello",
-    ]);
-
-    const addCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.add");
-    const params = addCall?.[2] as { delivery?: { mode?: string } };
-
-    expect(params?.delivery?.mode).toBe("announce");
-  });
-
-  it("infers sessionTarget from payload when --session is omitted", async () => {
-    await runCronCommand([
-      "cron",
-      "add",
-      "--name",
-      "Main reminder",
-      "--cron",
-      "* * * * *",
-      "--system-event",
-      "hi",
-    ]);
-
-    let addCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.add");
-    let params = addCall?.[2] as { sessionTarget?: string; payload?: { kind?: string } };
-    expect(params?.sessionTarget).toBe("main");
-    expect(params?.payload?.kind).toBe("systemEvent");
-
-    await runCronCommand([
-      "cron",
-      "add",
-      "--name",
-      "Isolated task",
-      "--cron",
-      "* * * * *",
-      "--message",
-      "hello",
-    ]);
-
-    addCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.add");
-    params = addCall?.[2] as { sessionTarget?: string; payload?: { kind?: string } };
-    expect(params?.sessionTarget).toBe("isolated");
-    expect(params?.payload?.kind).toBe("agentTurn");
-  });
-
-  it("supports --keep-after-run on cron add", async () => {
-    await runCronCommand([
-      "cron",
-      "add",
-      "--name",
-      "Keep me",
-      "--at",
-      "20m",
-      "--session",
-      "main",
-      "--system-event",
-      "hello",
-      "--keep-after-run",
-    ]);
-
-    const addCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.add");
-    const params = addCall?.[2] as { deleteAfterRun?: boolean };
-    expect(params?.deleteAfterRun).toBe(false);
-  });
-
-  it("includes --account on isolated cron add delivery", async () => {
-    const params = await runCronAddAndGetParams([
-      "--name",
-      "accounted add",
-      "--cron",
-      "* * * * *",
-      "--session",
-      "isolated",
-      "--message",
-      "hello",
-      "--account",
-      "  coordinator  ",
-    ]);
-    expect(params?.delivery?.mode).toBe("announce");
-    expect(params?.delivery?.accountId).toBe("coordinator");
-  });
-
-  it("rejects --account on non-isolated/systemEvent cron add", async () => {
-    await expectCronCommandExit([
-      "cron",
-      "add",
-      "--name",
-      "invalid account add",
-      "--cron",
-      "* * * * *",
-      "--session",
-      "main",
-      "--system-event",
-      "tick",
-      "--account",
-      "coordinator",
-    ]);
-  });
-
-  it.each([
-    { command: "enable" as const, expectedEnabled: true },
-    { command: "disable" as const, expectedEnabled: false },
-  ])("cron $command sets enabled=$expectedEnabled patch", async ({ command, expectedEnabled }) => {
-    const patch = await runCronSimpleAndGetUpdatePatch(command);
-    expect(patch.enabled).toBe(expectedEnabled);
-  });
-
-  it("sends agent id on cron add", async () => {
-    await runCronCommand([
-      "cron",
-      "add",
-      "--name",
-      "Agent pinned",
-      "--cron",
-      "* * * * *",
-      "--session",
-      "isolated",
-      "--message",
-      "hi",
-      "--agent",
-      "ops",
-    ]);
-
-    const addCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.add");
-    const params = addCall?.[2] as { agentId?: string };
-    expect(params?.agentId).toBe("ops");
-  });
-
-  it("sets lightContext on cron add when --light-context is passed", async () => {
-    const params = await runCronAddAndGetParams([
-      "--name",
-      "Light context",
-      "--cron",
-      "* * * * *",
-      "--session",
-      "isolated",
-      "--message",
-      "hello",
-      "--light-context",
-    ]);
-
-    expect(params?.payload?.lightContext).toBe(true);
-  });
-
-  it.each([
-    {
-      label: "omits empty model and thinking",
-      args: ["--message", "hello", "--model", "   ", "--thinking", "  "],
-      expectedModel: undefined,
-      expectedThinking: undefined,
-    },
-    {
-      label: "trims model and thinking",
-      args: ["--message", "hello", "--model", "  opus  ", "--thinking", "  high  "],
-      expectedModel: "opus",
-      expectedThinking: "high",
-    },
-  ])("cron edit $label", async ({ args, expectedModel, expectedThinking }) => {
-    const patch = await runCronEditAndGetPatch(args);
-    expect(patch?.patch?.payload?.model).toBe(expectedModel);
-    expect(patch?.patch?.payload?.thinking).toBe(expectedThinking);
-  });
-
-  it("sets and clears agent id on cron edit", async () => {
-    await runCronCommand(["cron", "edit", "job-1", "--agent", " Ops ", "--message", "hello"]);
-
-    const patch = getGatewayCallParams<{ patch?: { agentId?: unknown } }>("cron.update");
-    expect(patch?.patch?.agentId).toBe("ops");
-
-    await runCronCommand(["cron", "edit", "job-2", "--clear-agent"]);
-    const clearPatch = getGatewayCallParams<{ patch?: { agentId?: unknown } }>("cron.update");
-    expect(clearPatch?.patch?.agentId).toBeNull();
-  });
-
-  it("allows model/thinking updates without --message", async () => {
-    await runCronCommand(["cron", "edit", "job-1", "--model", "opus", "--thinking", "low"]);
-
-    const patch = getGatewayCallParams<{
-      patch?: { payload?: { kind?: string; model?: string; thinking?: string } };
-    }>("cron.update");
-
-    expect(patch?.patch?.payload?.kind).toBe("agentTurn");
-    expect(patch?.patch?.payload?.model).toBe("opus");
-    expect(patch?.patch?.payload?.thinking).toBe("low");
-  });
-
-  it("sets and clears lightContext on cron edit", async () => {
-    const setPatch = await runCronEditAndGetPatch(["--light-context", "--message", "hello"]);
-    expect(setPatch?.patch?.payload?.lightContext).toBe(true);
-
-    const clearPatch = await runCronEditAndGetPatch(["--no-light-context", "--message", "hello"]);
-    expect(clearPatch?.patch?.payload?.lightContext).toBe(false);
-  });
-
-  it("updates delivery settings without requiring --message", async () => {
-    await runCronCommand([
-      "cron",
-      "edit",
-      "job-1",
-      "--deliver",
-      "--channel",
-      "telegram",
-      "--to",
-      "19098680",
-    ]);
-
-    const patch = getGatewayCallParams<{
-      patch?: {
-        payload?: { kind?: string; message?: string };
-        delivery?: { mode?: string; channel?: string; to?: string };
-      };
-    }>("cron.update");
-
-    expect(patch?.patch?.payload?.kind).toBe("agentTurn");
-    expect(patch?.patch?.delivery?.mode).toBe("announce");
-    expect(patch?.patch?.delivery?.channel).toBe("telegram");
-    expect(patch?.patch?.delivery?.to).toBe("19098680");
-    expect(patch?.patch?.payload?.message).toBeUndefined();
-  });
-
-  it("supports --no-deliver on cron edit", async () => {
-    await runCronCommand(["cron", "edit", "job-1", "--no-deliver"]);
-
-    const patch = getGatewayCallParams<{
-      patch?: { payload?: { kind?: string }; delivery?: { mode?: string } };
-    }>("cron.update");
-
-    expect(patch?.patch?.payload?.kind).toBe("agentTurn");
-    expect(patch?.patch?.delivery?.mode).toBe("none");
-  });
-
-  it("updates delivery account without requiring --message on cron edit", async () => {
-    const patch = await runCronEditAndGetPatch(["--account", "  coordinator  "]);
-    expect(patch?.patch?.payload?.kind).toBe("agentTurn");
-    expect(patch?.patch?.delivery?.accountId).toBe("coordinator");
-    expect(patch?.patch?.delivery?.mode).toBeUndefined();
-  });
-
-  it("does not include undefined delivery fields when updating message", async () => {
-    // Update message without delivery flags - should NOT include undefined delivery fields
-    await runCronCommand(["cron", "edit", "job-1", "--message", "Updated message"]);
-
-    const patch = getGatewayCallParams<{
-      patch?: {
-        payload?: {
-          message?: string;
-          deliver?: boolean;
-          channel?: string;
-          to?: string;
-          bestEffortDeliver?: boolean;
-        };
-        delivery?: unknown;
-      };
-    }>("cron.update");
-
-    // Should include the new message
-    expect(patch?.patch?.payload?.message).toBe("Updated message");
-
-    // Should NOT include delivery fields at all (to preserve existing values)
-    expect(patch?.patch?.payload).not.toHaveProperty("deliver");
-    expect(patch?.patch?.payload).not.toHaveProperty("channel");
-    expect(patch?.patch?.payload).not.toHaveProperty("to");
-    expect(patch?.patch?.payload).not.toHaveProperty("bestEffortDeliver");
-    expect(patch?.patch).not.toHaveProperty("delivery");
-  });
-
-  it("includes delivery fields when explicitly provided with message", async () => {
-    const patch = await runCronEditAndGetPatch([
-      "--message",
-      "Updated message",
-      "--deliver",
-      "--channel",
-      "telegram",
-      "--to",
-      "19098680",
-    ]);
-
-    // Should include everything
-    expect(patch?.patch?.payload?.message).toBe("Updated message");
-    expect(patch?.patch?.delivery?.mode).toBe("announce");
-    expect(patch?.patch?.delivery?.channel).toBe("telegram");
-    expect(patch?.patch?.delivery?.to).toBe("19098680");
-  });
-
-  it.each([
-    { flag: "--best-effort-deliver", expectedBestEffort: true },
-    { flag: "--no-best-effort-deliver", expectedBestEffort: false },
-  ])("applies $flag on cron edit message updates", async ({ flag, expectedBestEffort }) => {
-    const patch = await runCronEditAndGetPatch(["--message", "Updated message", flag]);
-    expect(patch?.patch?.payload?.message).toBe("Updated message");
-    expect(patch?.patch?.delivery?.mode).toBe("announce");
-    expect(patch?.patch?.delivery?.bestEffort).toBe(expectedBestEffort);
-  });
-
-  it("sets explicit stagger for cron add", async () => {
-    const params = await runCronAddAndGetParams([
-      "--name",
-      "staggered",
+it("replaces a cron expression and stagger while retaining its timezone", async () => {
+  expect(
+    await editSchedule(
+      { kind: "cron", expr: "0 */2 * * *", tz: "UTC", staggerMs: 300_000 },
       "--cron",
       "0 * * * *",
-      "--stagger",
-      "45s",
-      "--session",
-      "main",
-      "--system-event",
-      "tick",
-    ]);
-    expect(params?.schedule?.kind).toBe("cron");
-    expect(params?.schedule?.staggerMs).toBe(45_000);
-  });
-
-  it("sets exact cron mode on add", async () => {
-    const params = await runCronAddAndGetParams([
-      "--name",
-      "exact",
-      "--cron",
-      "0 * * * *",
-      "--exact",
-      "--session",
-      "main",
-      "--system-event",
-      "tick",
-    ]);
-    expect(params?.schedule?.kind).toBe("cron");
-    expect(params?.schedule?.staggerMs).toBe(0);
-  });
-
-  it("rejects --stagger with --exact on add", async () => {
-    await expectCronCommandExit([
-      "cron",
-      "add",
-      "--name",
-      "invalid",
-      "--cron",
-      "0 * * * *",
-      "--stagger",
-      "1m",
-      "--exact",
-      "--session",
-      "main",
-      "--system-event",
-      "tick",
-    ]);
-  });
-
-  it("rejects --stagger when schedule is not cron", async () => {
-    await expectCronCommandExit([
-      "cron",
-      "add",
-      "--name",
-      "invalid",
-      "--every",
-      "10m",
       "--stagger",
       "30s",
-      "--session",
-      "main",
-      "--system-event",
-      "tick",
-    ]);
+    ),
+  ).toEqual({ schedule: { kind: "cron", expr: "0 * * * *", tz: "UTC", staggerMs: 30_000 } });
+});
+
+it.each([
+  { args: ["--stream-match", "^updated:"], match: "^updated:" },
+  { args: ["--stream-mode", "match"], match: "^ready:" },
+])("merges stream replacement metadata $args", async ({ args, match }) => {
+  expect(
+    await editSchedule(
+      { kind: "stream", command: ["node", "events.mjs"], mode: "match", match: "^ready:" },
+      "--stream-command",
+      '["node","replacement.mjs"]',
+      ...args,
+    ),
+  ).toMatchObject({
+    schedule: { kind: "stream", command: ["node", "replacement.mjs"], mode: "match", match },
   });
+});
 
-  it("sets explicit stagger for cron edit", async () => {
-    await runCronCommand(["cron", "edit", "job-1", "--cron", "0 * * * *", "--stagger", "30s"]);
-
-    const patch = getGatewayCallParams<{
-      patch?: { schedule?: { kind?: string; staggerMs?: number } };
-    }>("cron.update");
-    expect(patch?.patch?.schedule?.kind).toBe("cron");
-    expect(patch?.patch?.schedule?.staggerMs).toBe(30_000);
-  });
-
-  it("applies --exact to existing cron job without requiring --cron on edit", async () => {
-    const patch = await runCronEditWithScheduleLookup(
+it("applies exact mode without replacing the cron expression", async () => {
+  expect(
+    await editSchedule(
       { kind: "cron", expr: "0 */2 * * *", tz: "UTC", staggerMs: 300_000 },
-      ["--exact"],
-    );
-    expect(patch?.patch?.schedule).toEqual({
-      kind: "cron",
-      expr: "0 */2 * * *",
-      tz: "UTC",
-      staggerMs: 0,
-    });
-  });
+      "--exact",
+    ),
+  ).toEqual({ schedule: { kind: "cron", expr: "0 */2 * * *", tz: "UTC", staggerMs: 0 } });
+  expect(rpcParams("cron.get")).toEqual({ id: "job-1" });
+  expect(callGatewayFromCli.mock.calls.some(([method]) => method === "cron.list")).toBe(false);
+});
 
-  it("rejects --exact on edit when existing job is not cron", async () => {
-    await expectCronEditWithScheduleLookupExit({ kind: "every", everyMs: 60_000 }, ["--exact"]);
-  });
+it("rejects exact mode for stored non-cron schedules", async () => {
+  mockExistingJob({ schedule: { kind: "every", everyMs: 60_000 } });
+  await expect(parse([...EDIT, "--exact"])).rejects.toMatchObject({ name: "ExitError", code: 1 });
+  expectRuntimeErrorContaining("Current job is not a cron schedule");
+});
 
-  it("patches failure alert settings on cron edit", async () => {
-    callGatewayFromCli.mockClear();
-
-    const program = buildProgram();
-
-    await program.parseAsync(
-      [
-        "cron",
-        "edit",
-        "job-1",
-        "--failure-alert-after",
-        "3",
-        "--failure-alert-cooldown",
-        "1h",
-        "--failure-alert-channel",
-        "telegram",
-        "--failure-alert-to",
-        "19098680",
-      ],
-      { from: "user" },
-    );
-
-    const updateCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.update");
-    const patch = updateCall?.[2] as {
-      patch?: {
-        failureAlert?: { after?: number; cooldownMs?: number; channel?: string; to?: string };
-      };
-    };
-
-    expect(patch?.patch?.failureAlert?.after).toBe(3);
-    expect(patch?.patch?.failureAlert?.cooldownMs).toBe(3_600_000);
-    expect(patch?.patch?.failureAlert?.channel).toBe("telegram");
-    expect(patch?.patch?.failureAlert?.to).toBe("19098680");
-  });
-
-  it("supports --no-failure-alert on cron edit", async () => {
-    callGatewayFromCli.mockClear();
-
-    const program = buildProgram();
-
-    await program.parseAsync(["cron", "edit", "job-1", "--no-failure-alert"], {
-      from: "user",
-    });
-
-    const updateCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.update");
-    const patch = updateCall?.[2] as { patch?: { failureAlert?: boolean } };
-    expect(patch?.patch?.failureAlert).toBe(false);
-  });
-
-  it("patches failure alert mode/accountId on cron edit", async () => {
-    callGatewayFromCli.mockClear();
-
-    const program = buildProgram();
-
-    await program.parseAsync(
-      [
-        "cron",
-        "edit",
-        "job-1",
-        "--failure-alert-after",
-        "1",
-        "--failure-alert-mode",
-        "webhook",
-        "--failure-alert-account-id",
-        "bot-a",
-      ],
-      { from: "user" },
-    );
-
-    const updateCall = callGatewayFromCli.mock.calls.find((call) => call[0] === "cron.update");
-    const patch = updateCall?.[2] as {
-      patch?: {
-        failureAlert?: {
-          after?: number;
-          mode?: "announce" | "webhook";
-          accountId?: string;
-        };
-      };
-    };
-
-    expect(patch?.patch?.failureAlert?.after).toBe(1);
-    expect(patch?.patch?.failureAlert?.mode).toBe("webhook");
-    expect(patch?.patch?.failureAlert?.accountId).toBe("bot-a");
-  });
+it.each([
+  [[...AGENT_ADD, "--script", "   "], "--script must not be blank"],
+  [[...AGENT_ADD, "--webhook", "not-a-url"], "--webhook must be a valid http(s) URL"],
+  [
+    ["cron", "create", "0 2 * * *", "    code\n", "--name", "job", "--message", "code"],
+    "Pass the automation message either positionally or with --message",
+  ],
+  [
+    [...ADD, "Positional", "--system-event", "tick"],
+    "Pass the automation name either positionally or with --name",
+  ],
+  [
+    [...AGENT_ADD, "--webhook", "https://example.invalid/cron", "--to", "channel:C123"],
+    "--webhook cannot be combined with chat delivery options",
+  ],
+  [[...AGENT_ADD, "--command", "echo ok"], "Choose exactly one payload"],
+  [
+    [...ADD, "--session", "main", "--system-event", "tick", "--thread-id", "42"],
+    "require an agentTurn job or a non-main command or script job with delivery",
+  ],
+  [[...AGENT_ADD, "--thread-id", "topic-42"], "--thread-id must be a positive integer"],
+  [["cron", "list", "--agent", "   "], "--agent must not be blank"],
+  [["cron", "runs", "--id", "job-1", "--run-id", "   "], "--run-id must not be blank"],
+  [
+    ["cron", "runs", "job-1", "--id", "job-2"],
+    'Conflicting job ids: positional "job-1" and --id "job-2".',
+  ],
+  [["cron", "show", "   "], "Missing job id"],
+  [["cron", "run", "job-1", "--wait", "--poll-interval", "0ms"], "invalid --poll-interval"],
+  [[...EVENT_ADD, "--stagger", "1m", "--exact"], "Choose either --stagger or --exact"],
+  [
+    [...CREATE, "--every", "10m", "--stagger", "30s", "--system-event", "tick"],
+    "--stagger/--exact are only valid for cron schedules",
+  ],
+  [
+    [...CREATE, "--every", "10m", "--tz", "UTC", "--system-event", "tick"],
+    "--tz is only valid with --cron or offset-less --at",
+  ],
+  [
+    [
+      ...CREATE,
+      ...flags({
+        "--at": "2027-09-04T24:00:00",
+        "--tz": "America/Santiago",
+        "--message": "hello",
+      }),
+    ],
+    "OpenClaw couldn’t use that run time.",
+  ],
+  [
+    [...EDIT, "--webhook", "https://example.invalid/cron", "--announce"],
+    "Choose at most one of --announce, --no-deliver, or --webhook",
+  ],
+  [[...EDIT, "--failure-alert-after", "3x"], "Invalid --failure-alert-after"],
+  [
+    [...EDIT, "--failure-alert-include-skipped", "--failure-alert-exclude-skipped"],
+    "Use either --failure-alert-include-skipped",
+  ],
+])("rejects %j before Gateway access", async (args, error) => {
+  await expectCronCommandExit(args);
+  expectRuntimeErrorContaining(error);
+  expect(callGatewayFromCli).not.toHaveBeenCalled();
 });

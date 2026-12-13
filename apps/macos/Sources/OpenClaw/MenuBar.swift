@@ -1,464 +1,639 @@
 import AppKit
 import Darwin
+import Dispatch
 import Foundation
-import MenuBarExtraAccess
-import Observation
+import OpenClawKit
 import OSLog
-import Security
 import SwiftUI
 
+/// Routes private maintenance commands before SwiftUI constructs or activates the application.
 @main
-struct OpenClawApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var state: AppState
-    private static let logger = Logger(subsystem: "ai.openclaw", category: "app")
-    private let gatewayManager = GatewayProcessManager.shared
-    private let controlChannel = ControlChannel.shared
-    private let activityStore = WorkActivityStore.shared
-    private let connectivityCoordinator = GatewayConnectivityCoordinator.shared
-    @State private var statusItem: NSStatusItem?
-    @State private var isMenuPresented = false
-    @State private var isPanelVisible = false
-    @State private var tailscaleService = TailscaleService.shared
-
-    @MainActor
-    private func updateStatusHighlight() {
-        self.statusItem?.button?.highlight(self.isPanelVisible)
-    }
-
-    @MainActor
-    private func updateHoverHUDSuppression() {
-        HoverHUDController.shared.setSuppressed(self.isMenuPresented || self.isPanelVisible)
-    }
-
-    init() {
-        OpenClawLogging.bootstrapIfNeeded()
-
-        Self.applyAttachOnlyOverrideIfNeeded()
-        _state = State(initialValue: AppStateStore.shared)
-    }
-
-    var body: some Scene {
-        MenuBarExtra { MenuContent(state: self.state, updater: self.delegate.updaterController) } label: {
-            CritterStatusLabel(
-                isPaused: self.state.isPaused,
-                isSleeping: self.isGatewaySleeping,
-                isWorking: self.state.isWorking,
-                earBoostActive: self.state.earBoostActive,
-                blinkTick: self.state.blinkTick,
-                sendCelebrationTick: self.state.sendCelebrationTick,
-                gatewayStatus: self.gatewayManager.status,
-                animationsEnabled: self.state.iconAnimationsEnabled && !self.isGatewaySleeping,
-                iconState: self.effectiveIconState)
-        }
-        .menuBarExtraStyle(.menu)
-        .menuBarExtraAccess(isPresented: self.$isMenuPresented) { item in
-            self.statusItem = item
-            MenuSessionsInjector.shared.install(into: item)
-            self.applyStatusItemAppearance(paused: self.state.isPaused, sleeping: self.isGatewaySleeping)
-            self.installStatusItemMouseHandler(for: item)
-            self.updateHoverHUDSuppression()
-        }
-        .onChange(of: self.state.isPaused) { _, paused in
-            self.applyStatusItemAppearance(paused: paused, sleeping: self.isGatewaySleeping)
-            if self.state.connectionMode == .local {
-                self.gatewayManager.setActive(!paused)
-            } else {
-                self.gatewayManager.stop()
+enum OpenClawProcessMain {
+    static func main() {
+        if let status = OpenClawProcessEntrypoint.run(arguments: CommandLine.arguments, launchApplication: {
+            guard GatewayKeychainAccess.configure(launchPlan: .current) == 0 else {
+                fputs(
+                    "OpenClaw could not disable Keychain interaction for --no-activate. Relaunch without the flag.\n",
+                    stderr)
+                Darwin.exit(2)
             }
-        }
-        .onChange(of: self.controlChannel.state) { _, _ in
-            self.applyStatusItemAppearance(paused: self.state.isPaused, sleeping: self.isGatewaySleeping)
-        }
-        .onChange(of: self.gatewayManager.status) { _, _ in
-            self.applyStatusItemAppearance(paused: self.state.isPaused, sleeping: self.isGatewaySleeping)
-        }
-        .onChange(of: self.state.connectionMode) { _, mode in
-            Task { await ConnectionModeCoordinator.shared.apply(mode: mode, paused: self.state.isPaused) }
-            CLIInstallPrompter.shared.checkAndPromptIfNeeded(reason: "connection-mode")
-        }
-
-        Settings {
-            SettingsRootView(state: self.state, updater: self.delegate.updaterController)
-                .frame(width: SettingsTab.windowWidth, height: SettingsTab.windowHeight, alignment: .topLeading)
-                .environment(self.tailscaleService)
-        }
-        .defaultSize(width: SettingsTab.windowWidth, height: SettingsTab.windowHeight)
-        .windowResizability(.contentSize)
-        .onChange(of: self.isMenuPresented) { _, _ in
-            self.updateStatusHighlight()
-            self.updateHoverHUDSuppression()
-        }
-    }
-
-    private func applyStatusItemAppearance(paused: Bool, sleeping: Bool) {
-        self.statusItem?.button?.appearsDisabled = paused || sleeping
-    }
-
-    private static func applyAttachOnlyOverrideIfNeeded() {
-        let args = CommandLine.arguments
-        guard args.contains("--attach-only") || args.contains("--no-launchd") else { return }
-        if let error = GatewayLaunchAgentManager.setLaunchAgentWriteDisabled(true) {
-            Self.logger.error("attach-only flag failed: \(error, privacy: .public)")
-            return
-        }
-        Task {
-            _ = await GatewayLaunchAgentManager.set(
-                enabled: false,
-                bundlePath: Bundle.main.bundlePath,
-                port: GatewayEnvironment.gatewayPort())
-        }
-        Self.logger.info("attach-only flag enabled")
-    }
-
-    private var isGatewaySleeping: Bool {
-        if self.state.isPaused { return false }
-        switch self.state.connectionMode {
-        case .unconfigured:
-            return true
-        case .remote:
-            if case .connected = self.controlChannel.state { return false }
-            return true
-        case .local:
-            switch self.gatewayManager.status {
-            case .running, .starting, .attachedExisting:
-                if case .connected = self.controlChannel.state { return false }
-                return true
-            case .failed, .stopped:
-                return true
-            }
-        }
-    }
-
-    @MainActor
-    private func installStatusItemMouseHandler(for item: NSStatusItem) {
-        guard let button = item.button else { return }
-        if button.subviews.contains(where: { $0 is StatusItemMouseHandlerView }) { return }
-
-        WebChatManager.shared.onPanelVisibilityChanged = { [self] visible in
-            self.isPanelVisible = visible
-            self.updateStatusHighlight()
-            self.updateHoverHUDSuppression()
-        }
-        CanvasManager.shared.onPanelVisibilityChanged = { [self] visible in
-            self.state.canvasPanelVisible = visible
-        }
-        CanvasManager.shared.defaultAnchorProvider = { [self] in self.statusButtonScreenFrame() }
-
-        let handler = StatusItemMouseHandlerView()
-        handler.translatesAutoresizingMaskIntoConstraints = false
-        handler.onLeftClick = { [self] in
-            HoverHUDController.shared.dismiss(reason: "statusItemClick")
-            self.toggleWebChatPanel()
-        }
-        handler.onRightClick = { [self] in
-            HoverHUDController.shared.dismiss(reason: "statusItemRightClick")
-            WebChatManager.shared.closePanel()
-            self.isMenuPresented = true
-            self.updateStatusHighlight()
-        }
-        handler.onHoverChanged = { [self] inside in
-            HoverHUDController.shared.statusItemHoverChanged(
-                inside: inside,
-                anchorProvider: { [self] in self.statusButtonScreenFrame() })
-        }
-
-        button.addSubview(handler)
-        NSLayoutConstraint.activate([
-            handler.leadingAnchor.constraint(equalTo: button.leadingAnchor),
-            handler.trailingAnchor.constraint(equalTo: button.trailingAnchor),
-            handler.topAnchor.constraint(equalTo: button.topAnchor),
-            handler.bottomAnchor.constraint(equalTo: button.bottomAnchor),
-        ])
-    }
-
-    @MainActor
-    private func toggleWebChatPanel() {
-        HoverHUDController.shared.setSuppressed(true)
-        self.isMenuPresented = false
-        Task { @MainActor in
-            let sessionKey = await WebChatManager.shared.preferredSessionKey()
-            WebChatManager.shared.togglePanel(
-                sessionKey: sessionKey,
-                anchorProvider: { [self] in self.statusButtonScreenFrame() })
-        }
-    }
-
-    @MainActor
-    private func statusButtonScreenFrame() -> NSRect? {
-        guard let button = self.statusItem?.button, let window = button.window else { return nil }
-        let inWindow = button.convert(button.bounds, to: nil)
-        return window.convertToScreen(inWindow)
-    }
-
-    private var effectiveIconState: IconState {
-        let selection = self.state.iconOverride
-        if selection == .system {
-            return self.activityStore.iconState
-        }
-        let overrideState = selection.toIconState()
-        switch overrideState {
-        case let .workingMain(kind): return .overridden(kind)
-        case let .workingOther(kind): return .overridden(kind)
-        case .idle: return .idle
-        case let .overridden(kind): return .overridden(kind)
+            AppActivation.shared.configureLaunch()
+            OpenClawApp.main()
+        }) {
+            Darwin.exit(status)
         }
     }
 }
 
-/// Transparent overlay that intercepts clicks without stealing MenuBarExtra ownership.
-private final class StatusItemMouseHandlerView: NSView {
-    var onLeftClick: (() -> Void)?
-    var onRightClick: (() -> Void)?
-    var onHoverChanged: ((Bool) -> Void)?
-    private var tracking: NSTrackingArea?
+enum OpenClawProcessEntrypoint {
+    static func run(arguments: [String], bundle: Bundle = .main, launchApplication: () -> Void) -> Int32? {
+        if let status = CloudWorkerHost.runIfRequested(arguments: arguments, bundle: bundle) {
+            return status
+        }
+        if let status = ElevationExclusiveRename.runIfRequested(arguments: arguments) {
+            return status
+        }
+        if let status = ElevationFilesystemSync.runIfRequested(arguments: arguments) {
+            return status
+        }
+        launchApplication()
+        return nil
+    }
+}
 
-    override func mouseDown(with event: NSEvent) {
-        if let onLeftClick {
-            onLeftClick()
-        } else {
-            super.mouseDown(with: event)
+struct OpenClawApp: App {
+    // periphery:ignore - SwiftUI installs the application delegate through this property wrapper.
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @Environment(\.openSettings) private var openSettings
+    @State private var state: AppState
+    private static let logger = Logger(subsystem: "ai.openclaw", category: "app")
+
+    init() {
+        let launchPlan = AppLaunchRuntimePlan.current
+        if let error = AppProfile.current.validationError {
+            if launchPlan.isElevationHost {
+                fputs("OpenClaw elevation host profile is invalid: \(error.localizedDescription)\n", stderr)
+                Darwin.exit(2)
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "OpenClaw profile is invalid"
+            alert.informativeText = error.localizedDescription
+            if launchPlan.allowsActivation {
+                AppActivation.shared.presentAlert(alert)
+            } else {
+                Self.logger.error("OpenClaw profile is invalid: \(error.localizedDescription, privacy: .public)")
+            }
+            Darwin.exit(2)
+        }
+        if AppProfile.current.isActive,
+           !DeviceIdentityStore.configureStateDirectory(OpenClawPaths.stateDirURL)
+        {
+            fatalError("Device identity state root was already used before app profile configuration")
+        }
+        guard GatewayTLSStore.configureKeychainServiceSuffix(AppProfile.current.keychainServiceSuffix) else {
+            fatalError("Gateway TLS Keychain namespace was already used by another app profile")
+        }
+        OpenClawLogging.bootstrapIfNeeded()
+
+        Self.applyAttachOnlyOverrideIfNeeded(plan: launchPlan)
+        _state = State(initialValue: AppStateStore.shared)
+    }
+
+    var body: some Scene {
+        // Register before any window is opened, including connection recovery from the dashboard.
+        let openSettings = self.openSettings
+        ConnectionWindowOpener.shared.register {
+            if AppLaunchRuntimePlan.current.allowsActivation {
+                openSettings()
+            } else {
+                ConnectionWindowOpener.shared.openInBackground(state: self.state)
+            }
+        }
+        // The native Connection window is a standard macOS Settings window: toolbar tabs, fixed width,
+        // content-sized height per tab. Cmd-, still opens Dashboard settings via the replaced command.
+        return Settings {
+            ConnectionWindow(state: self.state)
+                .environment(TailscaleService.shared)
+        }
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Gateway Window…") {
+                    AppNavigationActions.newGatewayWindow()
+                }
+
+                if !self.state.nativeExperienceEnabled {
+                    Button("New Thread") {
+                        DashboardManager.shared.dispatchNativeCommand(.newSession)
+                    }
+                    .keyboardShortcut("n", modifiers: .command)
+                }
+            }
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    AppNavigationActions.openSettings()
+                }
+                .keyboardShortcut(",", modifiers: .command)
+
+                Button("Connection…") {
+                    AppNavigationActions.openConnection()
+                }
+            }
+            CommandGroup(replacing: .appInfo) {
+                Button("About OpenClaw") {
+                    AppNavigationActions.openAbout()
+                }
+            }
+            SidebarCommands()
+            CommandMenu("Navigate") {
+                Button(String(localized: "Reload")) {
+                    DashboardManager.shared.reloadDashboard()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+
+                Button("Systems") {
+                    AppNavigationActions.openSelectedWebRoute(DashboardRouteMap.systemsPagePath)
+                }
+
+                Divider()
+
+                if self.state.nativeExperienceEnabled {
+                    Button("Command Palette…") {
+                        WebChatManager.shared.showCommandPalette()
+                    }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .disabled(!WebChatManager.shared.canShowCommandPalette)
+                } else {
+                    Button("Back") {
+                        DashboardManager.shared.navigateBack()
+                    }
+                    .keyboardShortcut("[", modifiers: .command)
+
+                    Button("Forward") {
+                        DashboardManager.shared.navigateForward()
+                    }
+                    .keyboardShortcut("]", modifiers: .command)
+
+                    Divider()
+
+                    Button("Command Palette…") {
+                        DashboardManager.shared.dispatchNativeCommand(.commandPalette)
+                    }
+                    .keyboardShortcut("k", modifiers: .command)
+                }
+            }
+            DashboardGatewayCommands()
         }
     }
 
-    override func rightMouseDown(with event: NSEvent) {
-        self.onRightClick?()
-        // Do not call super; menu will be driven by isMenuPresented binding.
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        TrackingAreaSupport.resetMouseTracking(on: self, tracking: &self.tracking, owner: self)
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        self.onHoverChanged?(true)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        self.onHoverChanged?(false)
+    private static func applyAttachOnlyOverrideIfNeeded(plan: AppLaunchRuntimePlan) {
+        guard plan.attachOnly else { return }
+        if let error = GatewayLaunchAgentManager.applyAttachOnlyRuntimeOverride() {
+            self.logger.error("attach-only flag failed: \(error, privacy: .public)")
+            return
+        }
+        self.logger.info("attach-only flag enabled")
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var state: AppState?
-    private let webChatAutoLogger = Logger(subsystem: "ai.openclaw", category: "Chat")
-    let updaterController: UpdaterProviding = makeUpdaterController()
+    private var statusMenuController: StatusMenuController?
+    private lazy var dockMenu = AppDockMenu(
+        openDashboard: { [weak self] in self?.openDashboardAction() },
+        openGateway: { AppNavigationActions.openGateway($0) },
+        openSettings: { AppNavigationActions.openSettings() })
+    private var terminationCleanupTask: Task<Void, Never>?
+    private var terminationDeadlineTask: Task<Void, Never>?
+    private var credentialStartupTask: Task<Void, Never>?
+    private var credentialsReady = false
+    private var pendingOpenURLs: [URL] = []
+    private var pendingDashboardOpen = false
+    private var terminationCleanupFinished = false
+    private var profileInstanceLock: AppInstanceLock?
+    private let credentialLogger = Logger(subsystem: "ai.openclaw", category: "credentials")
+    private static func cleanUpProcesses() async {
+        let execHostCleanup = ExecApprovalsPromptServer.shared.stop()
+        let macControlCleanup = MacControlServer.shared.stop()
+        // Start tunnel retirement before helper drains can consume the quit deadline.
+        async let tunnelCleanup: Void = RemoteTunnelManager.shared.shutdown()
+        async let gatewayCleanup: Void = GatewayConnection.shared.shutdown()
+        async let profileCleanup = MacGatewayConnectionFleet.shared.shutdown()
+        // CUA must drain its worker before the node closes the daemon socket.
+        if AppLaunchRuntimePlan.current.allowsCuaComputerControl {
+            await CuaDriverHostCoordinator.shared.shutdown()
+        }
+        await TalkMLXSpeechSynthesizer.shared.shutdown()
+        await MacNodeModeCoordinator.shared.stopAndWait()
+        _ = await (tunnelCleanup, gatewayCleanup, profileCleanup)
+        await execHostCleanup?.value
+        await macControlCleanup?.value
+        DeviceCredentialAccess.close()
+    }
+
+    var openDashboardAction: @MainActor () -> Void = { AppNavigationActions.openDashboard() }
+    let updaterController: UpdaterProviding
+
+    override init() {
+        let environment = ProcessInfo.processInfo.environment
+        let hasReplacementMetadata = ApplicationRelocator.hasReplacementHandoffMetadata(
+            environment: environment)
+        let isReplacementHandoff = hasReplacementMetadata &&
+            ApplicationRelocator.acceptReplacementHandoff(environment: environment)
+        if hasReplacementMetadata, !isReplacementHandoff {
+            fputs("OpenClaw replacement handoff authentication failed.\n", stderr)
+            Darwin.exit(2)
+        }
+        let ownership = AppInstanceLock.acquire(
+            url: AppProfile.current.instanceLockURL(),
+            waitMilliseconds: isReplacementHandoff ? 5000 : 0)
+        if let exitCode = Self.processExitCode(for: ownership) {
+            fputs("OpenClaw profile is already running.\n", stderr)
+            Darwin.exit(exitCode)
+        }
+        let (profileInstanceLock, instanceOwnershipFailure): (AppInstanceLock?, String?) = switch ownership {
+        case let .acquired(lock):
+            (lock, nil)
+        case .busy:
+            (nil, nil)
+        case let .failed(message):
+            (nil, message)
+        }
+        self.profileInstanceLock = profileInstanceLock
+        self.updaterController = instanceOwnershipFailure == nil
+            ? makeUpdaterController()
+            : DisabledUpdaterController()
+        super.init()
+        if let instanceOwnershipFailure {
+            if AppLaunchRuntimePlan.current.isElevationHost {
+                fputs(
+                    "OpenClaw elevation host could not claim its instance lock: \(instanceOwnershipFailure)\n",
+                    stderr)
+                Darwin.exit(2)
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "OpenClaw could not claim its instance lock"
+            alert.informativeText = instanceOwnershipFailure
+            if AppLaunchRuntimePlan.current.allowsActivation {
+                AppActivation.shared.presentAlert(alert)
+            } else {
+                fputs("OpenClaw could not claim its instance lock: \(instanceOwnershipFailure)\n", stderr)
+            }
+            Darwin.exit(2)
+        }
+    }
+
+    static func processExitCode(for ownership: AppInstanceLockAcquisition) -> Int32? {
+        if case .busy = ownership {
+            return 0
+        }
+        return nil
+    }
+
+    func applicationWillFinishLaunching(_: Notification) {
+        // Configure presentation before URL/reopen callbacks arrive; defer their
+        // credential consumers until startup admission completes.
+        DashboardManager.shared.configure(updater: self.updaterController)
+    }
+
+    func applicationDockMenu(_: NSApplication) -> NSMenu? {
+        guard self.credentialsReady else { return nil }
+        return self.dockMenu.menu(
+            entries: DashboardManager.shared.gatewayEntries,
+            selectedTarget: AppNavigationActions.selectedGatewayTarget)
+    }
 
     func application(_: NSApplication, open urls: [URL]) {
+        guard !AppLaunchRuntimePlan.current.isElevationHost else { return }
+        guard self.terminationCleanupTask == nil else { return }
+        guard self.credentialsReady else {
+            self.pendingOpenURLs.append(contentsOf: urls)
+            return
+        }
+        self.handleOpenURLs(urls)
+    }
+
+    private func handleOpenURLs(_ urls: [URL]) {
         Task { @MainActor in
             for url in urls {
+                guard self.credentialsReady else { return }
                 await DeepLinkHandler.shared.handle(url: url)
             }
         }
     }
 
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        // Reopening is explicit user intent even after a background-only launch.
+        guard !AppLaunchRuntimePlan.current.isElevationHost else { return false }
+        guard self.terminationCleanupTask == nil else { return false }
+        guard self.credentialsReady else {
+            self.pendingDashboardOpen = true
+            return false
+        }
+        self.openDashboardAction()
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool {
+        false
+    }
+
     @MainActor
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        if self.isDuplicateInstance() {
-            NSApp.terminate(nil)
+    func applicationDidFinishLaunching(_: Notification) {
+        #if DEBUG
+        if CommandLine.arguments.contains("--swarm-chat-fixture") {
+            DockIconManager.shared.updateDockVisibility()
+            WebChatManager.shared.showSwarmFixture()
             return
         }
-        self.state = AppStateStore.shared
-        AppActivationPolicy.apply(showDockIcon: self.state?.showDockIcon ?? false)
-        if let state {
-            Task { await ConnectionModeCoordinator.shared.apply(mode: state.connectionMode, paused: state.isPaused) }
+        #endif
+        let launchPlan = AppLaunchRuntimePlan.current
+        let startUpdater: Bool
+        if !AppProfile.current.isActive, !launchPlan.isElevationHost {
+            switch ApplicationRelocator.handleLaunch() {
+            case .terminating:
+                return
+            case let .continueLaunch(shouldStartUpdater):
+                startUpdater = shouldStartUpdater && launchPlan.allowsUpdater
+            }
+        } else {
+            startUpdater = false
         }
         TerminationSignalWatcher.shared.start()
-        NodePairingApprovalPrompter.shared.start()
-        DevicePairingApprovalPrompter.shared.start()
-        ExecApprovalsPromptServer.shared.start()
-        ExecApprovalsGatewayPrompter.shared.start()
-        MacNodeModeCoordinator.shared.start()
-        VoiceWakeGlobalSettingsSync.shared.start()
-        Task { PresenceReporter.shared.start() }
-        Task { await HealthStore.shared.refresh(onDemand: true) }
-        Task { await PortGuardian.shared.sweep(mode: AppStateStore.shared.connectionMode) }
-        Task { await PeekabooBridgeHostCoordinator.shared.setEnabled(AppStateStore.shared.peekabooBridgeEnabled) }
-        self.scheduleFirstRunOnboardingIfNeeded()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            CLIInstallPrompter.shared.checkAndPromptIfNeeded(reason: "launch")
-        }
-
-        // Developer/testing helper: auto-open chat when launched with --chat (or legacy --webchat).
-        if CommandLine.arguments.contains("--chat") || CommandLine.arguments.contains("--webchat") {
-            self.webChatAutoLogger.debug("Auto-opening chat via CLI flag")
-            Task { @MainActor in
-                let sessionKey = await WebChatManager.shared.preferredSessionKey()
-                WebChatManager.shared.show(sessionKey: sessionKey)
+        self.credentialStartupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.credentialStartupTask = nil }
+            var installedService: GatewayLaunchAgentManager.InstalledServiceCLI?
+            do {
+                let root = DeviceIdentityStore.stateDirectoryURL
+                let executionRoot = OpenClawPaths.stateDirURL
+                if BundledRuntime.isBundledApp {
+                    let prepare = {
+                        try await ClientCredentialStartup.prepare(
+                            root: executionRoot,
+                            configURL: OpenClawPaths.configURL)
+                    }
+                    installedService = GatewayLaunchAgentManager.installedServiceCLI()
+                    if let replacement = await StaleGatewayServiceReplacement.detect(previous: installedService) {
+                        self.credentialLogger
+                            .info("Moving the previous build's Gateway to this build before credential preparation")
+                        try await replacement.run()
+                    }
+                    try await prepare()
+                }
+                try Task.checkCancellation()
+                // Independent native identities retain their native import owner.
+                // The shared execution root is prepared by its matching CLI first.
+                try await ClientCredentialStartup.admitAppRoots(identityRoot: root, executionRoot: executionRoot)
+                guard await MacControlServer.shared.startAndWait() else {
+                    throw GatewayHostingError(message: "The local credential control server could not start.")
+                }
+                try Task.checkCancellation()
+                if startUpdater {
+                    if OpenClawConfigFile.gatewayUpdateChannel() == nil {
+                        self.updaterController.startAfterResolvingGatewayUpdateChannel()
+                    } else {
+                        self.updaterController.start()
+                    }
+                }
+                self.finishLaunchingWithCredentials(launchPlan: launchPlan)
+                self.credentialsReady = true
+                if self.pendingDashboardOpen {
+                    self.pendingDashboardOpen = false
+                    self.openDashboardAction()
+                }
+                let pendingURLs = self.pendingOpenURLs
+                self.pendingOpenURLs.removeAll()
+                self.handleOpenURLs(pendingURLs)
+            } catch {
+                self.pendingOpenURLs.removeAll()
+                self.pendingDashboardOpen = false
+                DeviceCredentialAccess.close()
+                guard !Task.isCancelled else { return }
+                self.credentialLogger
+                    .error("Credential startup failed: \(error.localizedDescription, privacy: .public)")
+                self.showCredentialStartupFailure(error, installedService: installedService)
             }
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    static func credentialStartupAlert(
+        for error: Error,
+        installedService: GatewayLaunchAgentManager.InstalledServiceCLI?) -> (title: String, message: String)
+    {
+        if let update = error as? StaleGatewayServiceReplacement.Failure {
+            return (String(localized: "OpenClaw could not update its Gateway"), update.message)
+        }
+        if let mismatch = error as? NewerStateSchemaError {
+            return (String(localized: "OpenClaw app update required"), mismatch.localizedDescription)
+        }
+        if error is ClientCredentialStartup.GatewayServiceSchemaRefusal, let installedService,
+           !installedService.usesAppManagedCLI
+        {
+            return (
+                String(localized: "The macOS app and Gateway are on different versions"),
+                String(localized: "Run openclaw update."))
+        }
+        return (
+            String(localized: "OpenClaw client credentials need recovery"),
+            "Quit OpenClaw, run openclaw doctor --fix with the matching CLI, then reopen OpenClaw. " +
+                "If you restored a backup, restore its matching client credentials too.")
+    }
+
+    private func showCredentialStartupFailure(
+        _ error: Error, installedService: GatewayLaunchAgentManager.InstalledServiceCLI?)
+    {
+        let (title, message) = Self.credentialStartupAlert(for: error, installedService: installedService)
+        self.credentialLogger.error("\(title, privacy: .public). \(message, privacy: .public)")
+        if AppLaunchRuntimePlan.current.allowsActivation {
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = title
+            alert.informativeText = message
+            if error is NewerStateSchemaError,
+               let releases = URL(string: "https://github.com/openclaw/openclaw/releases")
+            {
+                // This path cannot depend on Sparkle or Gateway credentials having started.
+                alert.addButton(withTitle: "Open Downloads")
+                alert.addButton(withTitle: "Quit")
+                AppActivation.shared.presentAlert(alert) { response in
+                    if response == .alertFirstButtonReturn {
+                        AppActivation.shared.open(releases)
+                    }
+                }
+            } else {
+                AppActivation.shared.presentAlert(alert)
+            }
+        } else {
+            fputs("\(title). \(message)\n", stderr)
+        }
+        Self.requestTermination()
+    }
+
+    private func finishLaunchingWithCredentials(launchPlan: AppLaunchRuntimePlan) {
+        // Remote startup can spawn an SSH child. Admit tunnel work only after the
+        // singleton check so a short-lived handoff process cannot orphan that child.
+        GatewayEndpointStore.admitPrimaryAppLaunch()
+        ChromeExtensionSetup.shared.start(plan: launchPlan)
+        GatewayConnectivityCoordinator.shared.start()
+        let state = AppStateStore.shared
+        MacNodeModeCoordinator.prepareNodeIdentityProfile(
+            isExistingInstallation: state.onboardingSeen || state.connectionMode != .unconfigured)
+        DockIconManager.shared.updateDockVisibility()
+        if launchPlan.allowsInteractiveServices {
+            BundledRuntime.refreshOwnedMacCLILink(
+                allowsPersistentIntegration: ApplicationRelocator.currentBundleAllowsPersistentIntegration())
+            let controller = StatusMenuController(state: state, updater: updaterController)
+            controller.start()
+            self.statusMenuController = controller
+        }
+        let shouldWaitForConnection = state.connectionMode != .unconfigured
+        if !shouldWaitForConnection, launchPlan.allowsAutomaticPresentation {
+            Task { @MainActor in
+                await self.scheduleFirstRunOnboardingIfNeeded()
+            }
+        }
+        Task { @MainActor in
+            // Validate PATH selection before local startup. Existing installs may not
+            // have the validation cache yet, and a stale external CLI must not win.
+            if state.connectionMode == .local ||
+                (state.connectionMode == .remote && state.hostsLocalGatewayWithRemotePrimary)
+            {
+                _ = await CLIInstaller.status()
+            }
+            await ConnectionModeCoordinator.shared.apply(
+                mode: state.connectionMode,
+                paused: state.isPaused)
+            guard launchPlan.allowsAutomaticPresentation else { return }
+            if shouldWaitForConnection {
+                await self.scheduleFirstRunOnboardingIfNeeded()
+            }
+            // Attachment must settle before deciding whether this app needs to install a CLI.
+            if !PostUpdateController.shared.startIfNeeded() {
+                CLIInstallPrompter.shared.checkAndPromptIfNeeded()
+            }
+        }
+        MacNodeModeCoordinator.shared.start()
+        if launchPlan.allowsInteractiveServices {
+            GatewayBrowserSignInCoordinator.shared.start()
+            GatewaysMainMenu.shared.install()
+            BackgroundSessionNotifications.shared.start()
+            NodePairingApprovalPrompter.shared.start()
+            DevicePairingApprovalPrompter.shared.start()
+            ExecApprovalsPromptServer.shared.start()
+            ExecApprovalsGatewayPrompter.shared.start()
+            CookieSyncManager.shared.start(state: state)
+            VoiceWakeGlobalSettingsSync.shared.start()
+            QuickChatController.shared.start()
+        }
+        Task { PresenceReporter.shared.start() }
+        Task { await HealthStore.shared.refresh(onDemand: true) }
+        Task { await PortGuardian.shared.reapOrphanedTunnels() }
+        AppStateStore.shared.applyComputerControlHostState()
+        if launchPlan.allowsAutomaticPresentation {
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                DashboardManager.shared.preloadIfConfigured()
+            }
+        }
+
+        #if DEBUG
+        // Screenshot/demo helper: show the pairing panel with sample requests.
+        if launchPlan.allowsAutomaticPresentation,
+           ProcessInfo.processInfo.environment["OPENCLAW_DEBUG_PAIRING_DEMO"] == "1"
+        {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                DebugActions.showPairingPanelDemo()
+            }
+        }
+        #endif
+        // Developer/testing helper: auto-open chat when launched with --chat (or legacy --webchat).
+        if launchPlan.shouldAutoOpenChat(arguments: CommandLine.arguments) {
+            AppNavigationActions.openChat()
+        }
+        if launchPlan.shouldAutoOpenDashboard(arguments: CommandLine.arguments) {
+            AppNavigationActions.openDashboard(userGesture: false)
+        }
+    }
+
+    func applicationWillTerminate(_: Notification) {
+        ChromeExtensionSetup.shared.stop()
+        BackgroundSessionNotifications.shared.stop()
+        self.statusMenuController?.stop()
+        QuickChatController.shared.stop()
         PresenceReporter.shared.stop()
         NodePairingApprovalPrompter.shared.stop()
         DevicePairingApprovalPrompter.shared.stop()
         ExecApprovalsPromptServer.shared.stop()
+        MacControlServer.shared.stop()
         ExecApprovalsGatewayPrompter.shared.stop()
         MacNodeModeCoordinator.shared.stop()
+        CookieSyncManager.shared.stop()
         TerminationSignalWatcher.shared.stop()
         VoiceWakeGlobalSettingsSync.shared.stop()
+        DashboardManager.shared.close()
         WebChatManager.shared.close()
-        WebChatManager.shared.resetTunnels()
-        Task { await RemoteTunnelManager.shared.stopAll() }
-        Task { await GatewayConnection.shared.shutdown() }
-        Task { await PeekabooBridgeHostCoordinator.shared.stop() }
     }
 
-    @MainActor
-    private func scheduleFirstRunOnboardingIfNeeded() {
-        let seenVersion = UserDefaults.standard.integer(forKey: onboardingVersionKey)
-        let shouldShow = seenVersion < currentOnboardingVersion || !AppStateStore.shared.onboardingSeen
-        guard shouldShow else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            OnboardingController.shared.show()
+    static func requestTermination() {
+        // terminateLater spins a nested AppKit loop. Calling terminate on the main
+        // dispatch queue prevents that loop from running MainActor cleanup or its deadline.
+        NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0, inModes: [.common])
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if self.terminationCleanupFinished {
+            return .terminateNow
         }
-    }
-
-    private func isDuplicateInstance() -> Bool {
-        guard let bundleID = Bundle.main.bundleIdentifier else { return false }
-        let running = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == bundleID }
-        return running.count > 1
-    }
-}
-
-// MARK: - Sparkle updater (disabled for unsigned/dev builds)
-
-@MainActor
-protocol UpdaterProviding: AnyObject {
-    var automaticallyChecksForUpdates: Bool { get set }
-    var automaticallyDownloadsUpdates: Bool { get set }
-    var isAvailable: Bool { get }
-    var updateStatus: UpdateStatus { get }
-    func checkForUpdates(_ sender: Any?)
-}
-
-/// No-op updater used for debug/dev runs to suppress Sparkle dialogs.
-final class DisabledUpdaterController: UpdaterProviding {
-    var automaticallyChecksForUpdates: Bool = false
-    var automaticallyDownloadsUpdates: Bool = false
-    let isAvailable: Bool = false
-    let updateStatus = UpdateStatus()
-    func checkForUpdates(_: Any?) {}
-}
-
-@MainActor
-@Observable
-final class UpdateStatus {
-    static let disabled = UpdateStatus()
-    var isUpdateReady: Bool
-
-    init(isUpdateReady: Bool = false) {
-        self.isUpdateReady = isUpdateReady
-    }
-}
-
-#if canImport(Sparkle)
-import Sparkle
-
-@MainActor
-final class SparkleUpdaterController: NSObject, UpdaterProviding {
-    private lazy var controller = SPUStandardUpdaterController(
-        startingUpdater: false,
-        updaterDelegate: self,
-        userDriverDelegate: nil)
-    let updateStatus = UpdateStatus()
-
-    init(savedAutoUpdate: Bool) {
-        super.init()
-        let updater = self.controller.updater
-        updater.automaticallyChecksForUpdates = savedAutoUpdate
-        updater.automaticallyDownloadsUpdates = savedAutoUpdate
-        self.controller.startUpdater()
-    }
-
-    var automaticallyChecksForUpdates: Bool {
-        get { self.controller.updater.automaticallyChecksForUpdates }
-        set { self.controller.updater.automaticallyChecksForUpdates = newValue }
-    }
-
-    var automaticallyDownloadsUpdates: Bool {
-        get { self.controller.updater.automaticallyDownloadsUpdates }
-        set { self.controller.updater.automaticallyDownloadsUpdates = newValue }
-    }
-
-    var isAvailable: Bool {
-        true
-    }
-
-    func checkForUpdates(_ sender: Any?) {
-        self.controller.checkForUpdates(sender)
-    }
-
-    func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
-        self.updateStatus.isUpdateReady = true
-    }
-
-    func updater(_ updater: SPUUpdater, failedToDownloadUpdate item: SUAppcastItem, error: Error) {
-        self.updateStatus.isUpdateReady = false
-    }
-
-    func userDidCancelDownload(_ updater: SPUUpdater) {
-        self.updateStatus.isUpdateReady = false
-    }
-
-    func updater(
-        _ updater: SPUUpdater,
-        userDidMakeChoice choice: SPUUserUpdateChoice,
-        forUpdate updateItem: SUAppcastItem,
-        state: SPUUserUpdateState)
-    {
-        switch choice {
-        case .install, .skip:
-            self.updateStatus.isUpdateReady = false
-        case .dismiss:
-            self.updateStatus.isUpdateReady = (state.stage == .downloaded)
-        @unknown default:
-            self.updateStatus.isUpdateReady = false
+        guard self.terminationCleanupTask == nil else {
+            return .terminateLater
         }
+        self.credentialsReady = false
+        self.pendingOpenURLs.removeAll()
+        self.pendingDashboardOpen = false
+        // AppKit will not tear down onboarding while its sheet remains attached.
+        // Retire it before terminateLater starts the asynchronous cleanup loop.
+        OnboardingController.shared.close()
+        let cleanupDeadline = AppTerminationTiming.cleanupDeadlineSeconds(
+            hasAppHostedGateway: GatewayProcessManager.shared.hasAppHostedGateway,
+            operationTimeout: GatewayProcessManager.shared.gatewayOperationShutdownTimeout)
+        let credentialStartup = self.credentialStartupTask
+        credentialStartup?.cancel()
+        self.terminationCleanupTask = Task { @MainActor [weak self] in
+            // Settle the migration child before releasing credentials; a late
+            // startup completion must not reacquire custody during shutdown.
+            await credentialStartup?.value
+            async let hostedGatewayCleanup: Void = GatewayProcessManager.shared.shutdownAppHostedGateway()
+            async let composerDraftSave: Void = WebChatManager.shared.persistComposerDrafts()
+            async let quickChatDraftSave: Void = QuickChatController.shared.model.persistDrafts()
+            async let processCleanupResult: Void = Self.cleanUpProcesses()
+            async let bridgeCleanupResult: Void = PeekabooBridgeHostCoordinator.shared.shutdown()
+            _ = await (
+                hostedGatewayCleanup,
+                processCleanupResult,
+                bridgeCleanupResult,
+                composerDraftSave,
+                quickChatDraftSave)
+            self?.finishTerminationCleanup(for: sender)
+        }
+        self.terminationDeadlineTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(cleanupDeadline))
+            guard !Task.isCancelled else { return }
+            self?.finishTerminationCleanup(for: sender)
+        }
+        return .terminateLater
+    }
+
+    private func finishTerminationCleanup(for sender: NSApplication) {
+        guard !self.terminationCleanupFinished else { return }
+        // Cleanup may ignore cancellation while transport or input teardown is stuck.
+        // The deadline replies without awaiting that loser; this gate keeps the reply single.
+        self.terminationCleanupFinished = true
+        self.terminationCleanupTask?.cancel()
+        self.terminationDeadlineTask?.cancel()
+        self.terminationCleanupTask = nil
+        self.terminationDeadlineTask = nil
+        sender.reply(toApplicationShouldTerminate: true)
+    }
+
+    private func scheduleFirstRunOnboardingIfNeeded() async {
+        OnboardingFirstRun.presentIfNeeded(
+            connectionMode: AppStateStore.shared.connectionMode,
+            onboardingSeen: AppStateStore.shared.onboardingSeen,
+            onboardingVersion: AppDefaults.standard.integer(forKey: onboardingVersionKey),
+            joinedClaw: MacOpenClawIDJoinCompletion.primaryIsJoinedClaw(
+                mode: AppStateStore.shared.connectionMode,
+                remoteUrl: AppStateStore.shared.remoteUrl),
+            removedClaw: MacOpenClawIDFeature.isEnabled && MacOpenClawIDDeviceStore.shared.lastRemoval() != nil,
+            markComplete: { OnboardingController.markComplete() },
+            show: {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    guard !AppStateStore.shared.onboardingSeen else { return }
+                    OnboardingController.shared.show()
+                }
+            },
+            openDashboard: { AppNavigationActions.openDashboard() },
+            showRemoval: { DashboardManager.shared.showFailure(OpenClawIDNodeTransportError.removed) })
     }
 }
-
-extension SparkleUpdaterController: SPUUpdaterDelegate {}
-
-private func isDeveloperIDSigned(bundleURL: URL) -> Bool {
-    var staticCode: SecStaticCode?
-    guard SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess,
-          let code = staticCode
-    else { return false }
-
-    var infoCF: CFDictionary?
-    guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
-          let info = infoCF as? [String: Any],
-          let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate],
-          let leaf = certs.first
-    else {
-        return false
-    }
-
-    if let summary = SecCertificateCopySubjectSummary(leaf) as String? {
-        return summary.hasPrefix("Developer ID Application:")
-    }
-    return false
-}
-
-@MainActor
-private func makeUpdaterController() -> UpdaterProviding {
-    let bundleURL = Bundle.main.bundleURL
-    let isBundledApp = bundleURL.pathExtension == "app"
-    guard isBundledApp, isDeveloperIDSigned(bundleURL: bundleURL) else { return DisabledUpdaterController() }
-
-    let defaults = UserDefaults.standard
-    let autoUpdateKey = "autoUpdateEnabled"
-    // Default to true; honor the user's last choice otherwise.
-    let savedAutoUpdate = (defaults.object(forKey: autoUpdateKey) as? Bool) ?? true
-    return SparkleUpdaterController(savedAutoUpdate: savedAutoUpdate)
-}
-#else
-@MainActor
-private func makeUpdaterController() -> UpdaterProviding {
-    DisabledUpdaterController()
-}
-#endif

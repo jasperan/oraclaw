@@ -1,250 +1,251 @@
-import { DEFAULT_MODEL, DEFAULT_PROVIDER } from "../agents/defaults.js";
+/** Command-registry facade for native specs, text aliases, argument parsing, and menus. */
+import { expectDefined } from "@openclaw/normalization-core";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { resolveAgentConfig } from "../agents/agent-scope-config.js";
+import { DEFAULT_PROVIDER } from "../agents/defaults.js";
 import { resolveConfiguredModelRef } from "../agents/model-selection.js";
-import type { SkillCommandSpec } from "../agents/skills.js";
-import { isCommandFlagEnabled } from "../config/commands.js";
+import { buildThinkingCatalog } from "../agents/model-thinking-default-core.js";
+import { getChannelPlugin, getLoadedChannelPlugin } from "../channels/plugins/index.js";
+import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
+import { loadSessionEntryReadOnly } from "../config/sessions/session-accessor.js";
+import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
 import type { OpenClawConfig } from "../config/types.js";
-import { escapeRegExp } from "../utils.js";
-import { getChatCommands, getNativeCommandSurfaces } from "./commands-registry.data.js";
+import { isActiveRunSafePluginCommand } from "../plugins/plugin-command-runtime.js";
+import { warnPluginSdkDeprecation } from "../plugins/sdk-deprecation.js";
+import type { SkillCommandSpec } from "../skills/types.js";
+import type { CommandTurnContext } from "./command-turn-context.js";
+import { listChatCommands, listChatCommandsForConfig } from "./commands-registry-list.js";
+import { resolveTextCommand } from "./commands-registry-normalize.js";
+import { getChatCommands } from "./commands-registry.data.js";
 import type {
   ChatCommandDefinition,
   CommandArgChoiceContext,
   CommandArgDefinition,
-  CommandArgMenuSpec,
   CommandArgValues,
   CommandArgs,
-  CommandDetection,
-  CommandNormalizeOptions,
   NativeCommandSpec,
-  ShouldHandleTextCommandsParams,
 } from "./commands-registry.types.js";
+
+export { listChatCommands, listChatCommandsForConfig } from "./commands-registry-list.js";
+
+export {
+  maybeResolveTextAlias,
+  normalizeCommandBody,
+  resolveTextCommand,
+} from "./commands-registry-normalize.js";
+
+export { shouldHandleTextCommands } from "./commands-text-routing.js";
 
 export type {
   ChatCommandDefinition,
-  CommandArgChoiceContext,
   CommandArgDefinition,
-  CommandArgMenuSpec,
   CommandArgValues,
   CommandArgs,
-  CommandDetection,
   CommandNormalizeOptions,
-  CommandScope,
   NativeCommandSpec,
-  ShouldHandleTextCommandsParams,
 } from "./commands-registry.types.js";
 
-type TextAliasSpec = {
-  key: string;
-  canonical: string;
-  acceptsArgs: boolean;
+type NativeCommandProviderLookupOptions = {
+  includeBundledChannelFallback?: boolean;
 };
 
-let cachedTextAliasMap: Map<string, TextAliasSpec> | null = null;
-let cachedTextAliasCommands: ChatCommandDefinition[] | null = null;
-let cachedDetection: CommandDetection | undefined;
-let cachedDetectionCommands: ChatCommandDefinition[] | null = null;
-
-function getTextAliasMap(): Map<string, TextAliasSpec> {
-  const commands = getChatCommands();
-  if (cachedTextAliasMap && cachedTextAliasCommands === commands) {
-    return cachedTextAliasMap;
-  }
-  const map = new Map<string, TextAliasSpec>();
-  for (const command of commands) {
-    // Canonicalize to the *primary* text alias, not `/${key}`. Some command keys are
-    // internal identifiers (e.g. `dock:telegram`) while the public text command is
-    // the alias (e.g. `/dock-telegram`).
-    const canonical = command.textAliases[0]?.trim() || `/${command.key}`;
-    const acceptsArgs = Boolean(command.acceptsArgs);
-    for (const alias of command.textAliases) {
-      const normalized = alias.trim().toLowerCase();
-      if (!normalized) {
-        continue;
-      }
-      if (!map.has(normalized)) {
-        map.set(normalized, { key: command.key, canonical, acceptsArgs });
-      }
-    }
-  }
-  cachedTextAliasMap = map;
-  cachedTextAliasCommands = commands;
-  return map;
-}
-
-function buildSkillCommandDefinitions(skillCommands?: SkillCommandSpec[]): ChatCommandDefinition[] {
-  if (!skillCommands || skillCommands.length === 0) {
-    return [];
-  }
-  return skillCommands.map((spec) => ({
-    key: `skill:${spec.skillName}`,
-    nativeName: spec.name,
-    description: spec.description,
-    textAliases: [`/${spec.name}`],
-    acceptsArgs: true,
-    argsParsing: "none",
-    scope: "both",
-  }));
-}
-
-export function listChatCommands(params?: {
-  skillCommands?: SkillCommandSpec[];
-}): ChatCommandDefinition[] {
-  const commands = getChatCommands();
-  if (!params?.skillCommands?.length) {
-    return [...commands];
-  }
-  return [...commands, ...buildSkillCommandDefinitions(params.skillCommands)];
-}
-
-export function isCommandEnabled(cfg: OpenClawConfig, commandKey: string): boolean {
-  if (commandKey === "config") {
-    return isCommandFlagEnabled(cfg, "config");
-  }
-  if (commandKey === "debug") {
-    return isCommandFlagEnabled(cfg, "debug");
-  }
-  if (commandKey === "bash") {
-    return isCommandFlagEnabled(cfg, "bash");
-  }
-  return true;
-}
-
-export function listChatCommandsForConfig(
-  cfg: OpenClawConfig,
-  params?: { skillCommands?: SkillCommandSpec[] },
-): ChatCommandDefinition[] {
-  const base = getChatCommands().filter((command) => isCommandEnabled(cfg, command.key));
-  if (!params?.skillCommands?.length) {
-    return base;
-  }
-  return [...base, ...buildSkillCommandDefinitions(params.skillCommands)];
-}
-
-const NATIVE_NAME_OVERRIDES: Record<string, Record<string, string>> = {
-  discord: {
-    tts: "voice",
-  },
-  slack: {
-    // Slack reserves /status — registering it returns "invalid name"
-    // and invalidates the entire slash_commands manifest array.
-    status: "agentstatus",
-  },
-};
-
-function resolveNativeName(command: ChatCommandDefinition, provider?: string): string | undefined {
-  if (!command.nativeName) {
-    return undefined;
-  }
-  if (provider) {
-    const override = NATIVE_NAME_OVERRIDES[provider]?.[command.key];
-    if (override) {
-      return override;
-    }
-  }
-  return command.nativeName;
-}
-
-function toNativeCommandSpec(command: ChatCommandDefinition, provider?: string): NativeCommandSpec {
-  return {
-    name: resolveNativeName(command, provider) ?? command.key,
-    description: command.description,
-    acceptsArgs: Boolean(command.acceptsArgs),
-    args: command.args,
+function createNativeCommandNameMapper(
+  provider?: string,
+  options?: NativeCommandProviderLookupOptions,
+): (command: ChatCommandDefinition) => string[] {
+  // Registry state is lifecycle-owned, so resolve the adapter once per list or lookup operation.
+  const resolveNativeCommandName = !provider
+    ? undefined
+    : (options?.includeBundledChannelFallback === false
+        ? getLoadedChannelPlugin(provider)
+        : getChannelPlugin(provider)
+      )?.commands?.resolveNativeCommandName;
+  return (command) => {
+    const primary = command.nativeName
+      ? (resolveNativeCommandName?.({
+          commandKey: command.key,
+          defaultName: command.nativeName,
+        }) ?? command.nativeName)
+      : undefined;
+    return [primary, ...(command.nativeAliases ?? [])].filter((name): name is string =>
+      Boolean(name),
+    );
   };
+}
+
+export function supportsNativeProvider(command: ChatCommandDefinition, provider?: string): boolean {
+  if (!command.nativeProviders?.length) {
+    return true;
+  }
+  const normalizedProvider = normalizeOptionalLowercaseString(provider);
+  if (!normalizedProvider) {
+    return false;
+  }
+  return command.nativeProviders.some(
+    (candidate) => normalizeOptionalLowercaseString(candidate) === normalizedProvider,
+  );
 }
 
 function listNativeSpecsFromCommands(
   commands: ChatCommandDefinition[],
   provider?: string,
+  options?: NativeCommandProviderLookupOptions,
 ): NativeCommandSpec[] {
+  const mapNativeCommandNames = createNativeCommandNameMapper(provider, options);
   return commands
-    .filter((command) => command.scope !== "text" && command.nativeName)
-    .map((command) => toNativeCommandSpec(command, provider));
+    .filter(
+      (command) =>
+        command.scope !== "text" && command.nativeName && supportsNativeProvider(command, provider),
+    )
+    .flatMap((command) =>
+      mapNativeCommandNames(command).map((name, index) => {
+        const nativeSpec: NativeCommandSpec = {
+          name,
+          description: command.description,
+          acceptsArgs: Boolean(command.acceptsArgs),
+        };
+        // Native aliases carry the same payload shape but are marked for channel registration.
+        if (index > 0) {
+          nativeSpec.isAlias = true;
+        }
+        if (command.args) {
+          nativeSpec.args = command.args;
+        }
+        if (command.descriptionLocalizations) {
+          nativeSpec.descriptionLocalizations = command.descriptionLocalizations;
+        }
+        return nativeSpec;
+      }),
+    );
 }
 
-export function listNativeCommandSpecs(params?: {
-  skillCommands?: SkillCommandSpec[];
-  provider?: string;
-}): NativeCommandSpec[] {
+/** Lists native command specs registered for a provider, including skill commands. */
+export function listNativeCommandSpecs(
+  params?: {
+    skillCommands?: SkillCommandSpec[];
+    provider?: string;
+  } & NativeCommandProviderLookupOptions,
+): NativeCommandSpec[] {
   return listNativeSpecsFromCommands(
     listChatCommands({ skillCommands: params?.skillCommands }),
     params?.provider,
+    params,
   );
 }
 
+/** Lists native command specs that are enabled for the provided config. */
 export function listNativeCommandSpecsForConfig(
   cfg: OpenClawConfig,
-  params?: { skillCommands?: SkillCommandSpec[]; provider?: string },
+  params?: {
+    skillCommands?: SkillCommandSpec[];
+    provider?: string;
+  } & NativeCommandProviderLookupOptions,
 ): NativeCommandSpec[] {
-  return listNativeSpecsFromCommands(listChatCommandsForConfig(cfg, params), params?.provider);
+  return listNativeSpecsFromCommands(
+    listChatCommandsForConfig(cfg, params),
+    params?.provider,
+    params,
+  );
 }
 
+export function mergeNativeCommandSpecs(params: {
+  primary: readonly NativeCommandSpec[];
+  secondary: readonly NativeCommandSpec[];
+  reservedSecondaryNames?: ReadonlySet<string>;
+  onCollision?: (normalizedName: string) => void;
+}): NativeCommandSpec[] {
+  const merged: NativeCommandSpec[] = [];
+  const names = new Set<string>();
+  for (const [specs, reportCollision] of [
+    [params.primary, false],
+    [params.secondary, true],
+  ] as const) {
+    for (const spec of specs) {
+      const normalizedName = normalizeOptionalLowercaseString(spec.name);
+      if (!normalizedName) {
+        continue;
+      }
+      if (
+        names.has(normalizedName) ||
+        (reportCollision && params.reservedSecondaryNames?.has(normalizedName))
+      ) {
+        if (reportCollision) {
+          params.onCollision?.(normalizedName);
+        }
+        continue;
+      }
+      names.add(normalizedName);
+      merged.push(spec);
+    }
+  }
+  return merged;
+}
+
+/** Finds a command definition by provider-native command name or native alias. */
 export function findCommandByNativeName(
   name: string,
   provider?: string,
+  options?: NativeCommandProviderLookupOptions,
 ): ChatCommandDefinition | undefined {
-  const normalized = name.trim().toLowerCase();
+  const normalized = normalizeOptionalLowercaseString(name);
+  if (!normalized) {
+    return undefined;
+  }
+  const mapNativeCommandNames = createNativeCommandNameMapper(provider, options);
   return getChatCommands().find(
     (command) =>
       command.scope !== "text" &&
-      resolveNativeName(command, provider)?.toLowerCase() === normalized,
+      supportsNativeProvider(command, provider) &&
+      mapNativeCommandNames(command).some(
+        (nativeName) => normalizeOptionalLowercaseString(nativeName) === normalized,
+      ),
   );
 }
 
-export function buildCommandText(commandName: string, args?: string): string {
-  const trimmedArgs = args?.trim();
-  return trimmedArgs ? `/${commandName} ${trimmedArgs}` : `/${commandName}`;
+/** Returns true only when the command owner permits handler work beside an active run. */
+export function isActiveRunSafeCommandTurn(params: {
+  commandTurn: CommandTurnContext;
+  cfg: OpenClawConfig;
+  provider?: string;
+}): boolean {
+  const { commandTurn } = params;
+  if (
+    (commandTurn.kind !== "native" && commandTurn.kind !== "text-slash") ||
+    !commandTurn.authorized
+  ) {
+    return false;
+  }
+  const command =
+    commandTurn.kind === "native"
+      ? commandTurn.commandName
+        ? findCommandByNativeName(commandTurn.commandName, params.provider, {
+            includeBundledChannelFallback: false,
+          })
+        : undefined
+      : (
+          resolveTextCommand(commandTurn.body ?? "", params.cfg) ??
+          (commandTurn.commandName
+            ? resolveTextCommand(`/${commandTurn.commandName}`, params.cfg)
+            : null)
+        )?.command;
+  if (!command) {
+    return isActiveRunSafePluginCommand(commandTurn.body ?? `/${commandTurn.commandName ?? ""}`, {
+      channel: params.provider ?? "",
+    });
+  }
+  const policy = command.activeRunSafe;
+  if (policy === undefined) {
+    return false;
+  }
+  if (policy === true) {
+    return true;
+  }
+  // Argument-scoped safety needs the typed arguments; a body that is not this command is not safe.
+  const typed = resolveTextCommand(commandTurn.body ?? "", params.cfg);
+  return typed?.command.key === command.key && policy(typed.args ?? "");
 }
 
-function parsePositionalArgs(definitions: CommandArgDefinition[], raw: string): CommandArgValues {
-  const values: CommandArgValues = {};
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return values;
-  }
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
-  let index = 0;
-  for (const definition of definitions) {
-    if (index >= tokens.length) {
-      break;
-    }
-    if (definition.captureRemaining) {
-      values[definition.name] = tokens.slice(index).join(" ");
-      index = tokens.length;
-      break;
-    }
-    values[definition.name] = tokens[index];
-    index += 1;
-  }
-  return values;
-}
-
-function formatPositionalArgs(
-  definitions: CommandArgDefinition[],
-  values: CommandArgValues,
-): string | undefined {
-  const parts: string[] = [];
-  for (const definition of definitions) {
-    const value = values[definition.name];
-    if (value == null) {
-      continue;
-    }
-    let rendered: string;
-    if (typeof value === "string") {
-      rendered = value.trim();
-    } else {
-      rendered = String(value);
-    }
-    if (!rendered) {
-      continue;
-    }
-    parts.push(rendered);
-    if (definition.captureRemaining) {
-      break;
-    }
-  }
-  return parts.length > 0 ? parts.join(" ") : undefined;
-}
-
+/** Parses raw command arguments according to the command definition. */
 export function parseCommandArgs(
   command: ChatCommandDefinition,
   raw?: string,
@@ -256,12 +257,23 @@ export function parseCommandArgs(
   if (!command.args || command.argsParsing === "none") {
     return { raw: trimmed };
   }
-  return {
-    raw: trimmed,
-    values: parsePositionalArgs(command.args, trimmed),
-  };
+  const values: CommandArgValues = {};
+  const tokens = trimmed.split(/\s+/);
+  for (const [index, definition] of command.args.entries()) {
+    if (index >= tokens.length) {
+      break;
+    }
+    if (definition.captureRemaining) {
+      // CaptureRemaining keeps freeform prompts intact after the fixed leading args.
+      values[definition.name] = tokens.slice(index).join(" ");
+      break;
+    }
+    values[definition.name] = expectDefined(tokens[index], "command argument token");
+  }
+  return { raw: trimmed, values };
 }
 
+/** Serializes parsed command arguments back into a raw argument string. */
 export function serializeCommandArgs(
   command: ChatCommandDefinition,
   args?: CommandArgs,
@@ -279,252 +291,202 @@ export function serializeCommandArgs(
   if (command.formatArgs) {
     return command.formatArgs(args.values);
   }
-  return formatPositionalArgs(command.args, args.values);
+  const values = args.values;
+  const parts: string[] = [];
+  for (const definition of command.args) {
+    const value = values[definition.name];
+    if (value == null) {
+      continue;
+    }
+    const rendered = typeof value === "string" ? value.trim() : String(value);
+    if (!rendered) {
+      continue;
+    }
+    parts.push(rendered);
+    if (definition.captureRemaining) {
+      break;
+    }
+  }
+  return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
+/** Builds slash-command text from a command definition and parsed args. */
 export function buildCommandTextFromArgs(
   command: ChatCommandDefinition,
   args?: CommandArgs,
 ): string {
   const commandName = command.nativeName ?? command.key;
-  return buildCommandText(commandName, serializeCommandArgs(command, args));
+  const raw = serializeCommandArgs(command, args)?.trim();
+  return raw ? `/${commandName} ${raw}` : `/${commandName}`;
 }
 
-function resolveDefaultCommandContext(cfg?: OpenClawConfig): {
-  provider: string;
-  model: string;
-} {
-  const resolved = resolveConfiguredModelRef({
-    cfg: cfg ?? ({} as OpenClawConfig),
-    defaultProvider: DEFAULT_PROVIDER,
-    defaultModel: DEFAULT_MODEL,
-  });
-  return {
-    provider: resolved.provider ?? DEFAULT_PROVIDER,
-    model: resolved.model ?? DEFAULT_MODEL,
-  };
-}
+type ResolvedCommandArgChoice = { value: string; label: string };
 
-export type ResolvedCommandArgChoice = { value: string; label: string };
-
-export function resolveCommandArgChoices(params: {
-  command: ChatCommandDefinition;
-  arg: CommandArgDefinition;
-  cfg?: OpenClawConfig;
-  provider?: string;
-  model?: string;
-}): ResolvedCommandArgChoice[] {
-  const { command, arg, cfg } = params;
-  if (!arg.choices) {
+/** Resolves static or context-aware choices for one command argument. */
+export function resolveCommandArgChoices(
+  params: CommandArgChoiceContext,
+): ResolvedCommandArgChoice[] {
+  const { arg, cfg } = params;
+  let choices = arg.choices;
+  if (!choices) {
     return [];
   }
-  const provided = arg.choices;
-  const raw = Array.isArray(provided)
-    ? provided
-    : (() => {
-        const defaults = resolveDefaultCommandContext(cfg);
-        const context: CommandArgChoiceContext = {
-          cfg,
-          provider: params.provider ?? defaults.provider,
-          model: params.model ?? defaults.model,
-          command,
-          arg,
-        };
-        return provided(context);
-      })();
-  return raw.map((choice) =>
+  if (typeof choices === "function") {
+    const defaults = resolveConfiguredModelRef({
+      cfg: cfg ?? {},
+      defaultProvider: DEFAULT_PROVIDER,
+    });
+    const provider = params.provider ?? defaults?.provider;
+    const model = params.model ?? defaults?.model;
+    choices = choices({
+      cfg,
+      command: params.command,
+      arg,
+      provider,
+      model,
+      agentRuntime: params.agentRuntime,
+      catalog:
+        params.catalog ??
+        (cfg && provider && model ? buildThinkingCatalog({ cfg, provider, model }) : undefined),
+    });
+  }
+  return choices.map((choice) =>
     typeof choice === "string" ? { value: choice, label: choice } : choice,
   );
 }
 
-export function resolveCommandArgMenu(params: {
-  command: ChatCommandDefinition;
+/** Argument-only check for whether a command can still offer an argument menu. */
+export function canResolveCommandArgMenu<
+  T extends { command: ChatCommandDefinition; args?: CommandArgs },
+>(
+  params: T,
+): params is T & {
+  command: ChatCommandDefinition & Required<Pick<ChatCommandDefinition, "args" | "argsMenu">>;
+} {
+  const { command, args } = params;
+  if (!command.args || !command.argsMenu || command.argsParsing === "none") {
+    return false;
+  }
+  if (args?.raw && !args.values) {
+    return false;
+  }
+  return command.argsMenu === "auto"
+    ? command.args.some((arg) => args?.values?.[arg.name] == null)
+    : args?.values?.[command.argsMenu.arg] == null;
+}
+
+type CommandArgMenuParams = Omit<CommandArgChoiceContext, "arg"> & {
   args?: CommandArgs;
-  cfg?: OpenClawConfig;
-}): { arg: CommandArgDefinition; choices: ResolvedCommandArgChoice[]; title?: string } | null {
-  const { command, args, cfg } = params;
-  if (!command.args || !command.argsMenu) {
+  session?: { agentId: string; sessionKey: string };
+};
+
+type ResolvedCommandArgMenu = {
+  arg: CommandArgDefinition;
+  choices: ResolvedCommandArgChoice[];
+  title?: string;
+};
+
+/** @deprecated Use resolveCommandArgMenuAsync. Supported through 2026-12-31. Removal in the first January 2027 stable release. */
+export function resolveCommandArgMenu(params: CommandArgMenuParams): ResolvedCommandArgMenu | null {
+  warnPluginSdkDeprecation({
+    family: "native-command-menu",
+    method: "resolveCommandArgMenu",
+    replacement: "resolveCommandArgMenuAsync",
+  });
+  const menu = resolveCommandArgMenuChoices(params);
+  if (menu && params.command.key === "verbose" && params.cfg && params.session) {
+    const { agentId, sessionKey } = params.session;
+    const entry = loadSessionEntryReadOnly({
+      agentId,
+      storePath: resolveSessionStorePathCore(params.cfg.session?.store, { agentId }),
+      sessionKey,
+    });
+    setVerboseMenuTitle(menu, params.command, params.cfg, agentId, entry?.verboseLevel);
+  }
+  return menu;
+}
+
+/** Resolves menu choices and session-owned status through the asynchronous read owner. */
+export async function resolveCommandArgMenuAsync(
+  params: CommandArgMenuParams,
+): Promise<ResolvedCommandArgMenu | null> {
+  const menu = resolveCommandArgMenuChoices(params);
+  if (menu && params.command.key === "verbose" && params.cfg && params.session) {
+    const { agentId, sessionKey } = params.session;
+    const entry = await readSessionEntryReadOnlyInWorker({
+      agentId,
+      storePath: resolveSessionStorePathCore(params.cfg.session?.store, { agentId }),
+      sessionKey,
+    });
+    setVerboseMenuTitle(menu, params.command, params.cfg, agentId, entry?.verboseLevel);
+  }
+  return menu;
+}
+
+function setVerboseMenuTitle(
+  menu: ResolvedCommandArgMenu,
+  command: ChatCommandDefinition,
+  cfg: OpenClawConfig,
+  agentId: string,
+  level: string | undefined,
+): void {
+  const effectiveLevel = level ?? resolveAgentConfig(cfg, agentId)?.verboseDefault ?? "off";
+  menu.title = `Current verbose level: ${effectiveLevel}.\n${formatCommandArgMenuTitle({ command, menu })}`;
+}
+
+function resolveCommandArgMenuChoices(params: CommandArgMenuParams): ResolvedCommandArgMenu | null {
+  if (!canResolveCommandArgMenu(params)) {
     return null;
   }
-  if (command.argsParsing === "none") {
-    return null;
-  }
+  const { command, args, cfg, provider, model, agentRuntime, catalog } = params;
+  // Without an explicit model, resolveCommandArgChoices resolves the default first and builds
+  // the catalog for it.
+  const resolvedCatalog =
+    catalog ??
+    (cfg && provider && model ? buildThinkingCatalog({ cfg, provider, model }) : undefined);
+  const resolveChoices = (arg: CommandArgDefinition) =>
+    resolveCommandArgChoices({
+      command,
+      arg,
+      cfg,
+      provider,
+      model,
+      agentRuntime,
+      catalog: resolvedCatalog,
+    });
   const argSpec = command.argsMenu;
   const argName =
     argSpec === "auto"
-      ? command.args.find((arg) => resolveCommandArgChoices({ command, arg, cfg }).length > 0)?.name
+      ? command.args.find((arg) => resolveChoices(arg).length > 0)?.name
       : argSpec.arg;
-  if (!argName) {
-    return null;
-  }
-  if (args?.values && args.values[argName] != null) {
-    return null;
-  }
-  if (args?.raw && !args.values) {
-    return null;
-  }
   const arg = command.args.find((entry) => entry.name === argName);
-  if (!arg) {
+  if (!argName || !arg || args?.values?.[argName] != null) {
     return null;
   }
-  const choices = resolveCommandArgChoices({ command, arg, cfg });
+  const choices = resolveChoices(arg);
   if (choices.length === 0) {
     return null;
   }
-  const title = argSpec !== "auto" ? argSpec.title : undefined;
-  return { arg, choices, title };
+  return { arg, choices, title: argSpec !== "auto" ? argSpec.title : undefined };
 }
 
-export function normalizeCommandBody(raw: string, options?: CommandNormalizeOptions): string {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("/")) {
-    return trimmed;
-  }
-
-  const newline = trimmed.indexOf("\n");
-  const singleLine = newline === -1 ? trimmed : trimmed.slice(0, newline).trim();
-
-  const colonMatch = singleLine.match(/^\/([^\s:]+)\s*:(.*)$/);
-  const normalized = colonMatch
-    ? (() => {
-        const [, command, rest] = colonMatch;
-        const normalizedRest = rest.trimStart();
-        return normalizedRest ? `/${command} ${normalizedRest}` : `/${command}`;
-      })()
-    : singleLine;
-
-  const normalizedBotUsername = options?.botUsername?.trim().toLowerCase();
-  const mentionMatch = normalizedBotUsername
-    ? normalized.match(/^\/([^\s@]+)@([^\s]+)(.*)$/)
-    : null;
-  const commandBody =
-    mentionMatch && mentionMatch[2].toLowerCase() === normalizedBotUsername
-      ? `/${mentionMatch[1]}${mentionMatch[3] ?? ""}`
-      : normalized;
-
-  const lowered = commandBody.toLowerCase();
-  const textAliasMap = getTextAliasMap();
-  const exact = textAliasMap.get(lowered);
-  if (exact) {
-    return exact.canonical;
-  }
-
-  const tokenMatch = commandBody.match(/^\/([^\s]+)(?:\s+([\s\S]+))?$/);
-  if (!tokenMatch) {
-    return commandBody;
-  }
-  const [, token, rest] = tokenMatch;
-  const tokenKey = `/${token.toLowerCase()}`;
-  const tokenSpec = textAliasMap.get(tokenKey);
-  if (!tokenSpec) {
-    return commandBody;
-  }
-  if (rest && !tokenSpec.acceptsArgs) {
-    return commandBody;
-  }
-  const normalizedRest = rest?.trimStart();
-  return normalizedRest ? `${tokenSpec.canonical} ${normalizedRest}` : tokenSpec.canonical;
-}
-
-export function isCommandMessage(raw: string): boolean {
-  const trimmed = normalizeCommandBody(raw);
-  return trimmed.startsWith("/");
-}
-
-export function getCommandDetection(_cfg?: OpenClawConfig): CommandDetection {
-  const commands = getChatCommands();
-  if (cachedDetection && cachedDetectionCommands === commands) {
-    return cachedDetection;
-  }
-  const exact = new Set<string>();
-  const patterns: string[] = [];
-  for (const cmd of commands) {
-    for (const alias of cmd.textAliases) {
-      const normalized = alias.trim().toLowerCase();
-      if (!normalized) {
-        continue;
-      }
-      exact.add(normalized);
-      const escaped = escapeRegExp(normalized);
-      if (!escaped) {
-        continue;
-      }
-      if (cmd.acceptsArgs) {
-        patterns.push(`${escaped}(?:\\s+.+|\\s*:\\s*.*)?`);
-      } else {
-        patterns.push(`${escaped}(?:\\s*:\\s*)?`);
-      }
-    }
-  }
-  cachedDetection = {
-    exact,
-    regex: patterns.length ? new RegExp(`^(?:${patterns.join("|")})$`, "i") : /$^/,
-  };
-  cachedDetectionCommands = commands;
-  return cachedDetection;
-}
-
-export function maybeResolveTextAlias(raw: string, cfg?: OpenClawConfig) {
-  const trimmed = normalizeCommandBody(raw).trim();
-  if (!trimmed.startsWith("/")) {
-    return null;
-  }
-  const detection = getCommandDetection(cfg);
-  const normalized = trimmed.toLowerCase();
-  if (detection.exact.has(normalized)) {
-    return normalized;
-  }
-  if (!detection.regex.test(normalized)) {
-    return null;
-  }
-  const tokenMatch = normalized.match(/^\/([^\s:]+)(?:\s|$)/);
-  if (!tokenMatch) {
-    return null;
-  }
-  const tokenKey = `/${tokenMatch[1]}`;
-  return getTextAliasMap().has(tokenKey) ? tokenKey : null;
-}
-
-export function resolveTextCommand(
-  raw: string,
-  cfg?: OpenClawConfig,
-): {
+/** Formats the prompt title shown before an argument-choice menu. */
+export function formatCommandArgMenuTitle(params: {
   command: ChatCommandDefinition;
-  args?: string;
-} | null {
-  const trimmed = normalizeCommandBody(raw).trim();
-  const alias = maybeResolveTextAlias(trimmed, cfg);
-  if (!alias) {
-    return null;
+  menu: ResolvedCommandArgMenu;
+}): string {
+  const { command, menu } = params;
+  if (menu.title) {
+    return menu.title;
   }
-  const spec = getTextAliasMap().get(alias);
-  if (!spec) {
-    return null;
+  const commandLabel = command.nativeName ?? command.key;
+  if (typeof menu.arg.choices === "function") {
+    const options = menu.choices
+      .map((choice) => choice.label.trim())
+      .filter(Boolean)
+      .join(", ");
+    const suffix = options.length > 0 && options.length <= 160 ? `\nOptions: ${options}.` : "";
+    return `Choose ${menu.arg.name} for /${commandLabel}.${suffix}`;
   }
-  const command = getChatCommands().find((entry) => entry.key === spec.key);
-  if (!command) {
-    return null;
-  }
-  if (!spec.acceptsArgs) {
-    return { command };
-  }
-  const args = trimmed.slice(alias.length).trim();
-  return { command, args: args || undefined };
-}
-
-export function isNativeCommandSurface(surface?: string): boolean {
-  if (!surface) {
-    return false;
-  }
-  return getNativeCommandSurfaces().has(surface.toLowerCase());
-}
-
-export function shouldHandleTextCommands(params: ShouldHandleTextCommandsParams): boolean {
-  if (params.commandSource === "native") {
-    return true;
-  }
-  if (params.cfg.commands?.text !== false) {
-    return true;
-  }
-  return !isNativeCommandSurface(params.surface);
+  return `Choose ${menu.arg.description || menu.arg.name} for /${commandLabel}.`;
 }

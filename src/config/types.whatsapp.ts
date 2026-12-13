@@ -1,116 +1,52 @@
-import type {
-  BlockStreamingCoalesceConfig,
-  DmPolicy,
-  GroupPolicy,
-  MarkdownConfig,
-} from "./types.base.js";
-import type { ChannelHeartbeatVisibilityConfig } from "./types.channels.js";
-import type { DmConfig } from "./types.messages.js";
-import type { GroupToolPolicyBySenderConfig, GroupToolPolicyConfig } from "./types.tools.js";
+import type { z } from "zod";
+import type { CommonChannelMessagingConfig } from "./types.channel-messaging-common.js";
+import type { GroupToolPolicyBySenderConfig } from "./types.tools.js";
+import type { WhatsAppConfigSchema } from "./zod-schema.providers-whatsapp.js";
 
-export type WhatsAppActionConfig = {
-  reactions?: boolean;
-  sendMessage?: boolean;
-  polls?: boolean;
+type WhatsAppSchemaInput = z.input<typeof WhatsAppConfigSchema>;
+type WhatsAppSchemaAccountConfig = NonNullable<
+  NonNullable<WhatsAppSchemaInput["accounts"]>[string]
+>;
+type LegacyWhatsAppConfig = Pick<
+  CommonChannelMessagingConfig,
+  "dms" | "heartbeat" | "heartbeatVisibility"
+> & {
+  /** @deprecated Doctor-only legacy input. */
+  messagePrefix?: string;
 };
 
-export type WhatsAppGroupConfig = {
-  requireMention?: boolean;
-  tools?: GroupToolPolicyConfig;
+type WhatsAppGroupSchemaInput = NonNullable<NonNullable<WhatsAppSchemaInput["groups"]>[string]>;
+export type WhatsAppGroupConfig = Omit<WhatsAppGroupSchemaInput, "toolsBySender"> & {
+  systemPrompt?: string;
   toolsBySender?: GroupToolPolicyBySenderConfig;
 };
-
+export type WhatsAppDirectConfig = NonNullable<NonNullable<WhatsAppSchemaInput["direct"]>[string]>;
 export type WhatsAppAckReactionConfig = {
-  /** Emoji to use for acknowledgment (e.g., "👀"). Empty = disabled. */
   emoji?: string;
-  /** Send reactions in direct chats. Default: true. */
   direct?: boolean;
-  /**
-   * Send reactions in group chats:
-   * - "always": react to all group messages
-   * - "mentions": react only when bot is mentioned
-   * - "never": never react in groups
-   * Default: "mentions"
-   */
   group?: "always" | "mentions" | "never";
 };
 
-type WhatsAppSharedConfig = {
-  /** Whether the WhatsApp channel is enabled. */
-  enabled?: boolean;
-  /** Direct message access policy (default: pairing). */
-  dmPolicy?: DmPolicy;
-  /** Same-phone setup (bot uses your personal WhatsApp number). */
-  selfChatMode?: boolean;
-  /** Optional allowlist for WhatsApp direct chats (E.164). */
-  allowFrom?: string[];
-  /** Default delivery target for CLI `--deliver` when no explicit `--reply-to` is provided (E.164 or group JID). */
-  defaultTo?: string;
-  /** Optional allowlist for WhatsApp group senders (E.164). */
-  groupAllowFrom?: string[];
-  /**
-   * Controls how group messages are handled:
-   * - "open": groups bypass allowFrom, only mention-gating applies
-   * - "disabled": block all group messages entirely
-   * - "allowlist": only allow group messages from senders in groupAllowFrom/allowFrom
-   */
-  groupPolicy?: GroupPolicy;
-  /** Max group messages to keep as history context (0 disables). */
-  historyLimit?: number;
-  /** Max DM turns to keep as history context. */
-  dmHistoryLimit?: number;
-  /** Per-DM config overrides keyed by user ID. */
-  dms?: Record<string, DmConfig>;
-  /** Outbound text chunk size (chars). Default: 4000. */
-  textChunkLimit?: number;
-  /** Chunking mode: "length" (default) splits by size; "newline" splits on every newline. */
-  chunkMode?: "length" | "newline";
-  /** Maximum media file size in MB. Default: 50. */
-  mediaMaxMb?: number;
-  /** Disable block streaming for this account. */
-  blockStreaming?: boolean;
-  /** Merge streamed block replies before sending. */
-  blockStreamingCoalesce?: BlockStreamingCoalesceConfig;
+type WhatsAppNarrowedConfig = {
   groups?: Record<string, WhatsAppGroupConfig>;
-  /** Acknowledgment reaction sent immediately upon message receipt. */
+  direct?: Record<string, WhatsAppDirectConfig>;
   ackReaction?: WhatsAppAckReactionConfig;
-  /** Debounce window (ms) for batching rapid consecutive messages from the same sender (0 to disable). */
-  debounceMs?: number;
-  /** Heartbeat visibility settings. */
-  heartbeat?: ChannelHeartbeatVisibilityConfig;
 };
 
-type WhatsAppConfigCore = {
-  /** Optional provider capability tags used for agent/runtime guidance. */
-  capabilities?: string[];
-  /** Markdown formatting overrides (tables). */
-  markdown?: MarkdownConfig;
-  /** Allow channel-initiated config writes (default: true). */
-  configWrites?: boolean;
-  /** Send read receipts for incoming messages (default true). */
-  sendReadReceipts?: boolean;
-  /** Inbound message prefix override (WhatsApp only). */
-  messagePrefix?: string;
-  /** Outbound response prefix override. */
-  responsePrefix?: string;
-};
+export type WhatsAppAccountConfig = Omit<
+  WhatsAppSchemaAccountConfig,
+  keyof WhatsAppNarrowedConfig | keyof LegacyWhatsAppConfig
+> &
+  WhatsAppNarrowedConfig &
+  LegacyWhatsAppConfig;
 
-export type WhatsAppConfig = WhatsAppConfigCore &
-  WhatsAppSharedConfig & {
-    /** Optional per-account WhatsApp configuration (multi-account). */
+export type WhatsAppConfig = Omit<
+  WhatsAppSchemaInput,
+  "accounts" | keyof WhatsAppNarrowedConfig | keyof LegacyWhatsAppConfig
+> &
+  WhatsAppNarrowedConfig &
+  LegacyWhatsAppConfig & {
     accounts?: Record<string, WhatsAppAccountConfig>;
-    /** Optional default account id when multiple accounts are configured. */
-    defaultAccount?: string;
-    /** Per-action tool gating (default: true for all). */
-    actions?: WhatsAppActionConfig;
   };
 
-export type WhatsAppAccountConfig = WhatsAppConfigCore &
-  WhatsAppSharedConfig & {
-    /** Optional display name for this account (used in CLI/UI lists). */
-    name?: string;
-    /** If false, do not start this WhatsApp account provider. Default: true. */
-    enabled?: boolean;
-    /** Override auth directory (Baileys multi-file auth state). */
-    authDir?: string;
-  };
+export type WhatsAppReactionLevel = NonNullable<WhatsAppConfig["reactionLevel"]>;

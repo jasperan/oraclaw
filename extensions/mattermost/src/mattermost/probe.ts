@@ -1,7 +1,15 @@
-import type { BaseProbeResult } from "openclaw/plugin-sdk/mattermost";
+import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { resolveTimerTimeoutMs } from "openclaw/plugin-sdk/number-runtime";
+import { readProviderJsonResponse } from "openclaw/plugin-sdk/provider-http";
+import {
+  fetchWithSsrFGuard,
+  ssrfPolicyFromPrivateNetworkOptIn,
+} from "openclaw/plugin-sdk/ssrf-runtime";
+import { runChannelProbe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { normalizeMattermostBaseUrl, readMattermostError, type MattermostUser } from "./client.js";
+import type { BaseProbeResult } from "./runtime-api.js";
 
-export type MattermostProbe = BaseProbeResult & {
+type MattermostProbe = BaseProbeResult & {
   status?: number | null;
   elapsedMs?: number | null;
   bot?: MattermostUser;
@@ -11,51 +19,57 @@ export async function probeMattermost(
   baseUrl: string,
   botToken: string,
   timeoutMs = 2500,
+  allowPrivateNetwork = false,
 ): Promise<MattermostProbe> {
   const normalized = normalizeMattermostBaseUrl(baseUrl);
   if (!normalized) {
     return { ok: false, error: "baseUrl missing" };
   }
   const url = `${normalized}/api/v4/users/me`;
-  const start = Date.now();
-  const controller = timeoutMs > 0 ? new AbortController() : undefined;
-  let timer: NodeJS.Timeout | null = null;
-  if (controller) {
-    timer = setTimeout(() => controller.abort(), timeoutMs);
-  }
-  try {
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${botToken}` },
-      signal: controller?.signal,
-    });
-    const elapsedMs = Date.now() - start;
-    if (!res.ok) {
-      const detail = await readMattermostError(res);
-      return {
-        ok: false,
-        status: res.status,
-        error: detail || res.statusText,
-        elapsedMs,
-      };
-    }
-    const bot = (await res.json()) as MattermostUser;
-    return {
-      ok: true,
-      status: res.status,
-      elapsedMs,
-      bot,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return {
+  const headers = { Authorization: `Bearer ${botToken}` };
+  return await runChannelProbe(
+    undefined,
+    async ({ elapsedMs }) => {
+      // Guard-owned timeoutMs covers DNS/proxy preflight; init.signal alone does not.
+      const resolvedTimeoutMs = timeoutMs > 0 ? resolveTimerTimeoutMs(timeoutMs, 2500) : undefined;
+      const { response: res, release } = await fetchWithSsrFGuard({
+        url,
+        init: {
+          headers,
+        },
+        auditContext: "mattermost-probe",
+        policy: ssrfPolicyFromPrivateNetworkOptIn(allowPrivateNetwork),
+        ...(resolvedTimeoutMs !== undefined ? { timeoutMs: resolvedTimeoutMs } : {}),
+      });
+      const requestElapsedMs = elapsedMs();
+      try {
+        if (!res.ok) {
+          const detail = await readMattermostError(res, headers);
+          return {
+            ok: false,
+            status: res.status,
+            error: detail || res.statusText,
+            elapsedMs: requestElapsedMs,
+          };
+        }
+        const bot = await readProviderJsonResponse<MattermostUser>(
+          res,
+          "Mattermost check /users/me",
+        );
+        return {
+          ok: true,
+          status: res.status,
+          elapsedMs: requestElapsedMs,
+          bot,
+        };
+      } finally {
+        await release();
+      }
+    },
+    (error) => ({
       ok: false,
       status: null,
-      error: message,
-      elapsedMs: Date.now() - start,
-    };
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
-    }
-  }
+      error: formatErrorMessage(error),
+    }),
+  );
 }

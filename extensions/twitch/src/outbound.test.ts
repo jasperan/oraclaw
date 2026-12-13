@@ -1,403 +1,172 @@
-/**
- * Tests for outbound.ts module
- *
- * Tests cover:
- * - resolveTarget with various modes (explicit, implicit, heartbeat)
- * - sendText with markdown stripping
- * - sendMedia delegation to sendText
- * - Error handling for missing accounts/channels
- * - Abort signal handling
- */
-
-import { describe, expect, it, vi } from "vitest";
+import { createMessageReceiptFromOutboundResults } from "openclaw/plugin-sdk/channel-outbound";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveTwitchAccountContext } from "./config.js";
 import { twitchOutbound } from "./outbound.js";
+import { sendMessageTwitchInternal } from "./send.js";
 import {
   BASE_TWITCH_TEST_ACCOUNT,
   installTwitchTestHooks,
   makeTwitchTestConfig,
 } from "./test-fixtures.js";
 
-// Mock dependencies
 vi.mock("./config.js", () => ({
   DEFAULT_ACCOUNT_ID: "default",
-  getAccountConfig: vi.fn(),
+  resolveTwitchAccountContext: vi.fn(),
 }));
+// mock-isolation: Observe outbound payloads and receipts without a live Twitch transport.
+vi.mock("./send.js", () => ({ sendMessageTwitchInternal: vi.fn() }));
 
-vi.mock("./send.js", () => ({
-  sendMessageTwitchInternal: vi.fn(),
-}));
+const account = { ...BASE_TWITCH_TEST_ACCOUNT, accessToken: "oauth:test123" };
+const cfg = makeTwitchTestConfig(account);
+const params = { cfg, to: "#testchannel", text: "Hello!", accountId: "default" };
+const image = "https://example.com/image.png";
+const receipt = createMessageReceiptFromOutboundResults({
+  results: [{ channel: "twitch", conversationId: "testchannel", messageId: "msg-123" }],
+  kind: "text",
+});
 
-vi.mock("./utils/markdown.js", () => ({
-  chunkTextForTwitch: vi.fn((text) => text.split(/(.{500})/).filter(Boolean)),
-}));
-
-vi.mock("./utils/twitch.js", () => ({
-  normalizeTwitchChannel: (channel: string) => channel.toLowerCase().replace(/^#/, ""),
-  missingTargetError: (channel: string, hint: string) =>
-    new Error(`Missing target for ${channel}. Provide ${hint}`),
-}));
-
-function assertResolvedTarget(
-  result: ReturnType<NonNullable<typeof twitchOutbound.resolveTarget>>,
-): string {
-  if (!result.ok) {
-    throw result.error;
-  }
-  return result.to;
+function prepare(overrides: { account?: typeof account | null; configured?: boolean } = {}) {
+  vi.mocked(resolveTwitchAccountContext).mockImplementation((_cfg, accountId) => ({
+    accountId: accountId?.trim() || "default",
+    account,
+    configured: true,
+    availableAccountIds: ["default"],
+    ...overrides,
+  }));
+  vi.mocked(sendMessageTwitchInternal).mockResolvedValue({ messageId: "msg-123", receipt });
 }
+installTwitchTestHooks();
+beforeEach(() => prepare());
 
 describe("outbound", () => {
-  const mockAccount = {
-    ...BASE_TWITCH_TEST_ACCOUNT,
-    accessToken: "oauth:test123",
-  };
-  const resolveTarget = twitchOutbound.resolveTarget!;
-
-  const mockConfig = makeTwitchTestConfig(mockAccount);
-  installTwitchTestHooks();
-
-  describe("metadata", () => {
-    it("should have direct delivery mode", () => {
-      expect(twitchOutbound.deliveryMode).toBe("direct");
-    });
-
-    it("should have 500 character text chunk limit", () => {
-      expect(twitchOutbound.textChunkLimit).toBe(500);
-    });
-
-    it("should have chunker function", () => {
-      expect(twitchOutbound.chunker).toBeDefined();
-      expect(typeof twitchOutbound.chunker).toBe("function");
-    });
-  });
-
-  describe("resolveTarget", () => {
-    it("should normalize and return target in explicit mode", () => {
-      const result = resolveTarget({
-        to: "#MyChannel",
-        mode: "explicit",
-        allowFrom: [],
-      });
-
-      expect(result.ok).toBe(true);
-      expect(assertResolvedTarget(result)).toBe("mychannel");
-    });
-
-    it("should return target in implicit mode with wildcard allowlist", () => {
-      const result = resolveTarget({
-        to: "#AnyChannel",
-        mode: "implicit",
-        allowFrom: ["*"],
-      });
-
-      expect(result.ok).toBe(true);
-      expect(assertResolvedTarget(result)).toBe("anychannel");
-    });
-
-    it("should return target in implicit mode when in allowlist", () => {
-      const result = resolveTarget({
-        to: "#allowed",
-        mode: "implicit",
-        allowFrom: ["#allowed", "#other"],
-      });
-
-      expect(result.ok).toBe(true);
-      expect(assertResolvedTarget(result)).toBe("allowed");
-    });
-
-    it("should error when target not in allowlist (implicit mode)", () => {
-      const result = resolveTarget({
-        to: "#notallowed",
-        mode: "implicit",
-        allowFrom: ["#primary", "#secondary"],
-      });
-
-      expect(result.ok).toBe(false);
-      if (result.ok) {
-        throw new Error("expected resolveTarget to fail");
-      }
-      expect(result.error.message).toContain("Twitch");
-    });
-
-    it("should accept any target when allowlist is empty", () => {
-      const result = resolveTarget({
-        to: "#anychannel",
-        mode: "heartbeat",
-        allowFrom: [],
-      });
-
-      expect(result.ok).toBe(true);
-      expect(assertResolvedTarget(result)).toBe("anychannel");
-    });
-
-    it("should error when no target provided with allowlist", () => {
-      const result = resolveTarget({
-        to: undefined,
-        mode: "implicit",
-        allowFrom: ["#fallback", "#other"],
-      });
-
-      expect(result.ok).toBe(false);
-      if (result.ok) {
-        throw new Error("expected resolveTarget to fail");
-      }
-      expect(result.error.message).toContain("Twitch");
-    });
-
-    it("should return error when no target and no allowlist", () => {
-      const result = resolveTarget({
-        to: undefined,
-        mode: "explicit",
-        allowFrom: [],
-      });
-
-      expect(result.ok).toBe(false);
-      if (result.ok) {
-        throw new Error("expected resolveTarget to fail");
-      }
-      expect(result.error.message).toContain("Missing target");
-    });
-
-    it("should handle whitespace-only target", () => {
-      const result = resolveTarget({
-        to: "   ",
-        mode: "explicit",
-        allowFrom: [],
-      });
-
-      expect(result.ok).toBe(false);
-      if (result.ok) {
-        throw new Error("expected resolveTarget to fail");
-      }
-      expect(result.error.message).toContain("Missing target");
-    });
-
-    it("should error when target normalizes to empty string", () => {
-      const result = resolveTarget({
-        to: "#",
-        mode: "explicit",
-        allowFrom: [],
-      });
-
-      expect(result.ok).toBe(false);
-      if (result.ok) {
-        throw new Error("expected resolveTarget to fail");
-      }
-      expect(result.error.message).toContain("Twitch");
-    });
-
-    it("should filter wildcard from allowlist when checking membership", () => {
-      const result = resolveTarget({
-        to: "#mychannel",
-        mode: "implicit",
-        allowFrom: ["*", "#specific"],
-      });
-
-      // With wildcard, any target is accepted
-      expect(result.ok).toBe(true);
-      expect(assertResolvedTarget(result)).toBe("mychannel");
-    });
-  });
-
-  describe("sendText", () => {
-    it("should send message successfully", async () => {
-      const { getAccountConfig } = await import("./config.js");
-      const { sendMessageTwitchInternal } = await import("./send.js");
-
-      vi.mocked(getAccountConfig).mockReturnValue(mockAccount);
-      vi.mocked(sendMessageTwitchInternal).mockResolvedValue({
-        ok: true,
-        messageId: "twitch-msg-123",
-      });
-
-      const result = await twitchOutbound.sendText!({
-        cfg: mockConfig,
-        to: "#testchannel",
-        text: "Hello Twitch!",
-        accountId: "default",
-      });
-
-      expect(result.channel).toBe("twitch");
-      expect(result.messageId).toBe("twitch-msg-123");
-      expect(sendMessageTwitchInternal).toHaveBeenCalledWith(
-        "testchannel",
-        "Hello Twitch!",
-        mockConfig,
-        "default",
-        true,
-        console,
-      );
-      expect(result.timestamp).toBeGreaterThan(0);
-    });
-
-    it("should throw when account not found", async () => {
-      const { getAccountConfig } = await import("./config.js");
-
-      vi.mocked(getAccountConfig).mockReturnValue(null);
-
+  it.each(["sendText", "sendMedia"] as const)(
+    "%s aborts before resolving the account",
+    async (method) => {
       await expect(
-        twitchOutbound.sendText!({
-          cfg: mockConfig,
-          to: "#testchannel",
-          text: "Hello!",
-          accountId: "nonexistent",
-        }),
-      ).rejects.toThrow("Twitch account not found: nonexistent");
-    });
-
-    it("should throw when no channel specified", async () => {
-      const { getAccountConfig } = await import("./config.js");
-
-      const accountWithoutChannel = { ...mockAccount, channel: undefined as unknown as string };
-      vi.mocked(getAccountConfig).mockReturnValue(accountWithoutChannel);
-
-      await expect(
-        twitchOutbound.sendText!({
-          cfg: mockConfig,
-          to: "",
-          text: "Hello!",
-          accountId: "default",
-        }),
-      ).rejects.toThrow("No channel specified");
-    });
-
-    it("should use account channel when target not provided", async () => {
-      const { getAccountConfig } = await import("./config.js");
-      const { sendMessageTwitchInternal } = await import("./send.js");
-
-      vi.mocked(getAccountConfig).mockReturnValue(mockAccount);
-      vi.mocked(sendMessageTwitchInternal).mockResolvedValue({
-        ok: true,
-        messageId: "msg-456",
-      });
-
-      await twitchOutbound.sendText!({
-        cfg: mockConfig,
-        to: "",
-        text: "Hello!",
-        accountId: "default",
-      });
-
-      expect(sendMessageTwitchInternal).toHaveBeenCalledWith(
-        "testchannel",
-        "Hello!",
-        mockConfig,
-        "default",
-        true,
-        console,
-      );
-    });
-
-    it("should handle abort signal", async () => {
-      const abortController = new AbortController();
-      abortController.abort();
-
-      await expect(
-        twitchOutbound.sendText!({
-          cfg: mockConfig,
-          to: "#testchannel",
-          text: "Hello!",
-          accountId: "default",
-          signal: abortController.signal,
-        } as Parameters<NonNullable<typeof twitchOutbound.sendText>>[0]),
+        twitchOutbound[method]!({ ...params, mediaUrl: image, signal: AbortSignal.abort() }),
       ).rejects.toThrow("Outbound delivery aborted");
+      expect(resolveTwitchAccountContext).not.toHaveBeenCalled();
+    },
+  );
+  it.each([
+    ["text", { ...params, text: "Hello Twitch!" }, "Hello Twitch!"],
+    ["media", { ...params, text: "image", mediaUrl: image }, `image ${image}`],
+    ["media", { ...params, text: "", mediaUrl: image }, image],
+  ] as const)("preserves %s receipts and payloads", async (kind, input, text) => {
+    vi.spyOn(Date, "now").mockReturnValue(1700000000123);
+    expect(twitchOutbound.deliveryCapabilities?.durableFinal).toEqual({
+      text: true,
+      media: true,
+      messageSendingHooks: true,
+    });
+    const send = { text: twitchOutbound.sendText!, media: twitchOutbound.sendMedia! };
+    const result = await send[kind](input);
+    expect(result.receipt).toBe(receipt);
+    expect(result).toMatchObject({ messageId: "msg-123", timestamp: 1700000000123 });
+    expect(sendMessageTwitchInternal).toHaveBeenLastCalledWith(expect.objectContaining({ text }));
+  });
+  it.each([
+    ["#allowed", "implicit", ["#allowed", "#other"], "allowed"],
+    ["#anychannel", "heartbeat", [], "anychannel"],
+    ["#mychannel", "implicit", ["*", "#specific"], "mychannel"],
+  ] as const)("allows restricted target %s", (to, mode, allowFrom, expected) => {
+    expect(twitchOutbound.resolveTarget!({ to, mode, allowFrom: [...allowFrom] })).toEqual({
+      ok: true,
+      to: expected,
+    });
+  });
+  it.each(["#notallowed", undefined])("rejects unavailable implicit target %s", (to) => {
+    expect(
+      twitchOutbound.resolveTarget!({ to, mode: "implicit", allowFrom: ["#primary"] }),
+    ).toMatchObject({ ok: false, error: expect.any(Error) });
+  });
+  it.each(
+    ["", "TwItCh:", "TwItCh-ChAt:"].flatMap((provider) =>
+      ["", "ChAnNeL:", "GrOuP:", "CoNvErSaTiOn:", "RoOm:"].flatMap((kind) =>
+        ["", "#"].map((hash) => ` ${provider}${kind}${hash}RoOm_42 `),
+      ),
+    ),
+  )("normalizes %s for restricted resolution and delivery", async (to) => {
+    expect(twitchOutbound.resolveTarget!({ to })).toEqual({ ok: true, to: "room_42" });
+    expect(
+      twitchOutbound.resolveTarget!({ to, mode: "implicit", allowFrom: ["#ROOM_42"] }),
+    ).toEqual({ ok: true, to: "room_42" });
+    expect(
+      twitchOutbound.resolveTarget!({ to: "#RoOm_42", mode: "heartbeat", allowFrom: [to] }),
+    ).toEqual({ ok: true, to: "room_42" });
+    expect(
+      twitchOutbound.resolveTarget!({ to: "#another_room", mode: "implicit", allowFrom: [to] }),
+    ).toMatchObject({ ok: false, error: expect.any(Error) });
+    const normalizedReceipt = createMessageReceiptFromOutboundResults({
+      results: [{ channel: "twitch", conversationId: "room_42", messageId: "msg-123" }],
+      kind: "text",
+    });
+    vi.mocked(sendMessageTwitchInternal).mockResolvedValue({
+      messageId: "msg-123",
+      receipt: normalizedReceipt,
     });
 
-    it("should throw on send failure", async () => {
-      const { getAccountConfig } = await import("./config.js");
-      const { sendMessageTwitchInternal } = await import("./send.js");
+    const result = await twitchOutbound.sendText!({ ...params, to });
 
-      vi.mocked(getAccountConfig).mockReturnValue(mockAccount);
-      vi.mocked(sendMessageTwitchInternal).mockResolvedValue({
+    expect(result.messageId).toBe("msg-123");
+    expect(result.receipt).toBe(normalizedReceipt);
+    expect(sendMessageTwitchInternal).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        channel: "room_42",
+        text: params.text,
+        cfg,
+        account,
+        accountId: "default",
+      }),
+    );
+  });
+
+  it.each(["user:alice", "dm:alice", "twitch:user:alice", "twitch:dm:alice"])(
+    "rejects direct target %s without account fallback",
+    async (to) => {
+      expect(twitchOutbound.resolveTarget!({ to })).toMatchObject({
         ok: false,
-        messageId: "failed-msg",
-        error: "Connection lost",
+        error: expect.any(Error),
       });
-
-      await expect(
-        twitchOutbound.sendText!({
-          cfg: mockConfig,
-          to: "#testchannel",
-          text: "Hello!",
-          accountId: "default",
-        }),
-      ).rejects.toThrow("Connection lost");
-    });
-  });
-
-  describe("sendMedia", () => {
-    it("should combine text and media URL", async () => {
-      const { sendMessageTwitchInternal } = await import("./send.js");
-      const { getAccountConfig } = await import("./config.js");
-
-      vi.mocked(getAccountConfig).mockReturnValue(mockAccount);
-      vi.mocked(sendMessageTwitchInternal).mockResolvedValue({
-        ok: true,
-        messageId: "media-msg-123",
-      });
-
-      const result = await twitchOutbound.sendMedia!({
-        cfg: mockConfig,
-        to: "#testchannel",
-        text: "Check this:",
-        mediaUrl: "https://example.com/image.png",
-        accountId: "default",
-      });
-
-      expect(result.channel).toBe("twitch");
-      expect(result.messageId).toBe("media-msg-123");
-      expect(sendMessageTwitchInternal).toHaveBeenCalledWith(
-        expect.anything(),
-        "Check this: https://example.com/image.png",
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
+      await expect(twitchOutbound.sendText!({ ...params, to })).rejects.toThrow(
+        "Delivering to Twitch requires target <channel-name>",
       );
-    });
-
-    it("should send media URL only when no text", async () => {
-      const { sendMessageTwitchInternal } = await import("./send.js");
-      const { getAccountConfig } = await import("./config.js");
-
-      vi.mocked(getAccountConfig).mockReturnValue(mockAccount);
-      vi.mocked(sendMessageTwitchInternal).mockResolvedValue({
-        ok: true,
-        messageId: "media-only-msg",
-      });
-
-      await twitchOutbound.sendMedia!({
-        cfg: mockConfig,
-        to: "#testchannel",
-        text: "",
-        mediaUrl: "https://example.com/image.png",
-        accountId: "default",
-      });
-
-      expect(sendMessageTwitchInternal).toHaveBeenCalledWith(
-        expect.anything(),
-        "https://example.com/image.png",
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-        expect.anything(),
-      );
-    });
-
-    it("should handle abort signal", async () => {
-      const abortController = new AbortController();
-      abortController.abort();
-
-      await expect(
-        twitchOutbound.sendMedia!({
-          cfg: mockConfig,
-          to: "#testchannel",
-          text: "Check this:",
-          mediaUrl: "https://example.com/image.png",
-          accountId: "default",
-          signal: abortController.signal,
-        } as Parameters<NonNullable<typeof twitchOutbound.sendMedia>>[0]),
-      ).rejects.toThrow("Outbound delivery aborted");
-    });
+      expect(sendMessageTwitchInternal).not.toHaveBeenCalled();
+    },
+  );
+  it("uses the account channel when the normalized target is empty", async () => {
+    expect((await twitchOutbound.sendText!({ ...params, to: "#" })).messageId).toBe("msg-123");
+    expect(sendMessageTwitchInternal).toHaveBeenCalledWith(
+      expect.objectContaining({ channel: "testchannel" }),
+    );
   });
+  it("preserves intentional no-send and its empty receipt", async () => {
+    vi.mocked(sendMessageTwitchInternal).mockResolvedValue({
+      outcome: "not_sent",
+      messageId: "",
+      receipt: createMessageReceiptFromOutboundResults({ results: [] }),
+    });
+    const result = await twitchOutbound.sendText!({ ...params, text: "---" });
+    expect(result).toMatchObject({
+      outcome: "not_sent",
+      receipt: { platformMessageIds: [], parts: [] },
+    });
+    expect(result.messageId ?? "").toBe("");
+  });
+  it.each([
+    [{ account: null }, { accountId: "nonexistent" }, "Twitch account not found: nonexistent"],
+    [{ account: { ...account, channel: "" } }, { to: "" }, "No channel specified"],
+    [
+      { configured: false },
+      {},
+      "Account default is not properly configured. Required: username, clientId, and accessToken (config or env for default account).",
+    ],
+  ] as const)(
+    "rejects invalid account context %j before delivery",
+    async (context, overrides, error) => {
+      prepare(context);
+      await expect(twitchOutbound.sendText!({ ...params, ...overrides })).rejects.toThrow(error);
+      expect(sendMessageTwitchInternal).not.toHaveBeenCalled();
+    },
+  );
 });

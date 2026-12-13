@@ -197,3 +197,30 @@ async def test_append_complex_event_data(client, app_with_mocks):
         event_type="message",
         event_data=complex_data,
     )
+
+
+# ---------------------------------------------------------------------------
+# Idempotent batch append (transcript mirror)
+# ---------------------------------------------------------------------------
+
+async def test_append_batch(client, app_with_mocks):
+    resp = await client.post("/api/transcripts/batch", json={
+        "session_id": "sess-1",
+        "agent_id": "main",
+        "events": [
+            {"event_id": "fp-1", "event_type": "message", "event_data": {"role": "user"}},
+            {"event_type": "message", "event_data": {"role": "assistant"}},
+        ],
+    })
+    assert resp.status_code == 200
+    assert resp.json()["appended"] == 2
+    call = app_with_mocks.state.transcript_service.append_batch.call_args
+    assert call.kwargs["agent_id"] == "main"
+    assert call.kwargs["events"][0]["event_id"] == "fp-1"
+
+
+async def test_append_batch_unavailable(client_no_db):
+    resp = await client_no_db.post("/api/transcripts/batch", json={
+        "session_id": "s", "events": [],
+    })
+    assert resp.status_code == 503

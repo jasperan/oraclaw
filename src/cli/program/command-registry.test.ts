@@ -2,146 +2,51 @@ import { Command } from "commander";
 import { describe, expect, it, vi } from "vitest";
 import type { ProgramContext } from "./context.js";
 
-// Perf: `registerCoreCliByName(...)` dynamically imports registrar modules.
-// Mock the heavy registrars so this suite stays focused on command-registry wiring.
-vi.mock("./register.agent.js", () => ({
-  registerAgentCommands: (program: Command) => {
-    program.command("agent");
-    program.command("agents");
-  },
-}));
-
-vi.mock("./register.maintenance.js", () => ({
-  registerMaintenanceCommands: (program: Command) => {
-    program.command("doctor");
-    program.command("dashboard");
-    program.command("reset");
-    program.command("uninstall");
-  },
-}));
-
-const {
-  getCoreCliCommandNames,
-  getCoreCliCommandsWithSubcommands,
-  registerCoreCliByName,
-  registerCoreCliCommands,
-} = await import("./command-registry.js");
-
+// Keep lazy imports focused on registry wiring, not the heavy registrars.
+function registerNames(program: Command, ...names: string[]) {
+  for (const name of names) {
+    program.command(name);
+  }
+}
+// mock-isolation: registry wiring must not query live Gateway or session state.
 vi.mock("./register.status-health-sessions.js", () => ({
-  registerStatusHealthSessionsCommands: (program: Command) => {
-    program.command("status");
-    program.command("health");
-    program.command("sessions");
-  },
+  registerStatusHealthSessionsCommands: (program: Command) =>
+    registerNames(program, "status", "health", "sessions"),
 }));
+
+import { registerCoreCliCommands } from "./command-registry-core.js";
+import { getCoreCliCommandNamesCore } from "./core-command-descriptors.js";
 
 const testProgramContext: ProgramContext = {
   programVersion: "0.0.0-test",
-  channelOptions: [],
   messageChannelOptions: "",
   agentChannelOptions: "web",
 };
 
 describe("command-registry", () => {
-  const createProgram = () => new Command();
   const namesOf = (program: Command) => program.commands.map((command) => command.name());
 
-  const withProcessArgv = async (argv: string[], run: () => Promise<void>) => {
-    const prevArgv = process.argv;
-    process.argv = argv;
-    try {
-      await run();
-    } finally {
-      process.argv = prevArgv;
-    }
-  };
-
   it("includes both agent and agents in core CLI command names", () => {
-    const names = getCoreCliCommandNames();
-    expect(names).toContain("agent");
-    expect(names).toContain("agents");
+    const names = getCoreCliCommandNamesCore();
+    expect(names).toEqual(
+      expect.arrayContaining(["setup", "crestodian", "mcp", "agent", "agents"]),
+    );
+    expect(names).not.toContain("tasks");
   });
 
-  it("returns only commands that support subcommands", () => {
-    const names = getCoreCliCommandsWithSubcommands();
-    expect(names).toContain("config");
-    expect(names).toContain("memory");
-    expect(names).toContain("agents");
-    expect(names).toContain("browser");
-    expect(names).toContain("sessions");
-    expect(names).not.toContain("agent");
-    expect(names).not.toContain("status");
-    expect(names).not.toContain("doctor");
-  });
-
-  it("registerCoreCliByName resolves agents to the agent entry", async () => {
-    const program = createProgram();
-    const found = await registerCoreCliByName(program, testProgramContext, "agents");
-    expect(found).toBe(true);
-    const agentsCmd = program.commands.find((c) => c.name() === "agents");
-    expect(agentsCmd).toBeDefined();
-    // The registrar also installs the singular "agent" command from the same entry.
-    const agentCmd = program.commands.find((c) => c.name() === "agent");
-    expect(agentCmd).toBeDefined();
-  });
-
-  it("registerCoreCliByName returns false for unknown commands", async () => {
-    const program = createProgram();
-    const found = await registerCoreCliByName(program, testProgramContext, "nonexistent");
-    expect(found).toBe(false);
-  });
-
-  it("registers doctor placeholder for doctor primary command", () => {
-    const program = createProgram();
-    registerCoreCliCommands(program, testProgramContext, ["node", "openclaw", "doctor"]);
-
-    expect(namesOf(program)).toEqual(["doctor"]);
-  });
-
-  it("does not narrow to the primary command when help is requested", () => {
-    const program = createProgram();
-    registerCoreCliCommands(program, testProgramContext, ["node", "openclaw", "doctor", "--help"]);
-
-    const names = namesOf(program);
-    expect(names).toContain("doctor");
-    expect(names).toContain("status");
-    expect(names.length).toBeGreaterThan(1);
-  });
-
-  it("treats maintenance commands as top-level builtins", async () => {
-    const program = createProgram();
-
-    expect(await registerCoreCliByName(program, testProgramContext, "doctor")).toBe(true);
-
-    const names = getCoreCliCommandNames();
-    expect(names).toContain("doctor");
-    expect(names).toContain("dashboard");
-    expect(names).toContain("reset");
-    expect(names).toContain("uninstall");
-    expect(names).not.toContain("maintenance");
+  it("exposes Templates without a process opt-in", () => {
+    expect(getCoreCliCommandNamesCore()).toContain("templates");
+    expect(getCoreCliCommandNamesCore()).not.toContain("claws");
   });
 
   it("registers grouped core entry placeholders without duplicate command errors", async () => {
-    const program = createProgram();
+    const program = new Command();
     registerCoreCliCommands(program, testProgramContext, ["node", "openclaw", "vitest"]);
     program.exitOverride();
-    await withProcessArgv(["node", "openclaw", "status"], async () => {
-      await program.parseAsync(["node", "openclaw", "status"]);
-    });
+    await program.parseAsync(["node", "openclaw", "status"]);
 
     const names = namesOf(program);
-    expect(names).toContain("status");
-    expect(names).toContain("health");
-    expect(names).toContain("sessions");
-  });
-
-  it("replaces placeholders when loading a grouped entry by secondary command name", async () => {
-    const program = createProgram();
-    registerCoreCliCommands(program, testProgramContext, ["node", "openclaw", "doctor"]);
-    expect(namesOf(program)).toEqual(["doctor"]);
-
-    const found = await registerCoreCliByName(program, testProgramContext, "dashboard");
-    expect(found).toBe(true);
-    expect(namesOf(program)).toEqual(["doctor", "dashboard", "reset", "uninstall"]);
+    expect(names).toEqual(expect.arrayContaining(["status", "health", "sessions"]));
+    expect(names).not.toContain("tasks");
   });
 });

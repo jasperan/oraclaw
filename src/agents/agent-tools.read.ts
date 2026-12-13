@@ -1,0 +1,848 @@
+import path from "node:path";
+import { asPositiveFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import type { Static, TSchema } from "typebox";
+import { Value } from "typebox/value";
+import { sniffMimeFromBase64 } from "../media/sniff-mime-from-base64.js";
+import { clampNumber } from "../utils.js";
+import {
+  REQUIRED_PARAM_GROUPS,
+  assertRequiredParams,
+  getToolParamsRecord,
+  isDailyMemoryReadPath,
+  normalizeFileToolPathParam,
+  normalizeFileToolPathParamsFromKeys,
+  prepareReadToolParams,
+  wrapToolParamValidation,
+} from "./agent-tools.params.js";
+import {
+  createSandboxMutationOperations,
+  createSandboxReadOperations,
+} from "./agent-tools.read.operations.js";
+import type { AnyAgentTool } from "./agent-tools.types.js";
+import { assertSandboxPathWithinAnyRoot } from "./agent-tools.workspace-roots.js";
+import {
+  type ApplyPatchContainmentSource,
+  withWorkspaceRecoveryHint,
+} from "./apply-patch-containment-hint.js";
+import { collectTextContentBlocks } from "./content-blocks.js";
+import {
+  createHostMutationOperations,
+  type HostWorkspaceMutationOptions,
+} from "./host-mutation-operations.js";
+import type { ImageSanitizationLimits } from "./image-sanitization.js";
+import { getMemoryReadFooterForBudget } from "./knowledge-memory-scribe.js";
+import type { MemoryWriteProvenanceObserver } from "./memory-write-provenance.js";
+import {
+  mapContainerPathToWorkspaceRoot,
+  resolveContainerPathCandidate,
+  resolveSandboxPathMapping,
+} from "./path-policy.js";
+import type { AgentTool, AgentToolResult } from "./runtime/index.js";
+import type { SandboxFsBridge } from "./sandbox/fs-bridge.js";
+import {
+  createEditTool,
+  createReadTool,
+  createWriteTool,
+  type ReadToolDetails,
+  type ReadToolTruncationDetails,
+} from "./sessions/tools/index.js";
+import { normalizePositiveLimit } from "./sessions/tools/limits.js";
+import { resolveToCwd } from "./sessions/tools/path-utils.js";
+import {
+  createBoundedReadTextPage,
+  formatReadContinuationNotice,
+} from "./sessions/tools/read-page.js";
+import type { ReadToolContinuation } from "./sessions/tools/tool-contracts.js";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "./sessions/tools/truncate.js";
+import {
+  createAlreadyDeliveredSkillResult,
+  rememberSkillInstructionDelivery,
+} from "./skill-instruction-result.js";
+import { sanitizeToolResultImages } from "./tool-images.js";
+import {
+  DEFAULT_MAX_LIVE_TOOL_RESULT_CHARS,
+  resolveToolResultBudget,
+  toolResultFitsBudget,
+  type ToolResultBudget,
+} from "./tool-result-limits.js";
+
+// NOTE(steipete): Upstream read now does file-magic MIME detection; we keep the wrapper
+// to sanitize oversized images before they hit providers.
+type ToolContentBlock = AgentToolResult<unknown>["content"][number];
+type ImageContentBlock = Extract<ToolContentBlock, { type: "image" }>;
+type TextContentBlock = Extract<ToolContentBlock, { type: "text" }>;
+
+const DEFAULT_READ_PAGE_MAX_BYTES = 32 * 1024;
+const MAX_ADAPTIVE_READ_MAX_BYTES = 128 * 1024;
+const ADAPTIVE_READ_CONTEXT_SHARE = 0.1;
+const CHARS_PER_TOKEN_ESTIMATE = 4;
+const MAX_ADAPTIVE_READ_PAGES = 4;
+
+type OpenClawReadToolOptions = {
+  modelContextWindowTokens?: number;
+  imageSanitization?: ImageSanitizationLimits;
+  cwd?: string;
+  bridge?: SandboxFsBridge;
+};
+
+type SkillReadContent = {
+  filePath: string;
+  readContent?: string;
+};
+
+export type SkillInstructionDeliveryCache = Map<string, Promise<boolean>>;
+
+/** Erase a schema-specific session tool only after its input passes that owned schema. */
+function eraseSessionFileTool<TParameters extends TSchema, TDetails>(
+  tool: AgentTool<TParameters, TDetails>,
+): AnyAgentTool<TDetails> {
+  return {
+    ...tool,
+    execute: async (toolCallId, params, signal, onUpdate) => {
+      if (!Value.Check(tool.parameters, params)) {
+        throw new Error(`Invalid parameters for ${tool.name}`);
+      }
+      const typedParams = params as Static<TParameters>;
+      return await tool.execute(
+        toolCallId,
+        typedParams,
+        signal,
+        onUpdate ? (update) => onUpdate(update) : undefined,
+      );
+    },
+  };
+}
+
+type ReadTruncationDetails = {
+  truncated: boolean;
+  outputLines: number;
+  totalLines?: number;
+  continuation?: ReadToolContinuation;
+};
+
+const READ_CONTINUATION_NOTICE_RE =
+  /\n\n\[(?:Showing (?:lines|part of line) [^\]]*|Read output capped [^\]]*|\d+ more lines? in file\. [^\]]*)\]\s*$/;
+
+export function resolveAdaptiveReadMaxBytes(options?: OpenClawReadToolOptions): number {
+  const contextWindowTokens = asPositiveFiniteNumber(options?.modelContextWindowTokens);
+  if (contextWindowTokens === undefined) {
+    return DEFAULT_READ_PAGE_MAX_BYTES;
+  }
+  const fromContext = Math.floor(
+    contextWindowTokens * CHARS_PER_TOKEN_ESTIMATE * ADAPTIVE_READ_CONTEXT_SHARE,
+  );
+  return clampNumber(fromContext, DEFAULT_READ_PAGE_MAX_BYTES, MAX_ADAPTIVE_READ_MAX_BYTES);
+}
+
+function malformedXmlArgValuePathError(key: string): Error {
+  return new Error(`Malformed path parameter: ${key}. Supply correct parameters before retrying.`);
+}
+
+function getToolResultText(result: AgentToolResult<unknown>): string | undefined {
+  const textBlocks = collectTextContentBlocks(result.content);
+  return textBlocks.length > 0 ? textBlocks.join("\n") : undefined;
+}
+
+function getReadResultContent(result: AgentToolResult<ReadToolDetails>): string | undefined {
+  const details = result.details;
+  return details.kind === "text" || details.kind === "truncated" ? details.content : undefined;
+}
+
+function withToolResultText(
+  result: AgentToolResult<ReadToolDetails>,
+  text: string,
+  fileContent?: string,
+): AgentToolResult<ReadToolDetails> {
+  let replaced = false;
+  const nextContent: ToolContentBlock[] = result.content.map((block) => {
+    if (!replaced && block.type === "text") {
+      replaced = true;
+      return Object.assign({}, block, { text });
+    }
+    return block;
+  });
+  const textBlock = { type: "text", text } satisfies TextContentBlock;
+  return {
+    ...result,
+    content: replaced ? nextContent : [textBlock],
+    ...(fileContent !== undefined && getReadResultContent(result) !== undefined
+      ? { details: { kind: "text", content: fileContent } }
+      : {}),
+  };
+}
+
+function extractReadTruncationDetails(
+  result: AgentToolResult<ReadToolDetails>,
+): ReadTruncationDetails | null {
+  const details = result.details;
+  if (details.kind !== "truncated") {
+    return null;
+  }
+  return {
+    ...details.truncation,
+    continuation: details.continuation,
+  };
+}
+
+function withReadContinuation(
+  result: AgentToolResult<ReadToolDetails>,
+  text: string,
+  continuation: ReadToolContinuation,
+  fileContent: string,
+  initialOffset: number,
+  truncation?: ReadToolTruncationDetails,
+): AgentToolResult<ReadToolDetails> {
+  const authoritative =
+    result.details.kind === "truncated" ? result.details.truncation : truncation;
+  if (!authoritative) {
+    return withToolResultText(result, text);
+  }
+  return {
+    ...withToolResultText(result, text),
+    details: {
+      kind: "truncated",
+      content: fileContent,
+      truncation: {
+        ...authoritative,
+        outputLines: continuation.offset - initialOffset,
+        outputBytes: Buffer.byteLength(fileContent, "utf8"),
+        lastLinePartial: continuation.kind === "cursor",
+      },
+      continuation,
+    },
+  };
+}
+
+function stripReadContinuationNotice(text: string): string {
+  return text.replace(READ_CONTINUATION_NOTICE_RE, "");
+}
+
+async function executeReadWithAdaptivePaging(params: {
+  base: AnyAgentTool<ReadToolDetails>;
+  toolCallId: string;
+  args: Record<string, unknown>;
+  signal?: AbortSignal;
+  maxBytes: number;
+  modelBudget?: ToolResultBudget;
+}): Promise<AgentToolResult<ReadToolDetails>> {
+  const userLimit = params.args.limit;
+  // Presence owns the slice: the native reader clamps non-positive limits to
+  // one line, which must not become permission to follow additional pages.
+  const hasExplicitLimit = typeof userLimit === "number";
+  const initialOffset = Math.floor(asPositiveFiniteNumber(params.args.offset) ?? 1);
+  const initialLimit = hasExplicitLimit
+    ? { limit: normalizePositiveLimit(userLimit, DEFAULT_MAX_LINES) }
+    : {};
+  let next: ReadToolContinuation =
+    typeof params.args.cursor === "number"
+      ? { kind: "cursor", offset: initialOffset, cursor: params.args.cursor, ...initialLimit }
+      : { kind: "line", offset: initialOffset, ...initialLimit };
+  let firstResult: AgentToolResult<ReadToolDetails> | undefined;
+  let aggregatedText = "";
+  let aggregatedContent = "";
+  let aggregatedBytes = 0;
+  let previousNotice = "";
+
+  for (let page = 0; page < MAX_ADAPTIVE_READ_PAGES; page += 1) {
+    const pageArgs = {
+      ...params.args,
+      offset: next.offset,
+      ...(next.kind === "cursor" ? { cursor: next.cursor } : {}),
+      ...(next.limit === undefined ? {} : { limit: next.limit }),
+    };
+    if (next.kind === "line") {
+      delete pageArgs.cursor;
+    }
+    const pageResult = await params.base.execute(params.toolCallId, pageArgs, params.signal);
+    const receiptFooter = getMemoryReadFooterForBudget();
+    const modelBudget =
+      params.modelBudget ??
+      (receiptFooter
+        ? { maxChars: DEFAULT_MAX_LIVE_TOOL_RESULT_CHARS, maxContextChars: Infinity }
+        : undefined);
+    firstResult ??= pageResult;
+
+    const rawText = getToolResultText(pageResult);
+    if (typeof rawText !== "string") {
+      return pageResult;
+    }
+
+    const truncation = extractReadTruncationDetails(pageResult);
+    const pageEndLine = next.offset - 1 + (truncation?.outputLines ?? 0);
+    const reachedEof =
+      truncation !== null &&
+      truncation.totalLines !== undefined &&
+      pageEndLine >= truncation.totalLines;
+    const pageContinuation = truncation?.continuation;
+    const pageText =
+      pageContinuation || reachedEof ? stripReadContinuationNotice(rawText) : rawText;
+    // File data is independent of display notices; image/missing outcomes have only display text.
+    const structuredContent = getReadResultContent(pageResult);
+    const pageContent = structuredContent ?? pageText;
+    const delimiter = page > 0 && next.kind === "line" ? "\n" : "";
+    const candidateBytes = aggregatedBytes + delimiter.length + Buffer.byteLength(pageText, "utf8");
+    const candidateContent = `${aggregatedContent}${delimiter}${pageContent}`;
+    const continuationNotice = pageContinuation
+      ? formatReadContinuationNotice(pageContinuation, params.maxBytes)
+      : receiptFooter;
+
+    if (
+      candidateBytes + Buffer.byteLength(continuationNotice, "utf8") > params.maxBytes ||
+      Buffer.byteLength(candidateContent, "utf8") > params.maxBytes ||
+      !toolResultFitsBudget(candidateContent, modelBudget) ||
+      !toolResultFitsBudget(
+        `${aggregatedText}${delimiter}${pageText}${continuationNotice}`,
+        modelBudget,
+      )
+    ) {
+      if (page > 0) {
+        return withReadContinuation(
+          firstResult,
+          `${aggregatedText}${previousNotice}`,
+          next,
+          aggregatedContent,
+          initialOffset,
+        );
+      }
+      const lineCount = pageContent.split("\n").length;
+      const displayPrefix =
+        structuredContent === undefined || !pageText.endsWith(pageContent)
+          ? ""
+          : pageText.slice(0, pageText.length - pageContent.length);
+      const budgetPrefix = displayPrefix + (pageContinuation ? "" : receiptFooter);
+      const bounded = createBoundedReadTextPage({
+        content: pageContent,
+        startLine: next.offset,
+        endLine: next.offset + lineCount - 1,
+        totalLines: truncation ? truncation.totalLines : next.offset + lineCount - 1,
+        continuation: pageContinuation,
+        ...(next.kind === "cursor" ? { cursor: next.cursor } : {}),
+        limit: next.limit,
+        maxBytes: params.maxBytes,
+        pageMaxBytes:
+          Math.min(DEFAULT_MAX_BYTES, params.maxBytes) - Buffer.byteLength(budgetPrefix, "utf8"),
+        prefix: budgetPrefix,
+        modelBudget,
+        adaptive: true,
+      });
+      if (bounded.details.kind === "text") {
+        return withToolResultText(
+          pageResult,
+          `${displayPrefix}${bounded.text}`,
+          bounded.details.content,
+        );
+      }
+      return withReadContinuation(
+        firstResult,
+        `${displayPrefix}${bounded.text}`,
+        bounded.details.continuation,
+        bounded.details.content,
+        initialOffset,
+        bounded.details.truncation,
+      );
+    }
+
+    if (hasExplicitLimit && structuredContent !== undefined) {
+      return pageResult;
+    }
+    aggregatedText += `${delimiter}${pageText}`;
+    aggregatedContent = candidateContent;
+    aggregatedBytes = candidateBytes;
+    if (!pageContinuation || reachedEof) {
+      return withToolResultText(pageResult, aggregatedText, aggregatedContent);
+    }
+    if (hasExplicitLimit || page === MAX_ADAPTIVE_READ_PAGES - 1) {
+      return withReadContinuation(
+        firstResult,
+        `${aggregatedText}${continuationNotice}`,
+        pageContinuation,
+        aggregatedContent,
+        initialOffset,
+      );
+    }
+    previousNotice = continuationNotice;
+    next = pageContinuation;
+  }
+  return firstResult!;
+}
+
+function rewriteReadImageHeader(text: string, mimeType: string): string {
+  // session runtime uses: "Read image file [image/png]"
+  if (text.startsWith("Read image file [") && text.endsWith("]")) {
+    return `Read image file [${mimeType}]`;
+  }
+  return text;
+}
+
+async function normalizeReadImageResult(
+  result: AgentToolResult<ReadToolDetails>,
+  filePath: string,
+): Promise<AgentToolResult<ReadToolDetails>> {
+  const content = result.content;
+  const image = content.find((block): block is ImageContentBlock => block.type === "image");
+  if (!image) {
+    return result;
+  }
+
+  if (!image.data.trim()) {
+    throw new Error(`read: image payload is empty (${filePath})`);
+  }
+
+  const sniffed = await sniffMimeFromBase64(image.data);
+  if (!sniffed) {
+    return result;
+  }
+
+  if (!sniffed.startsWith("image/")) {
+    throw new Error(
+      `read: file looks like ${sniffed} but was treated as ${image.mimeType} (${filePath})`,
+    );
+  }
+
+  if (sniffed === image.mimeType) {
+    return result;
+  }
+
+  const nextContent = content.map((block) => {
+    if (block.type === "image") {
+      return Object.assign({}, block, { mimeType: sniffed });
+    }
+    if (block.type === "text") {
+      return Object.assign({}, block, { text: rewriteReadImageHeader(block.text, sniffed) });
+    }
+    return block;
+  });
+
+  return { ...result, content: nextContent };
+}
+
+function normalizeReadResultDetails(
+  result: AgentToolResult<ReadToolDetails>,
+): AgentToolResult<ReadToolDetails> {
+  if (result.details.kind !== "image") {
+    return result;
+  }
+  // Sanitization may resize an image or replace it with a diagnostic text block.
+  const displayText = getToolResultText(result) ?? "";
+  const image = result.content.find((block): block is ImageContentBlock => block.type === "image");
+  if (image) {
+    return {
+      ...result,
+      details: { kind: "image", content: displayText, mimeType: image.mimeType },
+    };
+  }
+
+  return { ...result, details: { kind: "text", content: displayText } };
+}
+
+/** Wrap a file tool with workspace guards and optional container path mapping. */
+export function wrapToolWorkspaceRootGuardWithOptions<TDetails>(
+  tool: AnyAgentTool<TDetails>,
+  root: string,
+  options?: {
+    additionalRoots?: readonly string[];
+    allowLinkedWorktrees?: boolean;
+    containerMounts?: readonly {
+      containerRoot: string;
+      hostRoot: string;
+    }[];
+    containerWorkdir?: string;
+    pathParamKeys?: readonly string[];
+    normalizeGuardedPathParams?: boolean;
+    resolutionCwd?: string;
+    containmentSource?: ApplyPatchContainmentSource;
+    bridge?: SandboxFsBridge;
+    readPathValidation?: "bridge";
+    ownFile?: (resolvedHostPath: string) => Promise<string | undefined>;
+  },
+): AnyAgentTool<TDetails> {
+  // v2026.9.4 exposed bridges without descriptors. Preserve their host-root
+  // admission until a future breaking SDK contract can require pathMappings.
+  const declaredMappings = options?.bridge?.pathMappings;
+  const legacyBridge = options?.bridge && declaredMappings === undefined;
+  const mounts =
+    options?.containerMounts ??
+    declaredMappings ??
+    (options?.containerWorkdir
+      ? [{ hostRoot: root, containerRoot: options.containerWorkdir }]
+      : []);
+  const pathParamKeys =
+    options?.pathParamKeys && options.pathParamKeys.length > 0 ? options.pathParamKeys : ["path"];
+  return {
+    ...tool,
+    execute: async (toolCallId, args, signal, onUpdate) => {
+      const record = getToolParamsRecord(args);
+      let normalizedRecord: Record<string, unknown> | undefined;
+      for (const key of pathParamKeys) {
+        const rawFilePath = record?.[key];
+        if (typeof rawFilePath !== "string" || !rawFilePath.trim()) {
+          continue;
+        }
+        const filePath = await normalizeFileToolPathParam(
+          rawFilePath,
+          options?.resolutionCwd ?? root,
+          options?.bridge,
+        );
+        if (!filePath.trim()) {
+          throw malformedXmlArgValuePathError(key);
+        }
+        if (filePath !== rawFilePath && record) {
+          normalizedRecord ??= { ...record };
+          normalizedRecord[key] = filePath;
+        }
+        // The bridge owns relative/host aliases and effective mount selection.
+        // Admission still uses this tool's allowed roots. Reads delegate the
+        // physical boundary to the bridge, which resolves container aliases;
+        // mutation/list guards retain their selected host boundary check.
+        const guardPath =
+          options?.bridge && !legacyBridge
+            ? options.bridge.resolvePath({
+                filePath: resolveContainerPathCandidate(filePath),
+                cwd: options.resolutionCwd ?? root,
+              }).containerPath
+            : filePath;
+        const candidate = resolveContainerPathCandidate(guardPath);
+        const workspaceMapping = resolveSandboxPathMapping(mounts, candidate);
+        const guardedRoot = workspaceMapping?.mapping.hostRoot ?? root;
+        const sandboxPath = workspaceMapping?.hostPath ?? candidate;
+        const additionalRoots = workspaceMapping ? [] : (options?.additionalRoots ?? []);
+        let sandboxResult: { resolved: string } | undefined;
+        const ownPath = options?.bridge
+          ? undefined
+          : await options?.ownFile?.(path.resolve(sandboxPath));
+        try {
+          if (options?.bridge && !legacyBridge && !workspaceMapping) {
+            throw new Error(
+              `Path escapes sandbox root (${options.containerWorkdir ?? root}): ${guardPath}`,
+            );
+          }
+          if (
+            !ownPath &&
+            (!options?.bridge || legacyBridge || options.readPathValidation !== "bridge")
+          ) {
+            sandboxResult = await assertSandboxPathWithinAnyRoot({
+              cwd: !workspaceMapping ? options?.resolutionCwd : undefined,
+              filePath: sandboxPath,
+              roots: [guardedRoot, ...additionalRoots],
+              allowLinkedWorktrees: !options?.bridge && options?.allowLinkedWorktrees,
+            });
+          }
+        } catch (error) {
+          throw withWorkspaceRecoveryHint(
+            error,
+            !options?.bridge && mounts.length === 0,
+            options?.containmentSource,
+          );
+        }
+        if (options?.normalizeGuardedPathParams && record) {
+          normalizedRecord ??= { ...record };
+          normalizedRecord[key] =
+            options.bridge && !legacyBridge ? guardPath : (sandboxResult?.resolved ?? ownPath);
+        }
+      }
+      return tool.execute(toolCallId, normalizedRecord ?? args, signal, onUpdate);
+    },
+  };
+}
+
+type SandboxToolParams = {
+  abortSignal?: AbortSignal;
+  root: string;
+  bridge: SandboxFsBridge;
+  memoryWriteProvenance?: MemoryWriteProvenanceObserver;
+  modelContextWindowTokens?: number;
+  imageSanitization?: ImageSanitizationLimits;
+  modelHasVision?: boolean;
+};
+
+function withSandboxToolAbortSignal<TDetails>(
+  tool: AnyAgentTool<TDetails>,
+  runSignal?: AbortSignal,
+): AnyAgentTool<TDetails> {
+  return {
+    ...tool,
+    execute: (id, args, signal, onUpdate) =>
+      tool.execute(
+        id,
+        args,
+        runSignal && signal ? AbortSignal.any([runSignal, signal]) : (signal ?? runSignal),
+        onUpdate,
+      ),
+  };
+}
+
+/** Preserve the sandbox namespace before session tools use host path resolution. */
+export function wrapSandboxFileToolPath(
+  tool: AnyAgentTool,
+  params: Pick<SandboxToolParams, "root" | "bridge"> & { defaultPath?: string },
+): AnyAgentTool {
+  return {
+    ...tool,
+    execute: async (toolCallId, args, signal, onUpdate) => {
+      const record = getToolParamsRecord(args);
+      const rawPath = record?.path;
+      const filePath = rawPath === undefined || rawPath === "" ? params.defaultPath : rawPath;
+      if (!record || typeof filePath !== "string") {
+        return tool.execute(toolCallId, args, signal, onUpdate);
+      }
+      const normalized = await normalizeFileToolPathParam(filePath, params.root, params.bridge);
+      if (normalized === "") {
+        throw malformedXmlArgValuePathError("path");
+      }
+      const resolved = params.bridge.resolvePath({
+        filePath: resolveContainerPathCandidate(normalized),
+        cwd: params.root,
+      });
+      // Session write/edit/list resolve relative inputs with host path APIs.
+      // Preserve container intent so a second lookup cannot choose another bind.
+      return tool.execute(
+        toolCallId,
+        { ...record, path: resolved.containerPath },
+        signal,
+        onUpdate,
+      );
+    },
+  };
+}
+
+export function createSandboxedReadTool(params: SandboxToolParams) {
+  const base = eraseSessionFileTool(
+    createReadTool(params.root, {
+      operations: createSandboxReadOperations(params),
+      maxBytes: resolveAdaptiveReadMaxBytes(params),
+      modelBudget: resolveToolResultBudget(params.modelContextWindowTokens),
+      modelHasVision: params.modelHasVision,
+    }),
+  );
+  return withSandboxToolAbortSignal(
+    createOpenClawReadTool(base, {
+      modelContextWindowTokens: params.modelContextWindowTokens,
+      imageSanitization: params.imageSanitization,
+      cwd: params.root,
+      bridge: params.bridge,
+    }),
+    params.abortSignal,
+  );
+}
+
+export function createSandboxedWriteTool(params: SandboxToolParams) {
+  const base = eraseSessionFileTool(
+    createWriteTool(params.root, {
+      operations: createSandboxMutationOperations(params),
+    }),
+  );
+  return withSandboxToolAbortSignal(
+    wrapToolParamValidation(wrapSandboxFileToolPath(base, params), REQUIRED_PARAM_GROUPS.write),
+    params.abortSignal,
+  );
+}
+
+export function createSandboxedEditTool(params: SandboxToolParams) {
+  const base = eraseSessionFileTool(
+    createEditTool(params.root, {
+      operations: createSandboxMutationOperations(params),
+    }),
+  );
+  return withSandboxToolAbortSignal(
+    wrapToolParamValidation(wrapSandboxFileToolPath(base, params), REQUIRED_PARAM_GROUPS.edit),
+    params.abortSignal,
+  );
+}
+
+function createHostWorkspaceMutationTool(
+  kind: "write" | "edit",
+  root: string,
+  options?: HostWorkspaceMutationOptions,
+) {
+  const operations = createHostMutationOperations(options?.containmentRoot ?? root, options);
+  const base =
+    kind === "write"
+      ? eraseSessionFileTool(createWriteTool(root, { operations }))
+      : eraseSessionFileTool(createEditTool(root, { operations }));
+  return wrapToolParamValidation(base, REQUIRED_PARAM_GROUPS[kind], root);
+}
+
+export function createHostWorkspaceWriteTool(root: string, options?: HostWorkspaceMutationOptions) {
+  return createHostWorkspaceMutationTool("write", root, options);
+}
+
+export function createHostWorkspaceEditTool(root: string, options?: HostWorkspaceMutationOptions) {
+  return createHostWorkspaceMutationTool("edit", root, options);
+}
+
+export function createOpenClawReadTool(
+  base: AnyAgentTool<ReadToolDetails>,
+  options?: OpenClawReadToolOptions,
+): AnyAgentTool<ReadToolDetails> {
+  const modelBudget = resolveToolResultBudget(options?.modelContextWindowTokens);
+  return {
+    ...base,
+    prepareArguments: prepareReadToolParams,
+    execute: async (toolCallId, params, signal) => {
+      const record = getToolParamsRecord(params);
+      const normalizedRecord = record
+        ? await normalizeFileToolPathParamsFromKeys(record, ["path"], options?.cwd, options?.bridge)
+        : undefined;
+      assertRequiredParams(normalizedRecord, REQUIRED_PARAM_GROUPS.read, base.name);
+      const filePath =
+        typeof normalizedRecord?.path === "string" ? normalizedRecord.path : "<unknown>";
+      // Daily journals may not exist yet; let the concrete reader own filesystem errors.
+      const implicitlyOptional =
+        normalizedRecord?.optional === undefined && isDailyMemoryReadPath(filePath);
+      const result = await executeReadWithAdaptivePaging({
+        base,
+        toolCallId,
+        args: implicitlyOptional
+          ? { ...normalizedRecord, optional: true }
+          : (normalizedRecord ?? {}),
+        signal,
+        maxBytes: resolveAdaptiveReadMaxBytes(options),
+        modelBudget,
+      });
+      const normalizedResult = await normalizeReadImageResult(result, filePath);
+      const sanitizedResult = await sanitizeToolResultImages(
+        normalizedResult,
+        `read:${filePath}`,
+        options?.imageSanitization,
+      );
+      return normalizeReadResultDetails({ ...sanitizedResult, details: normalizedResult.details });
+    },
+  };
+}
+
+/** Serve exact non-filesystem skill locators before workspace path guards run. */
+export function wrapReadToolWithSkillContent(
+  tool: AnyAgentTool<ReadToolDetails>,
+  skills: readonly SkillReadContent[] | undefined,
+  options?: OpenClawReadToolOptions & {
+    cwd?: string;
+    containerWorkdir?: string;
+    instructionPaths?: readonly string[];
+    instructionDeliveryCache?: SkillInstructionDeliveryCache;
+  },
+): AnyAgentTool<ReadToolDetails> {
+  const cwd = options?.cwd ?? process.cwd();
+  const resolveInstructionPath = (filePath: string): string => {
+    if (filePath.startsWith("node://")) {
+      return filePath;
+    }
+    const mapped = mapContainerPathToWorkspaceRoot({
+      filePath,
+      root: cwd,
+      containerWorkdir: options?.containerWorkdir,
+    });
+    return resolveToCwd(mapped, cwd);
+  };
+  const instructionContent = new Map<string, string | undefined>(
+    (options?.instructionPaths ?? []).map((filePath) => [
+      resolveInstructionPath(filePath),
+      undefined,
+    ]),
+  );
+  for (const skill of skills ?? []) {
+    instructionContent.set(
+      resolveInstructionPath(skill.filePath),
+      skill.filePath.startsWith("node://") ? skill.readContent : undefined,
+    );
+  }
+  if (instructionContent.size === 0) {
+    return tool;
+  }
+  const instructionDeliveryCache = options?.instructionDeliveryCache;
+  const readContent = (filePath: string): string => {
+    const content = instructionContent.get(filePath);
+    if (content === undefined) {
+      throw Object.assign(new Error(`Virtual skill file not found: ${filePath}`), {
+        code: "ENOENT",
+      });
+    }
+    return content;
+  };
+  let virtualRead: AnyAgentTool<ReadToolDetails> | undefined;
+  return {
+    ...tool,
+    execute: async (toolCallId, args, signal, onUpdate) => {
+      const record = getToolParamsRecord(args);
+      const rawPath = record?.path;
+      const normalizedPath =
+        typeof rawPath === "string" ? normalizeFileToolPathParam(rawPath) : undefined;
+      const instructionPath = normalizedPath ? resolveInstructionPath(normalizedPath) : undefined;
+      if (!normalizedPath || !instructionPath || !instructionContent.has(instructionPath)) {
+        return tool.execute(toolCallId, args, signal, onUpdate);
+      }
+      for (;;) {
+        const priorDelivery = instructionDeliveryCache?.get(instructionPath);
+        if (!priorDelivery) {
+          break;
+        }
+        const delivered = await priorDelivery;
+        if (instructionDeliveryCache?.get(instructionPath) !== priorDelivery) {
+          continue;
+        }
+        if (delivered) {
+          return createAlreadyDeliveredSkillResult(priorDelivery);
+        }
+        instructionDeliveryCache?.delete(instructionPath);
+      }
+      let settleDelivery = (_delivered: boolean): void => undefined;
+      let delivery: Promise<boolean> | undefined;
+      if (instructionDeliveryCache) {
+        delivery = new Promise<boolean>((resolve) => {
+          settleDelivery = resolve;
+        });
+        // The resolved promise covers sequential and concurrent reads without
+        // changing prior transcript bytes. The compaction owner clears it.
+        instructionDeliveryCache.set(instructionPath, delivery);
+      }
+      const resetDelivery = () => {
+        settleDelivery(false);
+        if (delivery && instructionDeliveryCache?.get(instructionPath) === delivery) {
+          instructionDeliveryCache.delete(instructionPath);
+        }
+      };
+      const instructionTool =
+        typeof instructionContent.get(instructionPath) === "string"
+          ? (virtualRead ??= createOpenClawReadTool(
+              eraseSessionFileTool(
+                createReadTool("/", {
+                  maxBytes: resolveAdaptiveReadMaxBytes(options),
+                  modelBudget: resolveToolResultBudget(options?.modelContextWindowTokens),
+                  operations: {
+                    resolvePath: (filePath) => filePath,
+                    access: async (filePath) => void readContent(filePath),
+                    readFile: async (filePath) => Buffer.from(readContent(filePath), "utf8"),
+                  },
+                }),
+              ),
+              options,
+            ))
+          : tool;
+      // Instructions that fit are served whole, ignoring stray paging arguments. Larger
+      // ones page through the normal read continuation, whose notice fits the budget.
+      const readArgs: Record<string, unknown> = { ...record, path: normalizedPath };
+      const { offset, limit, cursor, ...instructionArgs } = readArgs;
+      try {
+        const result = await instructionTool.execute(toolCallId, instructionArgs, signal, onUpdate);
+        const details = result.details;
+        const detailsKind = details.kind;
+        if (detailsKind === "truncated") {
+          resetDelivery();
+          const windowed = offset !== undefined || limit !== undefined || cursor !== undefined;
+          return windowed ? await instructionTool.execute(toolCallId, readArgs, signal) : result;
+        }
+        if (detailsKind !== "text") {
+          resetDelivery();
+          return result;
+        }
+        if (!signal?.aborted) {
+          rememberSkillInstructionDelivery(result, details.content, delivery);
+        }
+        settleDelivery(true);
+        return result;
+      } catch (error) {
+        resetDelivery();
+        throw error;
+      }
+    },
+  };
+}

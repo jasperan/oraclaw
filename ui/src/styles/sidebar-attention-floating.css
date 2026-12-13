@@ -1,0 +1,47 @@
+div.shell--nav-collapsed.shell--floating-attention {
+  --shell-attention-width: 40px;
+}
+
+openclaw-sidebar-attention.sidebar-attention--floating {
+  --sidebar-bg: var(--bg-content, var(--bg));
+  --sidebar-issues-border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+  --sidebar-issues-background: color-mix(in srgb, var(--panel) 92%, transparent);
+
+  position: fixed;
+  top: calc((var(--rail-header-height) - var(--shell-chrome-control-size)) / 2);
+  left: calc(var(--shell-chrome-controls-inset) + var(--shell-controls-width) + 8px);
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  gap: var(--shell-chrome-controls-gap);
+}
+
+html.openclaw-native-nav openclaw-sidebar-attention.sidebar-attention--floating {
+  left: calc(var(--shell-chrome-controls-inset) + 6px);
+}
+
+html.openclaw-native-macos openclaw-sidebar-attention.sidebar-attention--floating {
+  top: 52px;
+}
+
+html.openclaw-native-web-chrome div.shell--nav-collapsed.shell--floating-attention {
+  --shell-attention-width: 41px;
+}
+
+html.openclaw-native-web-chrome openclaw-sidebar-attention.sidebar-attention--floating {
+  --sidebar-issues-border: 0;
+  --sidebar-issues-background: transparent;
+
+  top: calc((var(--openclaw-native-titlebar-height, 50px) - var(--shell-chrome-control-size)) / 2);
+  left: calc(var(--shell-chrome-controls-left) + var(--shell-controls-width) + 8px);
+}
+
+.sidebar-attention--floating ~ .sidebar-update-card--floating .sidebar-update-card {
+  margin-top: 50px;
+}
+
+:where(html:not(.openclaw-native-web-chrome) openclaw-sidebar-attention.sidebar-attention--floating)
+  .sidebar-issues-button {
+  box-shadow: var(--shadow-sm);
+  backdrop-filter: blur(10px);
+}

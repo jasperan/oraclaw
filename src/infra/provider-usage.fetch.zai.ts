@@ -1,32 +1,25 @@
-import { buildUsageHttpErrorSnapshot, fetchJson } from "./provider-usage.fetch.shared.js";
+import { asDateTimestampMs, parseFiniteNumber } from "@openclaw/normalization-core/number-coercion";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import {
+  buildUsageErrorSnapshot,
+  fetchUsageJson,
+  parseUsageResetAt,
+} from "./provider-usage.fetch.shared.js";
 import { clampPercent, PROVIDER_LABELS } from "./provider-usage.shared.js";
 import type { ProviderUsageSnapshot, UsageWindow } from "./provider-usage.types.js";
 
-type ZaiUsageResponse = {
-  success?: boolean;
-  code?: number;
-  msg?: string;
-  data?: {
-    planName?: string;
-    plan?: string;
-    limits?: Array<{
-      type?: string;
-      percentage?: number;
-      unit?: number;
-      number?: number;
-      nextResetTime?: string;
-    }>;
-  };
-};
+const WINDOW_UNITS: Partial<Record<number, string>> = { 1: "d", 3: "h", 5: "mo", 6: "w" };
 
 export async function fetchZaiUsage(
   apiKey: string,
   timeoutMs: number,
   fetchFn: typeof fetch,
 ): Promise<ProviderUsageSnapshot> {
-  const res = await fetchJson(
-    "https://api.z.ai/api/monitor/usage/quota/limit",
-    {
+  const parsed = await fetchUsageJson({
+    provider: "zai",
+    url: "https://api.z.ai/api/monitor/usage/quota/limit",
+    init: {
       method: "GET",
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -35,60 +28,46 @@ export async function fetchZaiUsage(
     },
     timeoutMs,
     fetchFn,
-  );
-
-  if (!res.ok) {
-    return buildUsageHttpErrorSnapshot({
-      provider: "zai",
-      status: res.status,
-    });
+  });
+  if (!parsed.ok) {
+    return parsed.snapshot;
+  }
+  const usage = isRecord(parsed.data) ? parsed.data : undefined;
+  if (usage?.success !== true || parseFiniteNumber(usage.code) !== 200) {
+    return buildUsageErrorSnapshot("zai", normalizeOptionalString(usage?.msg) || "API error");
   }
 
-  const data = (await res.json()) as ZaiUsageResponse;
-  if (!data.success || data.code !== 200) {
-    return {
-      provider: "zai",
-      displayName: PROVIDER_LABELS.zai,
-      windows: [],
-      error: data.msg || "API error",
-    };
-  }
-
+  const data = isRecord(usage.data) ? usage.data : {};
+  const limits = Array.isArray(data.limits) ? data.limits : [];
   const windows: UsageWindow[] = [];
-  const limits = data.data?.limits || [];
-
   for (const limit of limits) {
-    const percent = clampPercent(limit.percentage || 0);
-    const nextReset = limit.nextResetTime ? new Date(limit.nextResetTime).getTime() : undefined;
-    let windowLabel = "Limit";
-    if (limit.unit === 1) {
-      windowLabel = `${limit.number}d`;
-    } else if (limit.unit === 3) {
-      windowLabel = `${limit.number}h`;
-    } else if (limit.unit === 5) {
-      windowLabel = `${limit.number}m`;
+    if (!isRecord(limit)) {
+      continue;
     }
+    const type = normalizeOptionalString(limit.type);
+    const number = parseFiniteNumber(limit.number);
+    const suffix = WINDOW_UNITS[parseFiniteNumber(limit.unit) ?? 0];
+    const windowLabel = suffix && number !== undefined ? `${number}${suffix}` : "Limit";
 
-    if (limit.type === "TOKENS_LIMIT") {
+    // Credit-metered Coding Plans report CREDIT_LIMIT pools in place of TOKENS_LIMIT.
+    if (type === "TOKENS_LIMIT" || type === "CREDIT_LIMIT" || type === "TIME_LIMIT") {
       windows.push({
-        label: `Tokens (${windowLabel})`,
-        usedPercent: percent,
-        resetAt: nextReset,
-      });
-    } else if (limit.type === "TIME_LIMIT") {
-      windows.push({
-        label: "Monthly",
-        usedPercent: percent,
-        resetAt: nextReset,
+        label:
+          type === "TIME_LIMIT"
+            ? "Monthly"
+            : `${type === "CREDIT_LIMIT" ? "Credits" : "Tokens"} (${windowLabel})`,
+        usedPercent: clampPercent(parseFiniteNumber(limit.percentage) ?? 0),
+        resetAt:
+          asDateTimestampMs(limit.nextResetTime) ??
+          parseUsageResetAt(normalizeOptionalString(limit.nextResetTime)),
       });
     }
   }
 
-  const planName = data.data?.planName || data.data?.plan || undefined;
   return {
     provider: "zai",
     displayName: PROVIDER_LABELS.zai,
     windows,
-    plan: planName,
+    plan: normalizeOptionalString(data.planName) ?? normalizeOptionalString(data.plan),
   };
 }

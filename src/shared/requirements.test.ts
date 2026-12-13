@@ -1,82 +1,88 @@
-import { describe, expect, it } from "vitest";
-import {
-  buildConfigChecks,
-  evaluateRequirementsFromMetadata,
-  resolveMissingAnyBins,
-  resolveMissingBins,
-  resolveMissingEnv,
-  resolveMissingOs,
-} from "./requirements.js";
+import { expect, it } from "vitest";
+import { evaluateEntryRequirementsForCurrentPlatform } from "./entry-status.js";
 
-describe("requirements helpers", () => {
-  it("resolveMissingBins respects local+remote", () => {
-    expect(
-      resolveMissingBins({
-        required: ["a", "b", "c"],
-        hasLocalBin: (bin) => bin === "a",
-        hasRemoteBin: (bin) => bin === "b",
-      }),
-    ).toEqual(["c"]);
+type EvaluationParams = Parameters<typeof evaluateEntryRequirementsForCurrentPlatform>[0];
+
+function evaluate(overrides: Partial<EvaluationParams> = {}) {
+  return evaluateEntryRequirementsForCurrentPlatform({
+    always: false,
+    entry: {},
+    hasLocalBin: () => false,
+    platform: "linux",
+    isEnvSatisfied: () => false,
+    isConfigSatisfied: () => false,
+    ...overrides,
+  });
+}
+
+it("requires at least one any-bin locally or remotely", () => {
+  const metadata = { requires: { anyBins: ["a", "b"] } };
+
+  expect(evaluate({ entry: { metadata } }).missing.anyBins).toEqual(["a", "b"]);
+  expect(
+    evaluate({ entry: { metadata }, hasLocalBin: (bin) => bin === "b" }).missing.anyBins,
+  ).toStrictEqual([]);
+  const remote = { hasAnyBin: (bins: string[]) => bins.includes("b") };
+  expect(evaluate({ entry: { metadata }, remote }).missing.anyBins).toStrictEqual([]);
+});
+
+it("normalizes macos and accepts local or remote platforms", () => {
+  const missingOs = (os: string, overrides: Partial<EvaluationParams> = {}) =>
+    evaluate({ entry: { metadata: { os: [os] } }, ...overrides }).missing.os;
+  expect(missingOs("linux")).toStrictEqual([]);
+  expect(missingOs("macos", { platform: "darwin" })).toStrictEqual([]);
+  expect(missingOs("macos", { remote: { platforms: ["darwin"] } })).toStrictEqual([]);
+  expect(missingOs("darwin")).toEqual(["darwin"]);
+});
+
+it("reports every missing category through the public wrapper", () => {
+  const required = {
+    bins: ["node"],
+    anyBins: ["bun", "deno"],
+    env: ["OPENAI_API_KEY", "PRESENT"],
+    config: ["browser.enabled", "gateway.enabled"],
+    os: ["darwin"],
+  };
+  const { os, ...requires } = required;
+  const result = evaluate({
+    entry: { metadata: { requires, os } },
+    remote: {
+      hasBin: (bin) => bin === "node",
+      hasAnyBin: () => false,
+      platforms: ["windows"],
+    },
+    isEnvSatisfied: (name) => name === "PRESENT",
+    isConfigSatisfied: (path) => path === "gateway.enabled",
   });
 
-  it("resolveMissingAnyBins requires at least one", () => {
-    expect(
-      resolveMissingAnyBins({
-        required: ["a", "b"],
-        hasLocalBin: () => false,
-        hasRemoteAnyBin: () => false,
-      }),
-    ).toEqual(["a", "b"]);
-    expect(
-      resolveMissingAnyBins({
-        required: ["a", "b"],
-        hasLocalBin: (bin) => bin === "b",
-      }),
-    ).toEqual([]);
+  expect(result).toEqual({
+    required,
+    missing: {
+      bins: [],
+      anyBins: ["bun", "deno"],
+      env: ["OPENAI_API_KEY"],
+      config: ["browser.enabled"],
+      os: ["darwin"],
+    },
+    configChecks: [
+      { path: "browser.enabled", satisfied: false },
+      { path: "gateway.enabled", satisfied: true },
+    ],
+    requirementsSatisfied: false,
   });
+});
 
-  it("resolveMissingOs allows remote platform", () => {
-    expect(
-      resolveMissingOs({
-        required: ["darwin"],
-        localPlatform: "linux",
-        remotePlatforms: ["darwin"],
-      }),
-    ).toEqual([]);
-    expect(resolveMissingOs({ required: ["darwin"], localPlatform: "linux" })).toEqual(["darwin"]);
-  });
-
-  it("resolveMissingEnv uses predicate", () => {
-    expect(
-      resolveMissingEnv({ required: ["A", "B"], isSatisfied: (name) => name === "B" }),
-    ).toEqual(["A"]);
-  });
-
-  it("buildConfigChecks includes status", () => {
-    expect(
-      buildConfigChecks({
-        required: ["a.b"],
-        isSatisfied: (p) => p === "a.b",
-      }),
-    ).toEqual([{ path: "a.b", satisfied: true }]);
-  });
-
-  it("evaluateRequirementsFromMetadata derives required+missing", () => {
-    const res = evaluateRequirementsFromMetadata({
-      always: false,
-      metadata: {
-        requires: { bins: ["a"], anyBins: ["b"], env: ["E"], config: ["cfg.value"] },
-        os: ["darwin"],
-      },
-      hasLocalBin: (bin) => bin === "a",
-      localPlatform: "linux",
-      isEnvSatisfied: (name) => name === "E",
-      isConfigSatisfied: () => false,
-    });
-
-    expect(res.required.bins).toEqual(["a"]);
-    expect(res.missing.config).toEqual(["cfg.value"]);
-    expect(res.missing.os).toEqual(["darwin"]);
-    expect(res.eligible).toBe(false);
+it.each(["linux", "darwin"])("always bypasses runtime requirements but respects OS %s", (os) => {
+  const requires = {
+    bins: ["node"],
+    anyBins: ["bun"],
+    env: ["OPENAI_API_KEY"],
+    config: ["browser.enabled"],
+  };
+  expect(evaluate({ always: true, entry: { metadata: { requires, os: [os] } } })).toEqual({
+    required: { ...requires, os: [os] },
+    missing: { bins: [], anyBins: [], env: [], config: [], os: os === "linux" ? [] : [os] },
+    configChecks: [{ path: "browser.enabled", satisfied: false }],
+    requirementsSatisfied: os === "linux",
   });
 });

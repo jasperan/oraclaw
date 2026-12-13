@@ -1,56 +1,48 @@
+/**
+ * Regression coverage for model ref auth-profile suffix parsing.
+ * Ensures model version and local quantization `@` suffixes are preserved.
+ */
 import { describe, expect, it } from "vitest";
 import { splitTrailingAuthProfile } from "./model-ref-profile.js";
 
 describe("splitTrailingAuthProfile", () => {
-  it("returns trimmed model when no profile suffix exists", () => {
-    expect(splitTrailingAuthProfile(" openai/gpt-5 ")).toEqual({
-      model: "openai/gpt-5",
-    });
-  });
-
-  it("splits trailing @profile suffix", () => {
-    expect(splitTrailingAuthProfile("openai/gpt-5@work")).toEqual({
-      model: "openai/gpt-5",
-      profile: "work",
-    });
-  });
-
-  it("keeps @-prefixed path segments in model ids", () => {
-    expect(splitTrailingAuthProfile("openai/@cf/openai/gpt-oss-20b")).toEqual({
-      model: "openai/@cf/openai/gpt-oss-20b",
-    });
-  });
-
-  it("supports trailing profile override after @-prefixed path segments", () => {
-    expect(splitTrailingAuthProfile("openai/@cf/openai/gpt-oss-20b@cf:default")).toEqual({
-      model: "openai/@cf/openai/gpt-oss-20b",
-      profile: "cf:default",
-    });
-  });
-
-  it("keeps openrouter preset paths without profile override", () => {
-    expect(splitTrailingAuthProfile("openrouter/@preset/kimi-2-5")).toEqual({
-      model: "openrouter/@preset/kimi-2-5",
-    });
-  });
-
-  it("supports openrouter preset profile overrides", () => {
-    expect(splitTrailingAuthProfile("openrouter/@preset/kimi-2-5@work")).toEqual({
-      model: "openrouter/@preset/kimi-2-5",
-      profile: "work",
-    });
-  });
-
-  it("does not split when suffix after @ contains slash", () => {
-    expect(splitTrailingAuthProfile("provider/foo@bar/baz")).toEqual({
-      model: "provider/foo@bar/baz",
-    });
-  });
-
-  it("uses first @ after last slash for email-based auth profiles", () => {
-    expect(splitTrailingAuthProfile("flash@google-gemini-cli:test@gmail.com")).toEqual({
-      model: "flash",
-      profile: "google-gemini-cli:test@gmail.com",
-    });
+  it.each([
+    [" openai/gpt-5 ", { model: "openai/gpt-5" }],
+    ["openai/gpt-5@work", { model: "openai/gpt-5", profile: "work" }],
+    ["openai/@cf/openai/gpt-oss-20b", { model: "openai/@cf/openai/gpt-oss-20b" }],
+    [
+      "openai/@cf/openai/gpt-oss-20b@cf:default",
+      { model: "openai/@cf/openai/gpt-oss-20b", profile: "cf:default" },
+    ],
+    [
+      "flash@google-gemini-cli:test@gmail.com",
+      { model: "flash", profile: "google-gemini-cli:test@gmail.com" },
+    ],
+    [
+      "custom/vertex-ai_claude-haiku-4-5@20251001",
+      { model: "custom/vertex-ai_claude-haiku-4-5@20251001" },
+    ],
+    [
+      "custom/vertex-ai_claude-haiku-4-5@20251001@work",
+      { model: "custom/vertex-ai_claude-haiku-4-5@20251001", profile: "work" },
+    ],
+    [
+      "lmstudio/model@20251001@q8_0@work",
+      { model: "lmstudio/model@20251001@q8_0", profile: "work" },
+    ],
+    ["lmstudio/model@q8_0@20251001", { model: "lmstudio/model@q8_0", profile: "20251001" }],
+    ["lmstudio-mb-pro/gemma-4-31b-it@q8_0", { model: "lmstudio-mb-pro/gemma-4-31b-it@q8_0" }],
+    [
+      "lmstudio/qwen3.6-27b@iq3_xxs@work",
+      { model: "lmstudio/qwen3.6-27b@iq3_xxs", profile: "work" },
+    ],
+    ...[
+      "lmstudio/qwen3.6-27b@iq3_xxs",
+      "lmstudio/qwen3.6-27b@iq4_xs",
+      "lmstudio-mb-pro/gemma-4-31b@4bit",
+      "lmstudio-mb-pro/gemma-4-31b@8bit",
+    ].map((model) => [model, { model }] as const),
+  ] as const)("parses %s without losing model suffixes", (raw, expected) => {
+    expect(splitTrailingAuthProfile(raw)).toEqual(expected);
   });
 });

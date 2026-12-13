@@ -1,65 +1,193 @@
-import SwiftUI
+import BackgroundTasks
 import Foundation
+import OpenClawChatUI
 import OpenClawKit
 import os
+import SwiftUI
+import TipKit
 import UIKit
-import BackgroundTasks
 @preconcurrency import UserNotifications
 
-private struct PendingWatchPromptAction {
-    var promptId: String?
-    var actionId: String
-    var actionLabel: String?
-    var sessionKey: String?
+/// Keep native menu actions neutral without changing link or button tints elsewhere.
+private struct PrimaryInkMenuStyle: MenuStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Menu(configuration).tint(.primary)
+    }
+}
+
+enum WatchPromptAction: Sendable {
+    case delivery(OpenClawWatchChatDeliveryCommand)
+    case upgradeRequired
+}
+
+/// BackgroundTasks expires on a background queue; settle there before a delayed
+/// main-actor waiter can report success or complete the same delivery twice.
+final class BackgroundWakeRefreshAttempt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var wakeTask: Task<Bool, Never>?
+    private var completion: ((Bool) -> Void)?
+
+    init(wakeTask: Task<Bool, Never>, completion: @escaping (Bool) -> Void) {
+        self.wakeTask = wakeTask
+        self.completion = completion
+    }
+
+    func complete(success: Bool) {
+        self.lock.lock()
+        guard let completion = self.completion else {
+            self.lock.unlock()
+            return
+        }
+        self.completion = nil
+        let wakeTask = self.wakeTask
+        self.wakeTask = nil
+        self.lock.unlock()
+
+        if !success {
+            wakeTask?.cancel()
+        }
+        completion(success)
+    }
+
+    func expire() {
+        self.complete(success: false)
+    }
+}
+
+@MainActor
+enum OpenClawAppModelRegistry {
+    static var appModel: NodeAppModel? {
+        didSet {
+            guard let appModel, self.pendingLiveVoiceStart else { return }
+            self.pendingLiveVoiceStart = false
+            appModel.requestLiveVoiceStart()
+        }
+    }
+
+    /// App Intents can arrive before SwiftUI installs the single application model.
+    private static var pendingLiveVoiceStart = false
+
+    static func requestLiveVoiceStart() {
+        guard let appModel else {
+            self.pendingLiveVoiceStart = true
+            return
+        }
+        appModel.requestLiveVoiceStart()
+    }
 }
 
 @MainActor
 final class OpenClawAppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUserNotificationCenterDelegate {
-    private let logger = Logger(subsystem: "ai.openclaw.ios", category: "Push")
-    private let backgroundWakeLogger = Logger(subsystem: "ai.openclaw.ios", category: "BackgroundWake")
-    private static let wakeRefreshTaskIdentifier = "ai.openclaw.ios.bgrefresh"
-    private var backgroundWakeTask: Task<Bool, Never>?
+    private let logger = Logger(subsystem: "ai.openclawfoundation.app", category: "Push")
+    private let backgroundWakeLogger = Logger(subsystem: "ai.openclawfoundation.app", category: "BackgroundWake")
+    private static var wakeRefreshTaskIdentifier: String {
+        "\(appBundleIdentifier).bgrefresh"
+    }
+
+    private static var appBundleIdentifier: String {
+        guard let bundleId = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleId.isEmpty
+        else {
+            return "ai.openclawfoundation.app"
+        }
+
+        return bundleId
+    }
+
+    private var retryGatewayBootstrapOnUnlock = !UIApplication.shared.isProtectedDataAvailable
+    private var backgroundWakeAttempt: BackgroundWakeRefreshAttempt?
+    private var shareAuthUpdateLink: UIUpdateLink?
+    private var didScheduleShareAuthCleanup = false
     private var pendingAPNsDeviceToken: Data?
-    private var pendingWatchPromptActions: [PendingWatchPromptAction] = []
+    private var pendingExecApprovalPrompts: [ApprovalNotificationPrompt] = []
+    private var pendingExecApprovalRequestedPushes: [ApprovalNotificationPrompt] = []
+    private var pendingExecApprovalResolvedPushes: [ApprovalNotificationPrompt] = []
 
     weak var appModel: NodeAppModel? {
         didSet {
-            guard let model = self.appModel else { return }
-            if let token = self.pendingAPNsDeviceToken {
+            guard let model = resolvedAppModel() else { return }
+            if let token = pendingAPNsDeviceToken {
                 self.pendingAPNsDeviceToken = nil
                 Task { @MainActor in
                     model.updateAPNsDeviceToken(token)
                 }
             }
-            if !self.pendingWatchPromptActions.isEmpty {
-                let pending = self.pendingWatchPromptActions
-                self.pendingWatchPromptActions.removeAll()
-                Task { @MainActor in
-                    for action in pending {
-                        await model.handleMirroredWatchPromptAction(
-                            promptId: action.promptId,
-                            actionId: action.actionId,
-                            actionLabel: action.actionLabel,
-                            sessionKey: action.sessionKey)
-                    }
-                }
+            self.deliverPending(&self.pendingExecApprovalPrompts) { prompt in
+                await model.presentExecApprovalNotificationPrompt(prompt)
+            }
+            self.deliverPending(&self.pendingExecApprovalRequestedPushes) { push in
+                _ = await model.handleExecApprovalRequestedRemotePush(push)
+            }
+            self.deliverPending(&self.pendingExecApprovalResolvedPushes) { push in
+                await model.handleExecApprovalResolvedRemotePush(push)
             }
         }
     }
 
+    private func deliverPending<Value>(
+        _ pending: inout [Value],
+        perform: @escaping @MainActor (Value) async -> Void)
+    {
+        guard !pending.isEmpty else { return }
+        let values = pending
+        pending.removeAll()
+        Task { @MainActor in
+            for value in values {
+                await perform(value)
+            }
+        }
+    }
+
+    private func resolvedAppModel() -> NodeAppModel? {
+        self.appModel ?? OpenClawAppModelRegistry.appModel
+    }
+
+    #if DEBUG
+    func _test_wakeRefreshTaskIdentifier() -> String {
+        Self.wakeRefreshTaskIdentifier
+    }
+    #endif
+
     func application(
         _ application: UIApplication,
-        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
-    ) -> Bool
+        didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool
     {
+        GatewayDiagnostics.log("app delegate: didFinishLaunching")
+        if self.appModel == nil {
+            self.appModel = OpenClawAppModelRegistry.appModel
+        }
         self.registerBackgroundWakeRefreshTask()
-        UNUserNotificationCenter.current().delegate = self
-        application.registerForRemoteNotifications()
+        let notificationCenter = UNUserNotificationCenter.current()
+        notificationCenter.delegate = self
+        ApprovalNotificationBridge.registerCategories(center: notificationCenter)
+        Task { @MainActor in
+            await self.registerForRemoteNotificationsIfEnrollmentReady(application)
+        }
         return true
     }
 
-    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-        if let appModel = self.appModel {
+    func applicationProtectedDataDidBecomeAvailable(_: UIApplication) {
+        guard self.retryGatewayBootstrapOnUnlock else { return }
+        self.retryGatewayBootstrapOnUnlock = false
+        GatewaySettingsStore.bootstrapPersistence()
+    }
+
+    private func registerForRemoteNotificationsIfEnrollmentReady(_ application: UIApplication) async {
+        guard NotificationServingPreference.isEnabled() else { return }
+        guard !PushBuildConfig.current.usesOpenClawHostedRelay
+            || PushEnrollmentConsent.disclosureAccepted
+        else { return }
+        guard await Self.isNotificationAuthorizationAllowed() else { return }
+        application.registerForRemoteNotifications()
+    }
+
+    private static func isNotificationAuthorizationAllowed() async -> Bool {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        return SettingsNotificationStatus(settings.authorizationStatus).allowsNotifications
+    }
+
+    func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        if let appModel = resolvedAppModel() {
             Task { @MainActor in
                 appModel.updateAPNsDeviceToken(deviceToken)
             }
@@ -69,43 +197,77 @@ final class OpenClawAppDelegate: NSObject, UIApplicationDelegate, @preconcurrenc
         self.pendingAPNsDeviceToken = deviceToken
     }
 
-    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
+    func application(_: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
         self.logger.error("APNs registration failed: \(error.localizedDescription, privacy: .public)")
     }
 
     func application(
-        _ application: UIApplication,
+        _: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void)
     {
-        self.logger.info("APNs remote notification received keys=\(userInfo.keys.count, privacy: .public)")
         Task { @MainActor in
-            guard let appModel = self.appModel else {
+            if let push = ApprovalNotificationBridge.parseResolvedPush(userInfo: userInfo) {
+                if let appModel = self.resolvedAppModel() {
+                    await appModel.handleExecApprovalResolvedRemotePush(push)
+                } else {
+                    self.pendingExecApprovalResolvedPushes.append(push)
+                }
+                completionHandler(.newData)
+                return
+            }
+            guard let appModel = self.resolvedAppModel() else {
+                if let push = ApprovalNotificationBridge.parseRequestedPush(userInfo: userInfo) {
+                    self.pendingExecApprovalRequestedPushes.append(push)
+                }
                 self.logger.info("APNs wake skipped: appModel unavailable")
                 self.scheduleBackgroundWakeRefresh(afterSeconds: 90, reason: "silent_push_no_model")
                 completionHandler(.noData)
                 return
             }
-            let handled = await appModel.handleSilentPushWake(userInfo)
-            self.logger.info("APNs wake handled=\(handled, privacy: .public)")
-            if !handled {
+            let result = await appModel.handleSilentPushWake(userInfo)
+            if !result.handled {
                 self.scheduleBackgroundWakeRefresh(afterSeconds: 90, reason: "silent_push_not_applied")
             }
-            completionHandler(handled ? .newData : .noData)
+            completionHandler(result == .newData ? .newData : .noData)
         }
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
         if phase == .background {
+            self.shareAuthUpdateLink?.isEnabled = false
+            self.shareAuthUpdateLink = nil
             self.scheduleBackgroundWakeRefresh(afterSeconds: 120, reason: "scene_background")
+        } else if phase == .active {
+            self.scheduleShareAuthCleanupAfterFrame()
         }
     }
 
+    private func scheduleShareAuthCleanupAfterFrame() {
+        guard !self.didScheduleShareAuthCleanup, self.shareAuthUpdateLink == nil,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                  .first(where: { $0.activationState == .foregroundActive })
+        else { return }
+        let link = UIUpdateLink(windowScene: scene)
+        self.shareAuthUpdateLink = link
+        link.addAction(to: .afterCATransactionCommit) { [weak self] link, _ in
+            link.isEnabled = false
+            guard let self, self.shareAuthUpdateLink === link else { return }
+            self.shareAuthUpdateLink = nil
+            self.didScheduleShareAuthCleanup = true
+            Task(priority: .utility) { await GatewayConnectionController.discardLegacyShareDeviceAuth() }
+        }
+        link.requiresContinuousUpdates = true
+        link.isEnabled = true
+    }
+
     private func registerBackgroundWakeRefreshTask() {
+        // The launch handler inherits this delegate's main-actor isolation, so it must run on
+        // the main queue; a nil queue would invoke it on the scheduler's background queue.
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.wakeRefreshTaskIdentifier,
-            using: nil
-        ) { [weak self] task in
+            using: .main)
+        { [weak self] task in
             guard let refreshTask = task as? BGAppRefreshTask else {
                 task.setTaskCompleted(success: false)
                 return
@@ -121,121 +283,142 @@ final class OpenClawAppDelegate: NSObject, UIApplicationDelegate, @preconcurrenc
             try BGTaskScheduler.shared.submit(request)
             let scheduledLogMessage =
                 "Scheduled background wake refresh reason=\(reason) "
-                + "delaySeconds=\(max(60, delay))"
+                    + "delaySeconds=\(max(60, delay))"
             self.backgroundWakeLogger.info(
-                "\(scheduledLogMessage, privacy: .public)"
-            )
+                "\(scheduledLogMessage, privacy: .public)")
         } catch {
             let failedLogMessage =
                 "Failed scheduling background wake refresh reason=\(reason) "
-                + "error=\(error.localizedDescription)"
+                    + "error=\(error.localizedDescription)"
             self.backgroundWakeLogger.error(
-                "\(failedLogMessage, privacy: .public)"
-            )
+                "\(failedLogMessage, privacy: .public)")
         }
     }
 
     private func handleBackgroundWakeRefresh(task: BGAppRefreshTask) {
-        self.scheduleBackgroundWakeRefresh(afterSeconds: 15 * 60, reason: "reschedule")
-        self.backgroundWakeTask?.cancel()
+        let attempt = self.handleBackgroundWakeRefresh(
+            reschedule: { self.scheduleBackgroundWakeRefresh(afterSeconds: 15 * 60, reason: "reschedule") },
+            completion: { task.setTaskCompleted(success: $0) })
+        task.expirationHandler = { attempt.expire() }
+    }
+
+    @discardableResult
+    func handleBackgroundWakeRefresh(
+        reschedule: () -> Void,
+        completion: @escaping (Bool) -> Void) -> BackgroundWakeRefreshAttempt
+    {
+        if self.resolvedAppModel()?.shouldRescheduleBackgroundWakeRefresh != false {
+            reschedule()
+        }
+        self.backgroundWakeAttempt?.expire()
 
         let wakeTask = Task { @MainActor [weak self] in
-            guard let self, let appModel = self.appModel else { return false }
+            guard let self, let appModel = self.resolvedAppModel() else { return false }
             return await appModel.handleBackgroundRefreshWake(trigger: "bg_app_refresh")
         }
-        self.backgroundWakeTask = wakeTask
-        task.expirationHandler = {
-            wakeTask.cancel()
-        }
+        let attempt = BackgroundWakeRefreshAttempt(wakeTask: wakeTask, completion: completion)
+        self.backgroundWakeAttempt = attempt
         Task {
             let applied = await wakeTask.value
-            task.setTaskCompleted(success: applied)
+            attempt.complete(success: applied)
             self.backgroundWakeLogger.info(
                 "Background wake refresh finished applied=\(applied, privacy: .public)")
         }
+        return attempt
     }
 
     private static func isWatchPromptNotification(_ userInfo: [AnyHashable: Any]) -> Bool {
         (userInfo[WatchPromptNotificationBridge.typeKey] as? String) == WatchPromptNotificationBridge.typeValue
     }
 
-    private static func parseWatchPromptAction(
-        from response: UNNotificationResponse) -> PendingWatchPromptAction?
+    static func parseWatchPromptAction(
+        actionIdentifier: String,
+        userInfo: [AnyHashable: Any]) -> WatchPromptAction?
     {
-        let userInfo = response.notification.request.content.userInfo
-        guard Self.isWatchPromptNotification(userInfo) else { return nil }
-
-        let promptId = userInfo[WatchPromptNotificationBridge.promptIDKey] as? String
-        let sessionKey = userInfo[WatchPromptNotificationBridge.sessionKeyKey] as? String
-
-        switch response.actionIdentifier {
+        guard self.isWatchPromptNotification(userInfo) else { return nil }
+        let actionIDKey: String
+        let actionLabelKey: String
+        switch actionIdentifier {
         case WatchPromptNotificationBridge.actionPrimaryIdentifier:
-            let actionId = (userInfo[WatchPromptNotificationBridge.actionPrimaryIDKey] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !actionId.isEmpty else { return nil }
-            let actionLabel = userInfo[WatchPromptNotificationBridge.actionPrimaryLabelKey] as? String
-            return PendingWatchPromptAction(
-                promptId: promptId,
-                actionId: actionId,
-                actionLabel: actionLabel,
-                sessionKey: sessionKey)
+            actionIDKey = WatchPromptNotificationBridge.actionPrimaryIDKey
+            actionLabelKey = WatchPromptNotificationBridge.actionPrimaryLabelKey
         case WatchPromptNotificationBridge.actionSecondaryIdentifier:
-            let actionId = (userInfo[WatchPromptNotificationBridge.actionSecondaryIDKey] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !actionId.isEmpty else { return nil }
-            let actionLabel = userInfo[WatchPromptNotificationBridge.actionSecondaryLabelKey] as? String
-            return PendingWatchPromptAction(
-                promptId: promptId,
-                actionId: actionId,
-                actionLabel: actionLabel,
-                sessionKey: sessionKey)
+            actionIDKey = WatchPromptNotificationBridge.actionSecondaryIDKey
+            actionLabelKey = WatchPromptNotificationBridge.actionSecondaryLabelKey
         default:
-            break
+            guard actionIdentifier.hasPrefix(WatchPromptNotificationBridge.actionIdentifierPrefix),
+                  let index = Int(actionIdentifier
+                      .dropFirst(WatchPromptNotificationBridge.actionIdentifierPrefix.count)),
+                  index >= 0
+            else { return nil }
+            actionIDKey = WatchPromptNotificationBridge.actionIDKey(index: index)
+            actionLabelKey = WatchPromptNotificationBridge.actionLabelKey(index: index)
         }
-
-        guard response.actionIdentifier.hasPrefix(WatchPromptNotificationBridge.actionIdentifierPrefix) else {
-            return nil
-        }
-        let indexString = String(
-            response.actionIdentifier.dropFirst(WatchPromptNotificationBridge.actionIdentifierPrefix.count))
-        guard let actionIndex = Int(indexString), actionIndex >= 0 else {
-            return nil
-        }
-        let actionIdKey = WatchPromptNotificationBridge.actionIDKey(index: actionIndex)
-        let actionLabelKey = WatchPromptNotificationBridge.actionLabelKey(index: actionIndex)
-        let actionId = (userInfo[actionIdKey] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !actionId.isEmpty else {
-            return nil
-        }
-        let actionLabel = userInfo[actionLabelKey] as? String
-        return PendingWatchPromptAction(
-            promptId: promptId,
-            actionId: actionId,
-            actionLabel: actionLabel,
-            sessionKey: sessionKey)
+        guard let actionID = (userInfo[actionIDKey] as? String)?.trimmedNonEmpty else { return nil }
+        guard let payload = userInfo[WatchPromptNotificationBridge.chatDeliveryContextKey] as? [String: Any],
+              let context = try? OpenClawWatchChatDeliveryCodec.decodeContext(payload),
+              let promptID = userInfo[WatchPromptNotificationBridge.promptIDKey] as? String,
+              !promptID.isEmpty,
+              let gatewayID = userInfo[WatchPromptNotificationBridge.gatewayStableIDKey] as? String,
+              gatewayID.utf8.elementsEqual(context.gatewayStableID.utf8),
+              let sessionKey = userInfo[WatchPromptNotificationBridge.sessionKeyKey] as? String,
+              sessionKey.utf8.elementsEqual(context.sessionKey.utf8)
+        else { return .upgradeRequired }
+        return .delivery(OpenClawWatchChatDeliveryCommand(
+            context: context,
+            commandId: UUID().uuidString,
+            submittedAtMs: WatchMessagingPayloadCodec.nowMs(),
+            body: .quickReply(
+                promptId: promptID,
+                actionId: actionID,
+                actionLabel: userInfo[actionLabelKey] as? String,
+                note: "source=ios.notification")))
     }
 
-    private func routeWatchPromptAction(_ action: PendingWatchPromptAction) async {
-        guard let appModel = self.appModel else {
-            self.pendingWatchPromptActions.append(action)
+    func routeWatchPromptAction(
+        _ action: WatchPromptAction,
+        notificationCenter: NotificationCentering = LiveNotificationCenter()) async
+    {
+        let appModel = self.resolvedAppModel()
+        if case .upgradeRequired = action {
+            appModel?.rejectLegacyWatchChat()
+            await WatchPromptNotificationBridge.publishAdmissionFailure(
+                upgradeRequired: true, notificationCenter: notificationCenter)
             return
         }
-        await appModel.handleMirroredWatchPromptAction(
-            promptId: action.promptId,
-            actionId: action.actionId,
-            actionLabel: action.actionLabel,
-            sessionKey: action.sessionKey)
-        _ = await appModel.handleBackgroundRefreshWake(trigger: "watch_prompt_action")
+        do {
+            guard let appModel, case let .delivery(command) = action else {
+                throw WatchMessagingError.admissionUnavailable
+            }
+            // The OS callback completes only after the canonical model has committed custody.
+            try await appModel.admitWatchChatDelivery(command, destination: .phone)
+            Task { _ = await appModel.handleBackgroundRefreshWake(trigger: "watch_prompt_action") }
+        } catch {
+            appModel?.recordWatchChatAdmissionFailure()
+            await WatchPromptNotificationBridge.publishAdmissionFailure(
+                upgradeRequired: false, notificationCenter: notificationCenter)
+        }
+    }
+
+    private func routeApprovalPrompt(_ prompt: ApprovalNotificationPrompt) {
+        guard let appModel = resolvedAppModel() else {
+            self.pendingExecApprovalPrompts.append(prompt)
+            return
+        }
+        Task { @MainActor in
+            await appModel.presentExecApprovalNotificationPrompt(prompt)
+        }
     }
 
     func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
+        _: UNUserNotificationCenter,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void)
     {
         let userInfo = notification.request.content.userInfo
-        if Self.isWatchPromptNotification(userInfo) {
+        if Self.isWatchPromptNotification(userInfo)
+            || ApprovalNotificationBridge.parseRequestedPush(userInfo: userInfo) != nil
+        {
             completionHandler([.banner, .list, .sound])
             return
         }
@@ -243,22 +426,39 @@ final class OpenClawAppDelegate: NSObject, UIApplicationDelegate, @preconcurrenc
     }
 
     func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
+        _: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void)
     {
-        guard let action = Self.parseWatchPromptAction(from: response) else {
-            completionHandler()
+        if let action = Self.parseWatchPromptAction(
+            actionIdentifier: response.actionIdentifier,
+            userInfo: response.notification.request.content.userInfo)
+        {
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completionHandler()
+                    return
+                }
+                await self.routeWatchPromptAction(action)
+                completionHandler()
+            }
             return
         }
-        Task { @MainActor [weak self] in
-            guard let self else {
+        if let prompt = ApprovalNotificationBridge.parsePrompt(
+            actionIdentifier: response.actionIdentifier,
+            userInfo: response.notification.request.content.userInfo)
+        {
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completionHandler()
+                    return
+                }
+                self.routeApprovalPrompt(prompt)
                 completionHandler()
-                return
             }
-            await self.routeWatchPromptAction(action)
-            completionHandler()
+            return
         }
+        completionHandler()
     }
 }
 
@@ -267,6 +467,8 @@ enum WatchPromptNotificationBridge {
     static let typeValue = "watch.prompt"
     static let promptIDKey = "openclaw.watch.promptId"
     static let sessionKeyKey = "openclaw.watch.sessionKey"
+    static let gatewayStableIDKey = "openclaw.watch.gatewayStableID"
+    static let chatDeliveryContextKey = "openclaw.watch.chatDeliveryContext"
     static let actionPrimaryIDKey = "openclaw.watch.action.primary.id"
     static let actionPrimaryLabelKey = "openclaw.watch.action.primary.label"
     static let actionSecondaryIDKey = "openclaw.watch.action.secondary.id"
@@ -282,44 +484,45 @@ enum WatchPromptNotificationBridge {
     static func scheduleMirroredWatchPromptNotificationIfNeeded(
         invokeID: String,
         params: OpenClawWatchNotifyParams,
-        sendResult: WatchNotificationSendResult) async
+        gatewayStableID: String?,
+        chatDeliveryContext: OpenClawWatchChatDeliveryContext? = nil,
+        sendResult: WatchNotificationSendResult,
+        notificationCenter: NotificationCentering) async
     {
         guard sendResult.queuedForDelivery || !sendResult.deliveredImmediately else { return }
 
-        let title = params.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = params.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty || !body.isEmpty else { return }
-        guard await self.requestNotificationAuthorizationIfNeeded() else { return }
+        guard await self.isNotificationAuthorizationAllowed(notificationCenter: notificationCenter),
+              !Task.isCancelled
+        else { return }
 
-        let normalizedActions = (params.actions ?? []).compactMap { action -> OpenClawWatchAction? in
-            let id = action.id.trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = action.label.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !id.isEmpty, !label.isEmpty else { return nil }
-            return OpenClawWatchAction(id: id, label: label, style: action.style)
-        }
-        let displayedActions = Array(normalizedActions.prefix(4))
+        // The node invoke boundary normalizes display fields and caps actions before delivery.
+        let displayedActions = params.actions ?? []
 
-        let center = UNUserNotificationCenter.current()
         var categoryIdentifier = ""
         if !displayedActions.isEmpty {
-            let categoryID = "\(self.categoryPrefix)\(invokeID)"
+            let categoryID = "\(categoryPrefix)\(invokeID)"
             let category = UNNotificationCategory(
                 identifier: categoryID,
-                actions: self.categoryActions(displayedActions),
+                actions: categoryActions(displayedActions),
                 intentIdentifiers: [],
                 options: [])
-            await self.upsertNotificationCategory(category, center: center)
+            await upsertNotificationCategory(category, center: .current())
             categoryIdentifier = categoryID
         }
 
         var userInfo: [AnyHashable: Any] = [
-            self.typeKey: self.typeValue,
+            typeKey: typeValue,
         ]
-        if let promptId = params.promptId?.trimmingCharacters(in: .whitespacesAndNewlines), !promptId.isEmpty {
-            userInfo[self.promptIDKey] = promptId
-        }
-        if let sessionKey = params.sessionKey?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionKey.isEmpty {
-            userInfo[self.sessionKeyKey] = sessionKey
+        userInfo[self.promptIDKey] = params.promptId?.trimmedNonEmpty
+        userInfo[self.sessionKeyKey] = params.sessionKey?.trimmedNonEmpty
+        userInfo[self.gatewayStableIDKey] = gatewayStableID?.trimmedNonEmpty
+        if let context = chatDeliveryContext,
+           let encoded = try? OpenClawWatchChatDeliveryCodec.encode(context)
+        {
+            userInfo[self.chatDeliveryContextKey] = encoded
+            userInfo[self.gatewayStableIDKey] = context.gatewayStableID
+            userInfo[self.sessionKeyKey] = context.sessionKey
+            userInfo[self.promptIDKey] = params.promptId ?? invokeID
         }
         for (index, action) in displayedActions.enumerated() {
             userInfo[self.actionIDKey(index: index)] = action.id
@@ -334,29 +537,43 @@ enum WatchPromptNotificationBridge {
         }
 
         let content = UNMutableNotificationContent()
-        content.title = title.isEmpty ? "OpenClaw" : title
-        content.body = body
+        content.title = params.title.isEmpty ? "OpenClaw" : params.title
+        content.body = params.body
         content.sound = .default
         content.userInfo = userInfo
         if !categoryIdentifier.isEmpty {
             content.categoryIdentifier = categoryIdentifier
         }
-        if #available(iOS 15.0, *) {
-            switch params.priority ?? .active {
-            case .passive:
-                content.interruptionLevel = .passive
-            case .timeSensitive:
-                content.interruptionLevel = .timeSensitive
-            case .active:
-                content.interruptionLevel = .active
-            }
-        }
+        content.interruptionLevel = (params.priority ?? .active).interruptionLevel
 
         let request = UNNotificationRequest(
             identifier: "watch.prompt.\(invokeID)",
             content: content,
             trigger: nil)
-        try? await self.addNotificationRequest(request, center: center)
+        try? await notificationCenter.add(request)
+    }
+
+    @MainActor
+    static func publishAdmissionFailure(upgradeRequired: Bool, notificationCenter: NotificationCentering) async {
+        GatewayDiagnostics.log(upgradeRequired
+            ? "watch notification reply rejected: upgrade_required"
+            : "watch notification reply rejected: admission_unavailable")
+        guard await self.isNotificationAuthorizationAllowed(notificationCenter: notificationCenter) else {
+            GatewayDiagnostics.log("watch reply failure notice not presented: notifications disabled")
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = String(localized: "Watch reply was not saved")
+        content.body = upgradeRequired
+            ? String(localized: "Update OpenClaw on iPhone and Apple Watch, then request a new prompt.")
+            : String(localized: "Open OpenClaw on iPhone and try the action again.")
+        content.userInfo = [self.typeKey: self.typeValue]
+        do {
+            try await notificationCenter.add(UNNotificationRequest(
+                identifier: "watch.reply.admission-failed", content: content, trigger: nil))
+        } catch {
+            GatewayDiagnostics.log("watch reply failure notice could not be presented")
+        }
     }
 
     static func actionIDKey(index: Int) -> String {
@@ -369,14 +586,13 @@ enum WatchPromptNotificationBridge {
 
     private static func categoryActions(_ actions: [OpenClawWatchAction]) -> [UNNotificationAction] {
         actions.enumerated().map { index, action in
-            let identifier: String
-            switch index {
+            let identifier: String = switch index {
             case 0:
-                identifier = self.actionPrimaryIdentifier
+                self.actionPrimaryIdentifier
             case 1:
-                identifier = self.actionSecondaryIdentifier
+                self.actionSecondaryIdentifier
             default:
-                identifier = "\(self.actionIdentifierPrefix)\(index)"
+                "\(self.actionIdentifierPrefix)\(index)"
             }
             return UNNotificationAction(
                 identifier: identifier,
@@ -386,54 +602,16 @@ enum WatchPromptNotificationBridge {
     }
 
     private static func notificationActionOptions(style: String?) -> UNNotificationActionOptions {
-        switch style?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "destructive":
-            return [.destructive]
-        case "foreground":
-            // For mirrored watch actions, keep handling in background when possible.
-            return []
-        default:
-            return []
-        }
+        style?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "destructive"
+            ? [.destructive]
+            : []
     }
 
-    private static func requestNotificationAuthorizationIfNeeded() async -> Bool {
-        let center = UNUserNotificationCenter.current()
-        let status = await self.notificationAuthorizationStatus(center: center)
-        switch status {
-        case .authorized, .provisional, .ephemeral:
-            return true
-        case .notDetermined:
-            let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-            if !granted { return false }
-            let updatedStatus = await self.notificationAuthorizationStatus(center: center)
-            return self.isAuthorizationStatusAllowed(updatedStatus)
-        case .denied:
-            return false
-        @unknown default:
-            return false
-        }
-    }
-
-    private static func isAuthorizationStatusAllowed(_ status: UNAuthorizationStatus) -> Bool {
-        switch status {
-        case .authorized, .provisional, .ephemeral:
-            return true
-        case .denied, .notDetermined:
-            return false
-        @unknown default:
-            return false
-        }
-    }
-
-    private static func notificationAuthorizationStatus(
-        center: UNUserNotificationCenter
-    ) async -> UNAuthorizationStatus {
-        await withCheckedContinuation { continuation in
-            center.getNotificationSettings { settings in
-                continuation.resume(returning: settings.authorizationStatus)
-            }
-        }
+    private static func isNotificationAuthorizationAllowed(
+        notificationCenter: NotificationCentering) async -> Bool
+    {
+        guard NotificationServingPreference.isEnabled() else { return false }
+        return await notificationCenter.authorizationStatus().allowsNotifications
     }
 
     private static func upsertNotificationCategory(
@@ -449,79 +627,238 @@ enum WatchPromptNotificationBridge {
             }
         }
     }
-
-    private static func addNotificationRequest(
-        _ request: UNNotificationRequest,
-        center: UNUserNotificationCenter
-    ) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            center.add(request) { error in
-                ThrowingContinuationSupport.resumeVoid(continuation, error: error)
-            }
-        }
-    }
-}
-
-extension NodeAppModel {
-    func handleMirroredWatchPromptAction(
-        promptId: String?,
-        actionId: String,
-        actionLabel: String?,
-        sessionKey: String?) async
-    {
-        let normalizedActionID = actionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedActionID.isEmpty else { return }
-
-        let normalizedPromptID = promptId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedSessionKey = sessionKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedActionLabel = actionLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let event = WatchQuickReplyEvent(
-            replyId: UUID().uuidString,
-            promptId: (normalizedPromptID?.isEmpty == false) ? normalizedPromptID! : "unknown",
-            actionId: normalizedActionID,
-            actionLabel: (normalizedActionLabel?.isEmpty == false) ? normalizedActionLabel : nil,
-            sessionKey: (normalizedSessionKey?.isEmpty == false) ? normalizedSessionKey : nil,
-            note: "source=ios.notification",
-            sentAtMs: Int(Date().timeIntervalSince1970 * 1000),
-            transport: "ios.notification")
-        await self._bridgeConsumeMirroredWatchReply(event)
-    }
 }
 
 @main
 struct OpenClawApp: App {
+    @State private var appearanceModel: AppAppearanceModel
     @State private var appModel: NodeAppModel
     @State private var gatewayController: GatewayConnectionController
+    @State private var liveActivityCoordinator: LiveActivityCoordinator
     @UIApplicationDelegateAdaptor(OpenClawAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
         Self.installUncaughtExceptionLogger()
         GatewaySettingsStore.bootstrapPersistence()
-        let appModel = NodeAppModel()
+        (UserDefaults(suiteName: OpenClawAppGroup.identifier) ?? .standard)
+            .removeObject(forKey: "share.defaultInstruction")
+        // Settings used to persist pasted setup codes (which carry Gateway credentials) here.
+        UserDefaults.standard.removeObject(forKey: "gateway.setupCode")
+        // Retired unattended deep-link key; no build reads it.
+        UserDefaults.standard.removeObject(forKey: "deeplink.agent.key")
+        OpenClawPullRequestPillFilter.migrateLegacySwitch()
+        OpenClawType.installUIKitAppearance()
+        // Tips stay hidden until the store is configured; closing one is remembered across launches.
+        try? Tips.configure()
+        let appModel = NodeAppModel(
+            voiceNoteRecorder: Self.voiceNoteRecorder,
+            audioAdmissionInitiallyAllowed: false,
+            restoringSavedGatewayRoute: true)
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--openclaw-reset-onboarding") {
+            // Reruns must exercise onboarding instead of saved pairing state.
+            GatewayOnboardingReset.resetBeforeStartup(
+                appModel: appModel,
+                instanceId: GatewaySettingsStore.currentInstanceID())
+        }
+        if Self.screenshotModeEnabled {
+            UIView.setAnimationsEnabled(false)
+            UserDefaults.standard.set(true, forKey: "gateway.onboardingComplete")
+            UserDefaults.standard.set(true, forKey: "gateway.hasConnectedOnce")
+            UserDefaults.standard.set(true, forKey: "onboarding.quickSetupDismissed")
+            // A run that turned task progress off must not hide it from the next fixture.
+            UserDefaults.standard.removeObject(forKey: OpenClawChatTaskProgress.showKey)
+            UserDefaults.standard.removeObject(forKey: OpenClawPullRequestOpenTarget.defaultsKey)
+            UserDefaults.standard.removeObject(forKey: OpenClawPullRequestPillFilter.defaultsKey)
+            UserDefaults.standard.removeObject(forKey: OpenClawPullRequestPillFilter.legacySwitchKey)
+            appModel.enterScreenshotFixtureMode()
+            if let state = Self.talkFixtureState {
+                appModel.talkMode.enterChatFixture(state)
+                if ProcessInfo.processInfo.arguments.contains("--openclaw-talk-fixture-live") {
+                    appModel.setTalkEnabled(true)
+                } else if let seconds = Self.talkFixtureStartDelay {
+                    // Talk turned on from outside the composer (Shortcuts, another client) over a draft.
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(seconds))
+                        appModel.setTalkEnabled(true)
+                    }
+                }
+            }
+            if Self.screenshotNotificationGuidanceEnabled {
+                appModel._debug_presentNotificationPermissionGuidancePromptForScreenshot()
+            }
+        }
+        #endif
+        OpenClawAppModelRegistry.appModel = appModel
+        _appearanceModel = State(initialValue: AppAppearanceModel())
         _appModel = State(initialValue: appModel)
-        _gatewayController = State(initialValue: GatewayConnectionController(appModel: appModel))
+        _liveActivityCoordinator = State(initialValue: LiveActivityCoordinator())
+        _gatewayController = State(
+            initialValue: GatewayConnectionController(
+                appModel: appModel,
+                startDiscovery: !Self.screenshotModeEnabled,
+                deferDiscoveryUntilLocalNetworkRequest: true))
     }
 
     var body: some Scene {
         WindowGroup {
-            RootCanvas()
+            RootTabs()
+                .openClawToasts(self.appModel.toasts)
+                #if DEBUG
+                .task { await Self.sendDebugSpokenTurnIfRequested(self.appModel) }
+                #endif
+                .menuStyle(PrimaryInkMenuStyle())
+                .tint(OpenClawBrand.defaultTint)
+                .font(OpenClawType.body)
+                .environment(self.appearanceModel)
+                .preferredColorScheme(self.appearanceModel.preference.colorScheme)
                 .environment(self.appModel)
                 .environment(self.appModel.voiceWake)
                 .environment(self.gatewayController)
                 .task {
+                    if !Self.screenshotModeEnabled, !Self.drivesLiveActivityFixture {
+                        self.liveActivityCoordinator.start(appModel: self.appModel)
+                    }
+                    self.appModel.setScenePhase(self.scenePhase)
                     self.appDelegate.appModel = self.appModel
+                    self.appDelegate.scenePhaseChanged(self.scenePhase)
+                    self.applyWindowTint()
+                    self.gatewayController.setScenePhase(self.scenePhase)
+                    #if DEBUG
+                    if let fixture = Self.liveActivityFixture {
+                        await LiveActivityFixture.play(fixture)
+                    }
+                    if let command = Self.voiceWakeFixtureCommand {
+                        // UI tests: hear `command` every few seconds, as if spoken, with no microphone
+                        // and no send. Only the toast reacts to it.
+                        while !Task.isCancelled {
+                            try? await Task.sleep(for: .seconds(4))
+                            self.appModel.voiceWake.lastTriggeredCommand = nil
+                            try? await Task.sleep(for: .milliseconds(100))
+                            self.appModel.voiceWake.lastTriggeredCommand = command
+                        }
+                    }
+                    #endif
                 }
+                .onReceive(
+                    NotificationCenter.default.publisher(for: UIContentSizeCategory.didChangeNotification),
+                    perform: { _ in
+                        OpenClawType.refreshUIKitAppearance(in: Self.connectedWindows())
+                    })
                 .onOpenURL { url in
+                    // A tap on the Live Activity opens the session it shows.
+                    if let sessionKey = OpenClawActivityLink.sessionKey(from: url) {
+                        self.appModel.openChat(sessionKey: sessionKey)
+                        return
+                    }
                     Task { await self.appModel.handleDeepLink(url: url) }
                 }
                 .onChange(of: self.scenePhase) { _, newValue in
                     self.appModel.setScenePhase(newValue)
                     self.gatewayController.setScenePhase(newValue)
                     self.appDelegate.scenePhaseChanged(newValue)
+                    self.applyWindowTint()
                 }
         }
+    }
+
+    private static var screenshotModeEnabled: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("--openclaw-screenshot-mode")
+        #else
+        false
+        #endif
+    }
+
+    private static var voiceNoteRecorder: OpenClawVoiceNoteRecorder {
+        #if DEBUG
+        if self.screenshotModeEnabled, ProcessInfo.processInfo.arguments.contains("--openclaw-voice-note-fixture") {
+            return OpenClawVoiceNoteRecorder(capture: VoiceNoteFixtureCapture())
+        }
+        #endif
+        return OpenClawVoiceNoteRecorder()
+    }
+
+    #if DEBUG
+    private static var talkFixtureState: TalkModeManager.ChatFixtureState? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--openclaw-talk-fixture"), index + 1 < arguments.count
+        else { return nil }
+        return TalkModeManager.ChatFixtureState(rawValue: arguments[index + 1])
+    }
+
+    private static var talkFixtureStartDelay: Double? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--openclaw-talk-fixture-start-after"), index + 1 < arguments.count
+        else { return nil }
+        return Double(arguments[index + 1])
+    }
+    #endif
+
+    #if DEBUG
+    @MainActor
+    private static func sendDebugSpokenTurnIfRequested(_ appModel: NodeAppModel) async {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--openclaw-talk-say"), index + 1 < arguments.count else { return }
+        for _ in 0..<60 where !appModel.talkMode.isGatewayConnected {
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        await appModel.talkMode._debug_sendSpokenTurn(arguments[index + 1])
+    }
+    #endif
+
+    private static var screenshotNotificationGuidanceEnabled: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("--openclaw-screenshot-notification-guidance")
+        #else
+        false
+        #endif
+    }
+
+    private static var voiceWakeFixtureCommand: String? {
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--openclaw-voice-wake-fixture"),
+              arguments.indices.contains(index + 1)
+        else { return nil }
+        return arguments[index + 1]
+        #else
+        nil
+        #endif
+    }
+
+    private static var drivesLiveActivityFixture: Bool {
+        #if DEBUG
+        self.liveActivityFixture != nil
+        #else
+        false
+        #endif
+    }
+
+    #if DEBUG
+    /// Simulator proof: `--openclaw-live-activity-fixture <tour|state>` drives the real activity
+    /// through its states with recorded inputs, without a Gateway.
+    private static var liveActivityFixture: String? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--openclaw-live-activity-fixture"), index + 1 < arguments.count
+        else { return nil }
+        return arguments[index + 1]
+    }
+    #endif
+
+    @MainActor
+    private func applyWindowTint() {
+        for window in Self.connectedWindows() {
+            window.tintColor = OpenClawBrand.uiDefaultTint
+        }
+    }
+
+    @MainActor
+    private static func connectedWindows() -> [UIWindow] {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
     }
 }
 

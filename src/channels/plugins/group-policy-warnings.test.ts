@@ -1,256 +1,127 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import {
-  collectAllowlistProviderGroupPolicyWarnings,
   collectAllowlistProviderRestrictSendersWarnings,
-  collectOpenGroupPolicyConfiguredRouteWarnings,
-  collectOpenProviderGroupPolicyWarnings,
-  collectOpenGroupPolicyRestrictSendersWarnings,
-  collectOpenGroupPolicyRouteAllowlistWarnings,
+  composeAccountWarningCollectors,
+  createAllowlistProviderRestrictSendersWarningCollector,
+  createAllowlistProviderRouteAllowlistWarningCollector,
+  createOpenGroupPolicyRestrictSendersWarningCollector,
+  createOpenProviderConfiguredRouteWarningCollector,
+  projectAccountConfigWarningCollector,
+  projectAccountWarningCollector,
+  projectConfigAccountIdWarningCollector,
   buildOpenGroupPolicyConfigureRouteAllowlistWarning,
-  buildOpenGroupPolicyNoRouteAllowlistWarning,
   buildOpenGroupPolicyRestrictSendersWarning,
-  buildOpenGroupPolicyWarning,
 } from "./group-policy-warnings.js";
 
-describe("group policy warning builders", () => {
-  it("builds base open-policy warning", () => {
-    expect(
-      buildOpenGroupPolicyWarning({
-        surface: "Example groups",
-        openBehavior: "allows any member to trigger (mention-gated)",
-        remediation: 'Set channels.example.groupPolicy="allowlist"',
-      }),
-    ).toBe(
-      '- Example groups: groupPolicy="open" allows any member to trigger (mention-gated). Set channels.example.groupPolicy="allowlist".',
-    );
-  });
+const warning = {
+  surface: "Example groups",
+  openScope: "any member",
+  groupPolicyPath: "channels.example.groupPolicy",
+  groupAllowFromPath: "channels.example.groupAllowFrom",
+};
+type Account = { groupPolicy?: "open" | "allowlist" | "disabled"; routes?: boolean };
+const policy = {
+  providerConfigPresent: (cfg: OpenClawConfig) => cfg.channels?.example !== undefined,
+  resolveGroupPolicy: (account: Account) => account.groupPolicy,
+};
+const routePolicy = {
+  ...policy,
+  resolveRouteAllowlistConfigured: (account: Account) => account.routes ?? false,
+};
+const routeWarning = { ...warning, routeAllowlistPath: "channels.example.channels" };
+const cfg = { channels: { example: {} } };
+const input = {
+  cfg: { channels: { slack: {} } },
+  accountId: "acct-2",
+  account: { accountId: "acct-1" },
+};
+type Input = typeof input;
 
-  it("builds restrict-senders warning", () => {
-    expect(
-      buildOpenGroupPolicyRestrictSendersWarning({
-        surface: "Example groups",
-        openScope: "any member in allowed groups",
-        groupPolicyPath: "channels.example.groupPolicy",
-        groupAllowFromPath: "channels.example.groupAllowFrom",
-      }),
-    ).toBe(
-      '- Example groups: groupPolicy="open" allows any member in allowed groups to trigger (mention-gated). Set channels.example.groupPolicy="allowlist" + channels.example.groupAllowFrom to restrict senders.',
-    );
-  });
+it.each([
+  [
+    projectConfigAccountIdWarningCollector<Input>(({ accountId }) => [accountId ?? "default"]),
+    ["acct-2"],
+  ],
+  [projectAccountWarningCollector<Input["account"], Input>((a) => [a.accountId]), ["acct-1"]],
+  [
+    projectAccountConfigWarningCollector<Input["account"], Record<string, unknown>, Input>(
+      (config) => config.channels ?? {},
+      ({ account, cfg: channels }) => [account.accountId, channels.slack ? "slack" : "none"],
+    ),
+    ["acct-1", "slack"],
+  ],
+] as const)("projects warning collector %# inputs", (collect, result) => {
+  expect(collect(input)).toEqual(result);
+});
 
-  it("builds no-route-allowlist warning", () => {
-    expect(
-      buildOpenGroupPolicyNoRouteAllowlistWarning({
-        surface: "Example groups",
-        routeAllowlistPath: "channels.example.groups",
-        routeScope: "group",
-        groupPolicyPath: "channels.example.groupPolicy",
-        groupAllowFromPath: "channels.example.groupAllowFrom",
-      }),
-    ).toBe(
-      '- Example groups: groupPolicy="open" with no channels.example.groups allowlist; any group can add + ping (mention-gated). Set channels.example.groupPolicy="allowlist" + channels.example.groupAllowFrom or configure channels.example.groups.',
-    );
-  });
+it("composes account-scoped warnings and omits absent results", () => {
+  const collect = composeAccountWarningCollectors<
+    { enabled: boolean },
+    { account: { enabled: boolean } }
+  >(
+    () => ["base"],
+    (a) => (a.enabled ? "enabled" : undefined),
+    () => ["a", "b"],
+  );
+  expect(collect({ account: { enabled: true } })).toEqual(["base", "enabled", "a", "b"]);
+  expect(collect({ account: { enabled: false } })).toEqual(["base", "a", "b"]);
+});
 
-  it("builds configure-route-allowlist warning", () => {
-    expect(
-      buildOpenGroupPolicyConfigureRouteAllowlistWarning({
-        surface: "Example channels",
-        openScope: "any channel not explicitly denied",
-        groupPolicyPath: "channels.example.groupPolicy",
-        routeAllowlistPath: "channels.example.channels",
-      }),
-    ).toBe(
-      '- Example channels: groupPolicy="open" allows any channel not explicitly denied to trigger (mention-gated). Set channels.example.groupPolicy="allowlist" and configure channels.example.channels.',
-    );
-  });
+it.each([false, true])("resolves runtime policy with provider=%s", (present) => {
+  expect(
+    collectAllowlistProviderRestrictSendersWarnings({
+      ...warning,
+      cfg: { channels: { defaults: { groupPolicy: "open" } } },
+      providerConfigPresent: present,
+      configuredGroupPolicy: present ? "open" : undefined,
+    }),
+  ).toStrictEqual(present ? [buildOpenGroupPolicyRestrictSendersWarning(warning)] : []);
+});
 
-  it("collects restrict-senders warning only for open policy", () => {
-    expect(
-      collectOpenGroupPolicyRestrictSendersWarnings({
-        groupPolicy: "allowlist",
-        surface: "Example groups",
-        openScope: "any member",
-        groupPolicyPath: "channels.example.groupPolicy",
-        groupAllowFromPath: "channels.example.groupAllowFrom",
-      }),
-    ).toEqual([]);
+const restrict = createAllowlistProviderRestrictSendersWarningCollector({ ...policy, ...warning });
+const routes = createAllowlistProviderRouteAllowlistWarningCollector({
+  ...routePolicy,
+  restrictSenders: warning,
+  noRouteAllowlist: {
+    ...warning,
+    routeAllowlistPath: "channels.example.groups",
+    routeScope: "group",
+  },
+});
+const configured = createOpenProviderConfiguredRouteWarningCollector({
+  ...routePolicy,
+  configureRouteAllowlist: routeWarning,
+  missingRouteAllowlist: { surface: "", openBehavior: "", remediation: "" },
+});
+it.each([
+  ["restrict senders", restrict, false, buildOpenGroupPolicyRestrictSendersWarning(warning)],
+  ["configured routes", routes, true, buildOpenGroupPolicyRestrictSendersWarning(warning)],
+  [
+    "missing routes",
+    routes,
+    false,
+    '- Example groups: groupPolicy="open" with no channels.example.groups allowlist; any group can add + ping (mention-gated). Set channels.example.groupPolicy="allowlist" + channels.example.groupAllowFrom or configure channels.example.groups.',
+  ],
+  [
+    "open provider",
+    configured,
+    true,
+    buildOpenGroupPolicyConfigureRouteAllowlistWarning(routeWarning),
+  ],
+] as const)("collects %s warnings", (_name, collect, hasRoutes, result) => {
+  expect(collect({ cfg, account: { groupPolicy: "open", routes: hasRoutes } })).toEqual([result]);
+});
 
-    expect(
-      collectOpenGroupPolicyRestrictSendersWarnings({
-        groupPolicy: "open",
-        surface: "Example groups",
-        openScope: "any member",
-        groupPolicyPath: "channels.example.groupPolicy",
-        groupAllowFromPath: "channels.example.groupAllowFrom",
-      }),
-    ).toHaveLength(1);
-  });
-
-  it("resolves allowlist-provider runtime policy before collecting restrict-senders warnings", () => {
-    expect(
-      collectAllowlistProviderRestrictSendersWarnings({
-        cfg: {
-          channels: {
-            defaults: { groupPolicy: "open" },
-          },
-        },
-        providerConfigPresent: false,
-        configuredGroupPolicy: undefined,
-        surface: "Example groups",
-        openScope: "any member",
-        groupPolicyPath: "channels.example.groupPolicy",
-        groupAllowFromPath: "channels.example.groupAllowFrom",
-      }),
-    ).toEqual([]);
-
-    expect(
-      collectAllowlistProviderRestrictSendersWarnings({
-        cfg: {
-          channels: {
-            defaults: { groupPolicy: "open" },
-          },
-        },
-        providerConfigPresent: true,
-        configuredGroupPolicy: "open",
-        surface: "Example groups",
-        openScope: "any member",
-        groupPolicyPath: "channels.example.groupPolicy",
-        groupAllowFromPath: "channels.example.groupAllowFrom",
-      }),
-    ).toEqual([
-      buildOpenGroupPolicyRestrictSendersWarning({
-        surface: "Example groups",
-        openScope: "any member",
-        groupPolicyPath: "channels.example.groupPolicy",
-        groupAllowFromPath: "channels.example.groupAllowFrom",
-      }),
-    ]);
-  });
-
-  it("passes resolved allowlist-provider policy into the warning collector", () => {
-    expect(
-      collectAllowlistProviderGroupPolicyWarnings({
-        cfg: {
-          channels: {
-            defaults: { groupPolicy: "open" },
-          },
-        },
-        providerConfigPresent: false,
-        configuredGroupPolicy: undefined,
-        collect: (groupPolicy) => [groupPolicy],
-      }),
-    ).toEqual(["allowlist"]);
-
-    expect(
-      collectAllowlistProviderGroupPolicyWarnings({
-        cfg: {
-          channels: {
-            defaults: { groupPolicy: "disabled" },
-          },
-        },
-        providerConfigPresent: true,
-        configuredGroupPolicy: "open",
-        collect: (groupPolicy) => [groupPolicy],
-      }),
-    ).toEqual(["open"]);
-  });
-
-  it("passes resolved open-provider policy into the warning collector", () => {
-    expect(
-      collectOpenProviderGroupPolicyWarnings({
-        cfg: {
-          channels: {
-            defaults: { groupPolicy: "allowlist" },
-          },
-        },
-        providerConfigPresent: false,
-        configuredGroupPolicy: undefined,
-        collect: (groupPolicy) => [groupPolicy],
-      }),
-    ).toEqual(["allowlist"]);
-
-    expect(
-      collectOpenProviderGroupPolicyWarnings({
-        cfg: {},
-        providerConfigPresent: true,
-        configuredGroupPolicy: undefined,
-        collect: (groupPolicy) => [groupPolicy],
-      }),
-    ).toEqual(["open"]);
-
-    expect(
-      collectOpenProviderGroupPolicyWarnings({
-        cfg: {},
-        providerConfigPresent: true,
-        configuredGroupPolicy: "disabled",
-        collect: (groupPolicy) => [groupPolicy],
-      }),
-    ).toEqual(["disabled"]);
-  });
-
-  it("collects route allowlist warning variants", () => {
-    const params = {
-      groupPolicy: "open" as const,
-      restrictSenders: {
-        surface: "Example groups",
-        openScope: "any member in allowed groups",
-        groupPolicyPath: "channels.example.groupPolicy",
-        groupAllowFromPath: "channels.example.groupAllowFrom",
-      },
-      noRouteAllowlist: {
-        surface: "Example groups",
-        routeAllowlistPath: "channels.example.groups",
-        routeScope: "group",
-        groupPolicyPath: "channels.example.groupPolicy",
-        groupAllowFromPath: "channels.example.groupAllowFrom",
-      },
-    };
-
-    expect(
-      collectOpenGroupPolicyRouteAllowlistWarnings({
-        ...params,
-        routeAllowlistConfigured: true,
-      }),
-    ).toEqual([buildOpenGroupPolicyRestrictSendersWarning(params.restrictSenders)]);
-
-    expect(
-      collectOpenGroupPolicyRouteAllowlistWarnings({
-        ...params,
-        routeAllowlistConfigured: false,
-      }),
-    ).toEqual([buildOpenGroupPolicyNoRouteAllowlistWarning(params.noRouteAllowlist)]);
-  });
-
-  it("collects configured-route warning variants", () => {
-    const params = {
-      groupPolicy: "open" as const,
-      configureRouteAllowlist: {
-        surface: "Example channels",
-        openScope: "any channel not explicitly denied",
-        groupPolicyPath: "channels.example.groupPolicy",
-        routeAllowlistPath: "channels.example.channels",
-      },
-      missingRouteAllowlist: {
-        surface: "Example channels",
-        openBehavior: "with no route allowlist; any channel can trigger (mention-gated)",
-        remediation:
-          'Set channels.example.groupPolicy="allowlist" and configure channels.example.channels',
-      },
-    };
-
-    expect(
-      collectOpenGroupPolicyConfiguredRouteWarnings({
-        ...params,
-        routeAllowlistConfigured: true,
-      }),
-    ).toEqual([buildOpenGroupPolicyConfigureRouteAllowlistWarning(params.configureRouteAllowlist)]);
-
-    expect(
-      collectOpenGroupPolicyConfiguredRouteWarnings({
-        ...params,
-        routeAllowlistConfigured: false,
-      }),
-    ).toEqual([buildOpenGroupPolicyWarning(params.missingRouteAllowlist)]);
-  });
+it("collects direct open-policy warnings without mention gating", () => {
+  const options = {
+    ...policy,
+    ...warning,
+    mentionGated: false,
+  };
+  const collect = createOpenGroupPolicyRestrictSendersWarningCollector(options);
+  expect(collect({ groupPolicy: "allowlist" })).toStrictEqual([]);
+  expect(collect({ groupPolicy: "open" })).toEqual([
+    buildOpenGroupPolicyRestrictSendersWarning(options),
+  ]);
 });

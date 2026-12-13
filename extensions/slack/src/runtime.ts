@@ -1,14 +1,12 @@
-import type { PluginRuntime } from "openclaw/plugin-sdk/slack";
+import type { PluginRuntime } from "openclaw/plugin-sdk/channel-core";
+import { createPluginRuntimeStore } from "openclaw/plugin-sdk/runtime-store";
 
-let runtime: PluginRuntime | null = null;
-
-export function setSlackRuntime(next: PluginRuntime) {
-  runtime = next;
-}
-
-export function getSlackRuntime(): PluginRuntime {
-  if (!runtime) {
-    throw new Error("Slack runtime not initialized");
-  }
-  return runtime;
-}
+const {
+  setRuntime: setSlackRuntime,
+  tryGetRuntime: getOptionalSlackRuntime,
+  getRuntime: getSlackRuntime,
+} = createPluginRuntimeStore<PluginRuntime>({
+  pluginId: "slack",
+  errorMessage: "Slack runtime not initialized",
+});
+export { getOptionalSlackRuntime, getSlackRuntime, setSlackRuntime };

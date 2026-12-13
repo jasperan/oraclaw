@@ -1,0 +1,1016 @@
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { Locator, Page } from "playwright";
+import { expect, it } from "vitest";
+import { CONTROL_UI_BOOTSTRAP_CONFIG_PATH } from "../../../src/gateway/control-ui-bootstrap-contract.js";
+import type { DesktopClient } from "../components/desktop/desktop-client.ts";
+import { waitForControlUiGatewayReady } from "../test-helpers/control-ui-e2e-readiness.ts";
+import { takeControlUiScreenshotFrame } from "../test-helpers/control-ui-e2e-screenshot.ts";
+import {
+  controlUiBundledSettingsStorageKey,
+  controlUiSessionUrl,
+  createControlUiMockBootstrapConfig,
+  createControlUiMockGatewayInitScript,
+  installMockGateway,
+  type ControlUiMockGateway,
+} from "../test-helpers/control-ui-e2e.ts";
+import { chatSessionListResponse } from "./chat-flow.test-support.ts";
+import {
+  activateChatHeaderPanelAction,
+  openChatSidePanelType,
+} from "./chat-side-panel.test-support.ts";
+import { createControlUiE2eSuite } from "./control-ui-e2e-suite.test-support.ts";
+import { createRfbRawFrame, installScriptedRfbServer } from "./desktop-rfb-test-support.ts";
+
+const suite = createControlUiE2eSuite({
+  name: "desktop document mode",
+  startServerBeforeBrowser: true,
+  unavailableMessage: (executablePath) =>
+    `Playwright Chromium is not installed or cannot start at ${executablePath}. Run \`pnpm --dir ui exec playwright install --with-deps chromium\`.`,
+});
+
+const desktopContextOptions = { locale: "en-US", serviceWorkers: "block" } as const;
+
+const button = (root: Page | Locator, name: string) =>
+  root.getByRole("button", { name, exact: true });
+const exactText = (root: Page | Locator, name: string) => root.getByText(name, { exact: true });
+const remoteView = (panel: Locator) => panel.locator("[data-test-remote-desktop='true']");
+const unavailable = "This desktop is unavailable. Try again when the device is ready.";
+const observe = (token: string, control = false) => ({
+  transport: "rfb",
+  wsPath: `/desktop/observe?token=${token}`,
+  expiresAtMs: 60_000,
+  control,
+});
+const activeLabel = (panel: Locator) =>
+  panel.evaluate((element) =>
+    (element.getRootNode() as Document | ShadowRoot).activeElement?.getAttribute("aria-label"),
+  );
+type GatewayWindow = Window & { openclawControlUiE2eGateway?: ControlUiMockGateway };
+type Gateway = Awaited<ReturnType<typeof installMockGateway>>;
+type DesktopHost = HTMLElement & { desktopClientFactory: () => Pick<DesktopClient, "connect"> };
+const makeEnvironment = (id: string) => ({
+  id,
+  type: id === "gateway" ? "local" : id.startsWith("node:") ? "node" : "worker",
+  status: "available",
+  desktop: true,
+});
+const gatewayEnvironment = makeEnvironment("gateway");
+const desktopMethods = ["desktop.observe", "environments.list", "environments.status"];
+const source = (id: string) =>
+  id === "gateway"
+    ? { kind: "host" }
+    : id.startsWith("node:")
+      ? { kind: "node", nodeId: id.slice(5) }
+      : { kind: "environment", environmentId: id };
+const sessionRow = <T extends Record<string, unknown>>(key: string, fields: T, updatedAt = 1) => ({
+  key,
+  kind: "direct",
+  updatedAt,
+  ...fields,
+});
+async function expectObserve(gateway: Gateway, id: string, control = false, after = 0) {
+  expect((await gateway.waitForRequest("desktop.observe", { after })).params).toEqual({
+    source: source(id),
+    control,
+  });
+}
+async function expectRequests(gateway: Gateway, counts: Record<string, number>) {
+  for (const [method, count] of Object.entries(counts)) {
+    expect(await gateway.getRequests(method)).toHaveLength(count);
+  }
+}
+
+async function installDesktopClientFake(panel: Locator) {
+  await panel.evaluate((element) => {
+    (element as DesktopHost).desktopClientFactory = () => ({
+      async connect(options) {
+        element.dataset.viewOnly = String(options.viewOnly);
+        element.dataset.scaleViewport = String(options.sizingMode !== "actual");
+        const remote = document.createElement("div");
+        remote.dataset.testRemoteDesktop = "true";
+        remote.textContent = "Remote desktop";
+        remote.style.cssText =
+          "display:grid;place-items:center;width:100%;height:100%;color:#e8edf5;background:linear-gradient(145deg,#26364d,#111823);font:600 18px system-ui";
+        options.target.replaceChildren(remote);
+        options.onConnect?.();
+        return {
+          setPresented: () => true,
+          disableInput() {
+            element.dataset.viewOnly = "true";
+          },
+          disconnect: () => remote.remove(),
+          sendKeyboardEvent(event) {
+            element.dataset.lastKeyboardEvent = `${event.type}:${event.key}`;
+          },
+          sendText(text) {
+            element.dataset.lastKeyboardText = text;
+          },
+          sendBackspace() {
+            element.dataset.lastKeyboardText = "Backspace";
+          },
+          setSizingMode(mode) {
+            element.dataset.scaleViewport = String(mode !== "actual");
+          },
+        };
+      },
+    });
+  });
+}
+
+type DesktopOptions = {
+  desktopObserve?: unknown;
+  session?: unknown;
+  inventoryMethod?: "environments.list" | "environments.status";
+  environments?: Array<{ id: string } & Record<string, unknown>>;
+};
+async function startDesktopDocument(page: Page, route: string, options: DesktopOptions = {}) {
+  const {
+    desktopObserve = observe("document"),
+    session: describedSession,
+    inventoryMethod = route === "focus/desktop" ? "environments.list" : "environments.status",
+  } = options;
+  await page.setViewportSize({ width: 390, height: 844 });
+  const gateway = await installMockGateway(page, {
+    deferredMethods: [inventoryMethod],
+    featureMethods: [...desktopMethods, "openclaw.setup.detect"],
+    methodResponses: {
+      "desktop.observe": desktopObserve,
+      ...(describedSession === undefined
+        ? {}
+        : { "sessions.describe": { session: describedSession } }),
+      "openclaw.setup.detect": {
+        candidates: [],
+        manualProviders: [],
+        workspace: "/tmp/openclaw-desktop-document",
+        setupComplete: false,
+      },
+    },
+  });
+  await page.goto(`${suite.server.baseUrl}${route}`);
+  const panel = page.locator("openclaw-desktop-panel");
+  await panel.waitFor({ state: "attached" });
+  const inventoryRequest = await gateway.waitForRequest(inventoryMethod);
+  await installDesktopClientFake(panel);
+  return { gateway, panel, inventoryMethod, inventoryRequest };
+}
+
+async function openDesktopDocument(
+  page: Page,
+  route: string,
+  { environments = [gatewayEnvironment], ...options }: DesktopOptions = {},
+) {
+  const document = await startDesktopDocument(page, route, options);
+  await document.gateway.setMethodResponse("environments.list", { environments });
+  if (document.inventoryMethod === "environments.status") {
+    const params = document.inventoryRequest.params;
+    const environmentId =
+      params && typeof params === "object" && "environmentId" in params
+        ? params.environmentId
+        : undefined;
+    expect(environmentId, "targeted environment status request").toBeTypeOf("string");
+    const environment = environments.find((entry) => entry.id === environmentId);
+    if (environment) {
+      await document.gateway.setMethodResponse("environments.status", environment);
+      await document.gateway.resolveDeferred("environments.status", environment);
+    } else {
+      await document.gateway.rejectDeferred("environments.status", {
+        code: "INVALID_REQUEST",
+        message: "unknown environmentId",
+      });
+    }
+  } else {
+    await document.gateway.resolveDeferred("environments.list", { environments });
+  }
+  return document;
+}
+
+suite.define(() => {
+  it("paints the session desktop without waiting for global inventory", async () => {
+    await suite.withPage(desktopContextOptions, async ({ page }) => {
+      const sessionKey = "agent:main:targeted-desktop";
+      const targetEnvironment = makeEnvironment("worker-targeted");
+      const gateway = await installMockGateway(page, {
+        sessionKey,
+        deferredMethods: ["environments.list", "environments.status"],
+        featureMethods: desktopMethods,
+        methodResponses: {
+          "sessions.describe": {
+            session: sessionRow(sessionKey, {
+              placement: { state: "active", environmentId: targetEnvironment.id },
+            }),
+          },
+          "desktop.observe": observe("targeted", false),
+        },
+      });
+      await page.goto(
+        `${suite.server.baseUrl}focus/desktop/session/${encodeURIComponent(sessionKey)}`,
+      );
+      const panel = page.locator("openclaw-desktop-panel");
+      await panel.waitFor({ state: "attached" });
+      const rfb = await installScriptedRfbServer(page);
+      const status = await gateway.waitForRequest("environments.status");
+      expect(status.params).toEqual({ environmentId: targetEnvironment.id });
+      await expectRequests(gateway, { "sessions.describe": 1, "environments.list": 0 });
+      await gateway.resolveDeferred("environments.status", targetEnvironment);
+      await expect.poll(rfb.events).toEqual(["authenticated:1"]);
+      await rfb.send([createRfbRawFrame()]);
+      await expect
+        .poll(() =>
+          panel.evaluate((element) => {
+            const canvas = element.querySelector<HTMLCanvasElement>("canvas");
+            return [...(canvas?.getContext("2d")?.getImageData(0, 0, 1, 1).data ?? [])].join(",");
+          }),
+        )
+        .toBe("24,180,160,255");
+      expect(await gateway.getRequests("environments.list")).toHaveLength(0);
+
+      for (let index = 0; index < 32; index += 1) {
+        await gateway.emitGatewayEvent("sessions.changed", { sessionKey, phase: "message" });
+      }
+      await expectRequests(gateway, { "sessions.describe": 1, "desktop.observe": 1 });
+      expect(await rfb.events()).toEqual(["authenticated:1"]);
+
+      const replacement = makeEnvironment("worker-replacement");
+      await gateway.setMethodResponse("environments.status", replacement);
+      await gateway.deferNext("sessions.describe");
+      await gateway.emitGatewayEvent("sessions.changed", { sessionKey, reason: "placement" });
+      await gateway.waitForRequest("sessions.describe", { after: 1 });
+      for (let index = 0; index < 32; index += 1) {
+        await gateway.emitGatewayEvent("sessions.changed", { sessionKey, phase: "message" });
+      }
+      await expectRequests(gateway, { "sessions.describe": 2, "desktop.observe": 1 });
+      await gateway.resolveDeferred("sessions.describe", {
+        session: { key: sessionKey, placement: { state: "active", environmentId: replacement.id } },
+      });
+      await expectObserve(gateway, replacement.id, false, 1);
+      await expect.poll(async () => (await rfb.events()).includes("authenticated:2")).toBe(true);
+      await gateway.setMethodResponse("environments.status", targetEnvironment);
+      await gateway.emitGatewayEvent("sessions.changed", { sessionKey, phase: "start" });
+      await expectObserve(gateway, targetEnvironment.id, false, 2);
+      expect(await gateway.getRequests("environments.list")).toHaveLength(0);
+    });
+  });
+
+  it.each(["active", "starting", "offline"])(
+    "opens the %s chat session desktop and follows an explicit pop-out selection",
+    async (initialState) => {
+      await suite.withPage(desktopContextOptions, async ({ context, page }) => {
+        const sessionKey = "agent:main:cloud-desktop";
+        // This test exercises an explicit manual open, not automatic discovery.
+        await page.addInitScript(
+          ({ key, sessionKey: scopedSessionKey }) => {
+            localStorage.setItem(
+              key,
+              JSON.stringify({
+                sessionKey: scopedSessionKey,
+                sidebarSessionLayouts: {
+                  [scopedSessionKey]: { columns: [], resourceAutoOpenDismissed: true },
+                },
+              }),
+            );
+          },
+          { key: controlUiBundledSettingsStorageKey(suite.server.baseUrl), sessionKey },
+        );
+        const session = sessionRow(sessionKey, {
+          sessionId: "cloud-desktop-session",
+          label: "Cloud desktop session",
+          placement: {
+            state: initialState === "offline" ? "active" : initialState,
+            environmentId: "worker-cloud",
+            ...(initialState === "offline"
+              ? { runner: { kind: "device", status: "offline", deviceId: "workstation" } }
+              : {}),
+          },
+        });
+        const gateway = await installMockGateway(page, {
+          sessionKey,
+          deferredMethods: ["environments.status"],
+          featureMethods: desktopMethods,
+          methodResponses: {
+            "sessions.list": chatSessionListResponse([session]),
+            "desktop.observe": observe("chat-session", false),
+          },
+        });
+        await page.goto(controlUiSessionUrl(suite.server.baseUrl, sessionKey));
+        await waitForControlUiGatewayReady(page);
+        if (initialState !== "active") {
+          await openChatSidePanelType(page, "Desktop");
+        } else {
+          await activateChatHeaderPanelAction(page, "Desktop");
+        }
+        const panel = page.locator("openclaw-desktop-panel");
+        await panel.waitFor({ state: "attached" });
+        await installDesktopClientFake(panel);
+        const sessionEnvironment = makeEnvironment(
+          initialState === "offline" ? "node:workstation" : "worker-cloud",
+        );
+        const inventory = {
+          environments: [
+            gatewayEnvironment,
+            sessionEnvironment,
+            makeEnvironment("node:maintenance"),
+          ],
+        };
+        await gateway.setMethodResponse("environments.list", inventory);
+        await gateway.setMethodResponse("environments.status", {
+          cases: inventory.environments.map((environment) => ({
+            match: { environmentId: environment.id },
+            response: environment,
+          })),
+        });
+        if (initialState !== "active") {
+          await exactText(panel, unavailable).waitFor();
+          await button(panel, "Retry").waitFor();
+          await expectRequests(gateway, { "environments.status": 0, "desktop.observe": 0 });
+          await gateway.setSessionsListResponse(
+            chatSessionListResponse([
+              {
+                ...session,
+                placement: {
+                  state: "active",
+                  environmentId: "worker-cloud",
+                  ...(initialState === "offline"
+                    ? { runner: { kind: "device", deviceId: "workstation", status: "available" } }
+                    : {}),
+                },
+              },
+            ]),
+          );
+          await gateway.emitGatewayEvent("sessions.changed", { sessionKey });
+        }
+
+        const target = await gateway.waitForRequest("environments.status");
+        expect(target.params).toEqual({ environmentId: sessionEnvironment.id });
+        // Paired-device headers resolve their display name once; Desktop still targets status directly.
+        expect(await gateway.getRequests("environments.list")).toHaveLength(
+          initialState === "offline" ? 1 : 0,
+        );
+        expect(await exactText(panel, "Desktop sources").count()).toBe(0);
+        await gateway.resolveDeferred("environments.status", sessionEnvironment);
+        await expectObserve(gateway, sessionEnvironment.id);
+        await remoteView(panel).waitFor();
+        const popout = panel.getByRole("link", { name: "Open desktop in new window", exact: true });
+        expect(await popout.getAttribute("href")).toBe(
+          `/focus/desktop/session/${encodeURIComponent(sessionKey)}`,
+        );
+
+        await page.evaluate(() => {
+          window.dispatchEvent(
+            new CustomEvent("openclaw:desktop-toggle", {
+              detail: { open: true, environmentId: "node:maintenance" },
+            }),
+          );
+        });
+        await expectObserve(gateway, "node:maintenance", false, 1);
+        await remoteView(panel).waitFor();
+        const controlResponse = observe("manual-selection", true);
+        await gateway.setMethodResponse("desktop.observe", controlResponse);
+        await panel
+          .locator(".desktop-connection-rail")
+          .getByRole("button", { name: "Take control", exact: true })
+          .click();
+        await expectObserve(gateway, "node:maintenance", true, 2);
+        await expect.poll(() => panel.getAttribute("data-view-only")).toBe("false");
+        const focusPath = "/focus/desktop/control/source/node%3Amaintenance";
+        await expect.poll(() => popout.getAttribute("href")).toBe(focusPath);
+
+        const selectedDesktop = await remoteView(panel).elementHandle();
+        // Placement changes must not even briefly rewrite an explicit pop-out link.
+        const hrefChanges = await popout.evaluateHandle((link) => {
+          const previousHrefs: Array<string | null> = [];
+          const observer = new MutationObserver((changes) => {
+            previousHrefs.push(...changes.map((change) => change.oldValue));
+          });
+          observer.observe(link, {
+            attributes: true,
+            attributeFilter: ["href"],
+            attributeOldValue: true,
+          });
+          return { observer, previousHrefs };
+        });
+        await gateway.setSessionsListResponse(
+          chatSessionListResponse([
+            {
+              ...session,
+              placement: { state: "active", environmentId: "worker-replacement" },
+            },
+          ]),
+        );
+        await gateway.emitGatewayEvent("sessions.changed", { sessionKey, reason: "placement" });
+        await expect
+          .poll(() =>
+            panel.evaluate(
+              (element) => (element as HTMLElement & { requestedSource: string }).requestedSource,
+            ),
+          )
+          .toBe("worker-replacement");
+        expect(await selectedDesktop?.evaluate((element) => element.isConnected)).toBe(true);
+        expect(await gateway.getRequests("desktop.observe")).toHaveLength(3);
+        expect(await panel.getAttribute("data-view-only")).toBe("false");
+        expect(await popout.getAttribute("href")).toBe(focusPath);
+        const observedHrefs = await hrefChanges.evaluate(({ observer, previousHrefs }) => {
+          previousHrefs.push(...observer.takeRecords().map((change) => change.oldValue));
+          observer.disconnect();
+          return previousHrefs;
+        });
+        expect(observedHrefs.filter((href) => href !== focusPath)).toEqual([]);
+
+        const popupScenario = {
+          sessionKey,
+          deferredMethods: ["environments.status"],
+          featureMethods: desktopMethods,
+          methodResponses: { "desktop.observe": controlResponse },
+        };
+        await context.route(`**${CONTROL_UI_BOOTSTRAP_CONFIG_PATH}`, (route) =>
+          route.fulfill({ json: createControlUiMockBootstrapConfig(popupScenario) }),
+        );
+        await context.addInitScript({
+          content: createControlUiMockGatewayInitScript(popupScenario),
+        });
+        const [popup] = await Promise.all([context.waitForEvent("page"), popout.click()]);
+        try {
+          await popup.waitForLoadState("domcontentloaded");
+          expect(new URL(popup.url()).pathname).toBe(focusPath);
+          const focusedPanel = popup.locator("openclaw-desktop-panel");
+          await focusedPanel.waitFor({ state: "attached" });
+          await popup.waitForFunction(
+            () =>
+              (window as GatewayWindow).openclawControlUiE2eGateway?.findRequests(
+                "environments.status",
+              ).length,
+          );
+          await installDesktopClientFake(focusedPanel);
+          await popup.evaluate((environment) => {
+            (window as GatewayWindow).openclawControlUiE2eGateway?.resolveDeferred(
+              "environments.status",
+              environment,
+            );
+          }, inventory.environments[2]);
+          await remoteView(focusedPanel).waitFor();
+          expect(
+            await popup.evaluate(() =>
+              (window as GatewayWindow).openclawControlUiE2eGateway
+                ?.findRequests("desktop.observe")
+                .map((request) => request.params),
+            ),
+          ).toEqual([{ source: { kind: "node", nodeId: "maintenance" }, control: true }]);
+          await expect.poll(() => focusedPanel.getAttribute("data-view-only")).toBe("false");
+        } finally {
+          await popup.close();
+        }
+      });
+    },
+  );
+
+  it.each(["source", "session"] as const)(
+    "recovers Host Desktop setup in a focused %s document",
+    async (selector) => {
+      await suite.withPage(desktopContextOptions, async ({ page }) => {
+        const sessionKey = "agent:main:host-setup";
+        const host = { ...gatewayEnvironment, desktop: false, platform: "darwin" };
+        const needsServer = selector === "session";
+        const config = { desktop: { host: { enabled: false } } };
+        const gateway = await installMockGateway(page, {
+          sessionKey,
+          operatorScopes: ["operator.admin"],
+          deferredMethods: ["config.patch"],
+          featureMethods: [...desktopMethods, "config.get", "config.patch"],
+          methodResponses: {
+            "sessions.describe": { session: sessionRow(sessionKey, {}) },
+            "environments.status": host,
+            "environments.list": {
+              environments: [
+                { ...host, desktopSetup: { state: needsServer ? "needs-server" : "ready" } },
+              ],
+            },
+            "config.get": { config, raw: JSON.stringify(config), hash: "host-off", valid: true },
+            "desktop.observe": {
+              __mockError: {
+                code: "INVALID_REQUEST",
+                message: "macOS account credentials are required to observe Screen Sharing",
+                details: { code: "DESKTOP_CREDENTIALS_REQUIRED", auth: "ard-account" },
+              },
+            },
+          },
+        });
+        await page.goto(suite.server.baseUrl + "dashboards");
+        await page.locator("openclaw-app-shell").waitFor();
+        const route =
+          selector === "source"
+            ? "focus/desktop/source/gateway"
+            : "focus/desktop/session/" + encodeURIComponent(sessionKey);
+        await page.goto(suite.server.baseUrl + route);
+        const panel = page.locator("openclaw-desktop-panel");
+        await panel.locator(".desktop-status").waitFor();
+        for (const width of [390, 1280]) {
+          const frame = await takeControlUiScreenshotFrame(
+            page,
+            panel.locator("section.desktop-document"),
+            [panel.locator(".desktop-status")],
+            { viewport: { width, height: 844 }, animations: "disabled" },
+          );
+          await writeFile(
+            path.join(suite.artifactDir, selector + "-setup-" + width + ".png"),
+            frame.png,
+          );
+          expect(
+            await panel
+              .locator(".desktop-status")
+              .evaluate((element) => element.scrollWidth <= element.clientWidth),
+          ).toBe(true);
+        }
+        await exactText(
+          panel,
+          needsServer ? "Turn on Screen Sharing" : "Screen Sharing is available",
+        ).waitFor();
+        expect(await panel.textContent()).not.toContain(unavailable);
+        expect(await gateway.getRequests("desktop.observe")).toHaveLength(0);
+        expect(await gateway.getRequests("config.patch")).toHaveLength(0);
+        expect(
+          (await gateway.getRequests("environments.list")).map((request) => request.params),
+        ).toContainEqual({ includeDesktopSetup: true });
+        const enable = button(panel, "Enable desktop access in OpenClaw");
+        await page.setViewportSize({ width: 390, height: 844 });
+        await button(panel, "Back").focus();
+        await page.keyboard.press("Tab");
+        expect(await page.evaluate(() => document.activeElement?.textContent?.trim())).toBe(
+          needsServer ? "Check again" : "Enable desktop access in OpenClaw",
+        );
+        if (needsServer) {
+          expect(await enable.count()).toBe(0);
+          await gateway.setMethodResponse("environments.status", { ...host, desktop: true });
+          await page.keyboard.press("Enter");
+        } else {
+          await page.keyboard.press("Enter");
+          const patch = await gateway.waitForRequest("config.patch");
+          expect(patch.params).toMatchObject({
+            raw: '{"desktop":{"host":{"enabled":true}}}',
+          });
+          await gateway.setMethodResponse("environments.status", { ...host, desktop: true });
+          await gateway.resolveDeferred("config.patch", {
+            ok: true,
+            config: { desktop: { host: { enabled: true } } },
+            hash: "host-on",
+          });
+        }
+        await panel.getByLabel("macOS username", { exact: true }).waitFor();
+        await expectObserve(gateway, "gateway");
+        expect(await gateway.getRequests("config.patch")).toHaveLength(needsServer ? 0 : 1);
+        expect(await page.locator("openclaw-app-shell").count()).toBe(0);
+        await button(panel, "Back").focus();
+        await page.keyboard.press("Enter");
+        await page.waitForURL(suite.server.baseUrl + "dashboards");
+      });
+    },
+  );
+
+  it.each([
+    { access: "unadvertised", operatorScopes: ["operator.admin"], featureMethods: [] },
+    { access: "non-admin", operatorScopes: ["operator.read"], featureMethods: desktopMethods },
+  ])("returns from an unavailable focused desktop ($access)", async (scenario) => {
+    await suite.withPage(desktopContextOptions, async ({ page }) => {
+      const gateway = await installMockGateway(page, scenario);
+      await page.goto(`${suite.server.baseUrl}dashboards`);
+      await page.locator("openclaw-app-shell").waitFor();
+      await page.goto(`${suite.server.baseUrl}focus/desktop`);
+
+      await exactText(page, "Desktop viewing is unavailable for this connection.").waitFor();
+      expect(await button(page, "Enable desktop access in OpenClaw").count()).toBe(0);
+      await expectRequests(gateway, { "config.patch": 0, "desktop.observe": 0 });
+      const back = button(page, "Back");
+      await back.waitFor();
+      await back.click();
+      await page.waitForURL(`${suite.server.baseUrl}dashboards`);
+    });
+  });
+
+  it("identifies a focused Desktop source before connecting on a phone", async () => {
+    await suite.withPage(desktopContextOptions, async ({ page }) => {
+      const prefix = "node:" + "a".repeat(63);
+      const devices = ["Mac Studio", "Mac Studio", "Review laptop", undefined].map((label, index) =>
+        Object.assign(makeEnvironment(prefix + index), { label }),
+      );
+      const { gateway, panel } = await openDesktopDocument(page, "focus/desktop", {
+        environments: [gatewayEnvironment, ...devices],
+      });
+      const rows = panel.locator(".desktop-environment");
+      await rows.nth(4).waitFor();
+      // oxlint-disable-next-line unicorn/prefer-dom-node-text-content -- innerText proves the rendered line break between name and ID.
+      expect(await rows.nth(0).locator(".desktop-environment__id").innerText()).toBe(
+        "This computer",
+      );
+      for (const [index, device] of devices.entries()) {
+        const row = rows.nth(index + 1);
+        const name = row.locator(".desktop-environment__id");
+        const expected =
+          index < 2 ? [device.label, device.id].join("\n") : (device.label ?? device.id);
+        // oxlint-disable-next-line unicorn/prefer-dom-node-text-content -- innerText proves the rendered line break between name and ID.
+        expect(await name.innerText()).toBe(expected);
+        expect(await row.getByRole("button").getAttribute("aria-describedby")).toBe(
+          await name.getAttribute("id"),
+        );
+        const identifier = row.locator(
+          index < 2 ? ".desktop-environment__qualifier" : ".desktop-environment__label",
+        );
+        expect(await identifier.getAttribute("title")).toBe(index < 2 ? device.id : expected);
+        const visibleEnd = await identifier.evaluate((element) => {
+          const text = element.querySelector("bdi")!.firstChild as Text;
+          const range = document.createRange();
+          range.selectNodeContents(text);
+          const lines = new Set(Array.from(range.getClientRects(), (rect) => rect.top));
+          range.setStart(text, text.length - 1);
+          const end = range.getBoundingClientRect();
+          const box = element.getBoundingClientRect();
+          return lines.size === 1 && end.left >= box.left - 1 && end.right <= box.right + 1;
+        });
+        expect(visibleEnd).toBe(true);
+      }
+      await rows.nth(2).getByRole("button").press("Enter");
+      await expectObserve(gateway, devices[1]!.id);
+    });
+  });
+
+  it("keeps keyboard focus in the Desktop picker through a view-only retry and return", async () => {
+    await suite.withPage(
+      { ...desktopContextOptions, viewport: { width: 1440, height: 900 } },
+      async ({ page }) => {
+        const gateway = await installMockGateway(page, {
+          featureMethods: desktopMethods,
+          deferredMethods: ["desktop.observe"],
+          methodResponses: {
+            "environments.list": {
+              environments: [
+                makeEnvironment("node:calibration-amber"),
+                makeEnvironment("node:calibration-violet"),
+              ],
+            },
+          },
+        });
+        await page.goto(suite.server.baseUrl + "dashboards");
+        await waitForControlUiGatewayReady(page);
+        await page.keyboard.press("ControlOrMeta+K");
+        await exactText(page.locator("openclaw-command-palette"), "Desktop").click();
+
+        const panel = page.locator("openclaw-desktop-panel");
+        const content = panel.getByRole("group", { name: "Desktop", exact: true });
+        const focused = (element: Locator) =>
+          element.evaluate((node) => node.ownerDocument.activeElement === node);
+        const violet = "node:calibration-violet";
+        await button(
+          panel.locator(".desktop-environment").filter({ hasText: violet }),
+          "Connect",
+        ).press("Enter");
+        await expectObserve(gateway, violet);
+        expect(
+          await panel.evaluate((node) => node.contains(node.ownerDocument.activeElement)),
+        ).toBe(true);
+        await gateway.rejectDeferred("desktop.observe", {
+          code: "UNAVAILABLE",
+          message: "Calibration display temporarily unavailable",
+          retryable: true,
+        });
+        const reconnect = button(panel, "Reconnect");
+        await reconnect.waitFor();
+        await page.keyboard.press("Tab");
+        expect(await focused(reconnect)).toBe(true);
+
+        const after = await gateway.deferNext("desktop.observe");
+        await page.keyboard.press("Enter");
+        await expectObserve(gateway, violet, false, after);
+        expect(await focused(content)).toBe(true);
+        await button(panel, "Disconnect").press("Enter");
+        const refresh = button(panel, "Refresh");
+        await refresh.waitFor();
+        expect(await focused(content)).toBe(true);
+        await page.keyboard.press("Tab");
+        expect(await focused(refresh)).toBe(true);
+        await expectRequests(gateway, { "desktop.observe": 2 });
+      },
+    );
+  });
+
+  it("reserves the full label in the focused Desktop size control", async () => {
+    await suite.withPage(
+      { ...desktopContextOptions, isMobile: true, hasTouch: true },
+      async ({ page }) => {
+        const { panel } = await openDesktopDocument(page, "focus/desktop/source/gateway");
+        const sizing = panel.locator(".desktop-touch-toolbar select");
+        await sizing.waitFor();
+        await page.setViewportSize({ width: 820, height: 1180 });
+        await page.evaluate(() => document.fonts.ready);
+        const fit = await sizing.boundingBox();
+        await sizing.selectOption("actual");
+        const remaining = await sizing.evaluate((el: HTMLSelectElement) => {
+          const style = getComputedStyle(el);
+          const context = document.createElement("canvas").getContext("2d")!;
+          context.font = style.font;
+          return (
+            el.clientWidth -
+            Number.parseFloat(style.paddingLeft) -
+            Number.parseFloat(style.paddingRight) -
+            context.measureText(el.selectedOptions[0]!.label).width
+          );
+        });
+        expect(remaining).toBeGreaterThanOrEqual(-0.5);
+        expect(await sizing.boundingBox()).toEqual(fit);
+      },
+    );
+  });
+
+  it("renders a full-bleed shell-free picker", async () => {
+    await suite.withPage(desktopContextOptions, async ({ page }) => {
+      const { panel } = await openDesktopDocument(page, "focus/desktop");
+      const viewer = panel.locator("section.desktop-document");
+      await viewer.waitFor();
+      await exactText(panel, "Desktop sources").waitFor();
+
+      expect(await page.locator("openclaw-app-shell").count()).toBe(0);
+      expect(page.url()).not.toContain("model-setup");
+      const bounds = await viewer.boundingBox();
+      expect(bounds?.width).toBeGreaterThanOrEqual(389);
+      expect(bounds?.height).toBeGreaterThanOrEqual(843);
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      ).toBe(true);
+    });
+  });
+
+  it("falls back to the picker with a notice for an unobservable source", async () => {
+    await suite.withPage(desktopContextOptions, async ({ page }) => {
+      const { gateway, panel } = await openDesktopDocument(
+        page,
+        "focus/desktop/source/missing-machine",
+      );
+
+      await exactText(panel, unavailable).waitFor();
+      await exactText(panel, "Desktop sources").waitFor();
+      expect(await gateway.getRequests("desktop.observe")).toHaveLength(0);
+    });
+  });
+
+  it.each([
+    {
+      name: "execution node",
+      session: { execNode: "workstation" },
+      environment: { id: "node:workstation", type: "node" },
+      source: { kind: "node", nodeId: "workstation" },
+    },
+    {
+      name: "paired device placement",
+      session: {
+        placement: {
+          state: "active",
+          environmentId: "worker-device",
+          runner: { kind: "device", deviceId: "workstation", status: "available" },
+        },
+      },
+      environment: { id: "node:workstation", type: "node" },
+      source: { kind: "node", nodeId: "workstation" },
+    },
+    {
+      name: "cloud placement",
+      session: { placement: { state: "active", environmentId: "worker-cloud" } },
+      environment: { id: "worker-cloud", type: "worker" },
+      source: { kind: "environment", environmentId: "worker-cloud" },
+    },
+  ])("resolves a $name session to its observable machine and auto-connects", async (scenario) => {
+    await suite.withPage(desktopContextOptions, async ({ page }) => {
+      const sessionKey = "agent:main:mobile-session";
+      const { gateway, panel } = await openDesktopDocument(
+        page,
+        `focus/desktop/session/${encodeURIComponent(sessionKey)}`,
+        {
+          environments: [gatewayEnvironment, makeEnvironment(scenario.environment.id)],
+          session: sessionRow(sessionKey, scenario.session),
+        },
+      );
+
+      const request = await gateway.waitForRequest("desktop.observe");
+      expect(request.params).toEqual({
+        source: scenario.source,
+        control: false,
+      });
+      await remoteView(panel).waitFor();
+      await gateway.setMethodResponse("sessions.describe", {
+        session: sessionRow(
+          sessionKey,
+          { ...scenario.session, placement: { state: "reclaimed" } },
+          2,
+        ),
+      });
+      await gateway.setMethodResponse("environments.list", {
+        environments: [gatewayEnvironment, { ...scenario.environment, desktop: true }],
+      });
+      await gateway.emitGatewayEvent("sessions.changed", { sessionKey, reason: "reclaim" });
+      await exactText(panel, "Desktop sources").waitFor();
+      expect(await remoteView(panel).count()).toBe(0);
+      expect(await gateway.getRequests("desktop.observe")).toHaveLength(1);
+
+      await gateway.setMethodResponse("sessions.describe", {
+        session: sessionRow(sessionKey, scenario.session, 3),
+      });
+      await gateway.emitGatewayEvent("sessions.changed", { sessionKey, reason: "placement" });
+      await remoteView(panel).waitFor();
+      expect((await gateway.getRequests("desktop.observe")).at(-1)?.params).toEqual({
+        source: scenario.source,
+        control: false,
+      });
+    });
+  });
+
+  it.each([
+    { name: "unknown", session: null },
+    {
+      name: "reclaimed cloud",
+      session: sessionRow("agent:main:missing", {
+        placement: { state: "reclaimed", environmentId: "worker-stopped" },
+      }),
+    },
+  ])("falls back to the picker with a notice for a $name session", async ({ session }) => {
+    await suite.withPage(desktopContextOptions, async ({ page }) => {
+      const { gateway, panel } = await openDesktopDocument(
+        page,
+        "focus/desktop/session/agent%3Amain%3Amissing",
+        { session, inventoryMethod: "environments.list" },
+      );
+
+      await exactText(panel, unavailable).waitFor();
+      await exactText(panel, "Desktop sources").waitFor();
+      expect(await gateway.getRequests("desktop.observe")).toHaveLength(0);
+    });
+  });
+
+  it.each([false, true])(
+    "retries a preselected desktop after inventory failure (session=%s)",
+    async (sessionSelected) => {
+      await suite.withPage(desktopContextOptions, async ({ page }) => {
+        const sessionKey = "agent:main:mobile-session";
+        const id = sessionSelected ? "node:workstation" : "gateway";
+        const { gateway, panel } = await startDesktopDocument(
+          page,
+          sessionSelected
+            ? `focus/desktop/session/${encodeURIComponent(sessionKey)}`
+            : "focus/desktop/source/gateway",
+          {
+            session: sessionSelected
+              ? sessionRow(sessionKey, { execNode: "workstation" })
+              : undefined,
+          },
+        );
+        await gateway.rejectDeferred("environments.status", {
+          code: "UNAVAILABLE",
+          message: "desktop inventory is temporarily unavailable",
+        });
+
+        if (!sessionSelected) {
+          await panel.getByRole("alert").filter({ hasText: "inventory" }).waitFor();
+        }
+        const retry = button(panel, "Retry");
+        await retry.waitFor();
+        expect(await gateway.getRequests("desktop.observe")).toHaveLength(0);
+
+        await gateway.setMethodResponse("environments.status", makeEnvironment(id));
+        await retry.click();
+        await expectObserve(gateway, id);
+        await remoteView(panel).waitFor();
+      });
+    },
+  );
+
+  it("does not hand off focus when retrying Desktop source inventory", async () => {
+    await suite.withPage(desktopContextOptions, async ({ page }) => {
+      const target = "node:calibration-violet";
+      const { gateway, panel } = await startDesktopDocument(
+        page,
+        "focus/desktop/source/" + encodeURIComponent(target),
+      );
+      expect((await gateway.waitForRequest("environments.status")).params).toEqual({
+        environmentId: target,
+      });
+      await gateway.rejectDeferred("environments.status", {
+        code: "UNAVAILABLE",
+        message: "Calibration inventory temporarily unavailable",
+      });
+      const retry = button(panel, "Retry");
+      await retry.waitFor();
+      const after = await gateway.deferNext("environments.status");
+      await retry.press("Enter");
+      expect((await gateway.waitForRequest("environments.status", { after })).params).toEqual({
+        environmentId: target,
+      });
+      await retry.waitFor({ state: "hidden" });
+      expect(
+        await panel.evaluate((element) =>
+          element.ownerDocument.activeElement?.matches(".desktop-content"),
+        ),
+      ).toBe(false);
+      await expectRequests(gateway, { "desktop.observe": 0 });
+    });
+  });
+
+  it("keeps all six touch controls reachable at 320px, phone, and desktop widths", async () => {
+    await suite.withPage(desktopContextOptions, async ({ page }) => {
+      const { gateway, panel } = await openDesktopDocument(page, "focus/desktop/source/gateway", {
+        desktopObserve: { sequence: [observe("view", false), observe("control", true)] },
+      });
+
+      await expectObserve(gateway, "gateway");
+      await expect.poll(() => panel.getAttribute("data-view-only")).toBe("true");
+      const touchActions = panel.locator(".desktop-touch-action, .desktop-sizing");
+      await expect.poll(() => touchActions.count()).toBe(6);
+      await expect.poll(() => button(panel, "Audio unavailable").isDisabled()).toBe(true);
+      await button(panel, "Open desktop in Picture-in-Picture").waitFor();
+      await button(panel, "Back").waitFor();
+
+      for (const width of [320, 390, 1280]) {
+        await page.setViewportSize({ width, height: 844 });
+        const actions = await touchActions.evaluateAll(
+          (elements, viewportWidth) =>
+            elements.map((element) => {
+              const rect = element.getBoundingClientRect();
+              const root = element.getRootNode() as ShadowRoot;
+              const icon = element.querySelector("svg")?.getBoundingClientRect();
+              const reachable = [
+                [rect.left + 2, rect.top + rect.height / 2],
+                [rect.right - 2, rect.top + rect.height / 2],
+                [rect.left + rect.width / 2, rect.top + 2],
+                [rect.left + rect.width / 2, rect.bottom - 2],
+                [rect.left + rect.width / 2, rect.top + rect.height / 2],
+              ].every(([x, y]) => element.contains(root.elementFromPoint(x!, y!)));
+              return {
+                label: element.getAttribute("aria-label"),
+                size: rect.width >= 44 && rect.height >= 44,
+                inset: rect.left >= 12 && rect.right <= viewportWidth - 12,
+                reachable,
+                iconContained:
+                  !icon ||
+                  (icon.left >= rect.left &&
+                    icon.right <= rect.right &&
+                    icon.top >= rect.top &&
+                    icon.bottom <= rect.bottom),
+              };
+            }),
+          width,
+        );
+        for (const action of actions) {
+          expect(action, action.label ?? "touch control").toMatchObject({
+            size: true,
+            inset: true,
+            reachable: true,
+            iconContained: true,
+          });
+        }
+      }
+      await page.setViewportSize({ width: 320, height: 844 });
+      await panel.getByRole("combobox", { name: "Desktop size", exact: true }).focus();
+      await page.keyboard.press("Tab");
+      expect(await activeLabel(panel)).toBe("Back");
+      await page.keyboard.press("Shift+Tab");
+      await page.keyboard.press("Shift+Tab");
+      expect(await activeLabel(panel)).toBe("Take control");
+      await page.keyboard.press("Enter");
+      await expect.poll(async () => (await gateway.getRequests("desktop.observe")).length).toBe(2);
+      await expectObserve(gateway, "gateway", true, 1);
+      await expect.poll(() => panel.getAttribute("data-view-only")).toBe("false");
+
+      const sizing = panel.getByRole("combobox", { name: "Desktop size", exact: true });
+      await sizing.selectOption("actual");
+      await expect.poll(() => panel.getAttribute("data-scale-viewport")).toBe("false");
+
+      await button(panel, "Keyboard").click();
+      expect(
+        await panel.evaluate((element) =>
+          (element.getRootNode() as Document | ShadowRoot).activeElement?.classList.contains(
+            "desktop-keyboard-input",
+          ),
+        ),
+      ).toBe(true);
+      await page.keyboard.type("k");
+      await expect.poll(() => panel.getAttribute("data-last-keyboard-event")).toBe("keyup:k");
+      await panel.locator(".desktop-keyboard-input").evaluate((element) => {
+        const input = element as HTMLTextAreaElement;
+        input.value += "m";
+        input.dispatchEvent(
+          new InputEvent("input", { data: "m", inputType: "insertText", bubbles: true }),
+        );
+      });
+      await expect.poll(() => panel.getAttribute("data-last-keyboard-text")).toBe("m");
+    });
+  });
+
+  it("applies the optional control segment as the initial control request", async () => {
+    for (const [route, expected] of [
+      ["focus/desktop/source/gateway", false],
+      ["focus/desktop/control/source/gateway", true],
+    ] as const) {
+      await suite.withPage(desktopContextOptions, async ({ page }) => {
+        const { gateway } = await openDesktopDocument(page, route, {
+          desktopObserve: observe(`control-${String(expected)}`, expected),
+        });
+        const request = await gateway.waitForRequest("desktop.observe");
+        expect(request.params).toEqual({ source: { kind: "host" }, control: expected });
+      });
+    }
+  });
+});

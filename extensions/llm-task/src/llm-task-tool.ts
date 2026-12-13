@@ -1,170 +1,109 @@
-import fs from "node:fs/promises";
-import path from "node:path";
-import { Type } from "@sinclair/typebox";
-import Ajv from "ajv";
-import { resolvePreferredOpenClawTmpDir } from "openclaw/plugin-sdk/llm-task";
-// NOTE: This extension is intended to be bundled with OpenClaw.
-// When running from source (tests/dev), OpenClaw internals live under src/.
-// When running from a built install, internals live under dist/ (no src/ tree).
-// So we resolve internal imports dynamically with src-first, dist-fallback.
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk/llm-task";
-
-type RunEmbeddedPiAgentFn = (params: Record<string, unknown>) => Promise<unknown>;
-
-async function loadRunEmbeddedPiAgent(): Promise<RunEmbeddedPiAgentFn> {
-  // Source checkout (tests/dev)
-  try {
-    const mod = await import("../../../src/agents/pi-embedded-runner.js");
-    // oxlint-disable-next-line typescript/no-explicit-any
-    if (typeof (mod as any).runEmbeddedPiAgent === "function") {
-      // oxlint-disable-next-line typescript/no-explicit-any
-      return (mod as any).runEmbeddedPiAgent;
-    }
-  } catch {
-    // ignore
-  }
-
-  // Bundled install (built)
-  // NOTE: there is no src/ tree in a packaged install. Prefer a stable internal entrypoint.
-  const distExtensionApi = "../../../dist/extensionAPI.js";
-  const mod = (await import(distExtensionApi)) as { runEmbeddedPiAgent?: unknown };
-  // oxlint-disable-next-line typescript/no-explicit-any
-  const fn = (mod as any).runEmbeddedPiAgent;
-  if (typeof fn !== "function") {
-    throw new Error("Internal error: runEmbeddedPiAgent not available");
-  }
-  return fn as RunEmbeddedPiAgentFn;
-}
-
-function stripCodeFences(s: string): string {
-  const trimmed = s.trim();
-  const m = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  if (m) {
-    return (m[1] ?? "").trim();
-  }
-  return trimmed;
-}
-
-function collectText(payloads: Array<{ text?: string; isError?: boolean }> | undefined): string {
-  const texts = (payloads ?? [])
-    .filter((p) => !p.isError && typeof p.text === "string")
-    .map((p) => p.text ?? "");
-  return texts.join("\n").trim();
-}
-
-function toModelKey(provider?: string, model?: string): string | undefined {
-  const p = provider?.trim();
-  const m = model?.trim();
-  if (!p || !m) {
-    return undefined;
-  }
-  return `${p}/${m}`;
-}
-
-type PluginCfg = {
-  defaultProvider?: string;
-  defaultModel?: string;
-  defaultAuthProfileId?: string;
-  allowedModels?: string[];
-  maxTokens?: number;
-  timeoutMs?: number;
-};
+import { buildModelAliasIndex, resolveModelRefFromString } from "openclaw/plugin-sdk/agent-runtime";
+import {
+  type JsonSchemaObject,
+  validateJsonSchemaValue,
+} from "openclaw/plugin-sdk/json-schema-runtime";
+import { readFiniteNumberParam, readPositiveIntegerParam } from "openclaw/plugin-sdk/param-readers";
+import type { AnyAgentTool, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import {
+  asPositiveSafeInteger,
+  normalizeOptionalString,
+  readNonBlankString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { textResult } from "openclaw/plugin-sdk/tool-results";
+import { llmTaskToolDefinition } from "./llm-task-tool-definition.js";
 
 export function createLlmTaskTool(api: OpenClawPluginApi) {
   return {
-    name: "llm-task",
-    label: "LLM Task",
-    description:
-      "Run a generic JSON-only LLM task and return schema-validated JSON. Designed for orchestration from Lobster workflows via openclaw.invoke.",
-    parameters: Type.Object({
-      prompt: Type.String({ description: "Task instruction for the LLM." }),
-      input: Type.Optional(Type.Unknown({ description: "Optional input payload for the task." })),
-      schema: Type.Optional(
-        Type.Unknown({ description: "Optional JSON Schema to validate the returned JSON." }),
-      ),
-      provider: Type.Optional(
-        Type.String({ description: "Provider override (e.g. openai-codex, anthropic)." }),
-      ),
-      model: Type.Optional(Type.String({ description: "Model id override." })),
-      authProfileId: Type.Optional(Type.String({ description: "Auth profile override." })),
-      temperature: Type.Optional(Type.Number({ description: "Best-effort temperature override." })),
-      maxTokens: Type.Optional(Type.Number({ description: "Best-effort maxTokens override." })),
-      timeoutMs: Type.Optional(Type.Number({ description: "Timeout for the LLM run." })),
-    }),
+    ...llmTaskToolDefinition,
 
-    async execute(_id: string, params: Record<string, unknown>) {
+    async execute(_id: string, args: unknown, signal?: AbortSignal) {
+      const params = args as Record<string, unknown>;
       const prompt = typeof params.prompt === "string" ? params.prompt : "";
       if (!prompt.trim()) {
         throw new Error("prompt required");
       }
 
-      const pluginCfg = (api.pluginConfig ?? {}) as PluginCfg;
+      const pluginCfg = api.pluginConfig ?? {};
 
-      const defaultsModel = api.config?.agents?.defaults?.model;
+      const defaultsModel = api.config.agents?.defaults?.model;
       const primary =
         typeof defaultsModel === "string"
-          ? defaultsModel.trim()
-          : (defaultsModel?.primary?.trim() ?? undefined);
-      const primaryProvider = typeof primary === "string" ? primary.split("/")[0] : undefined;
-      const primaryModel =
-        typeof primary === "string" ? primary.split("/").slice(1).join("/") : undefined;
+          ? normalizeOptionalString(defaultsModel)
+          : normalizeOptionalString(defaultsModel?.primary);
+      const primaryProvider = primary?.split("/")[0];
+      const primaryModel = primary?.split("/").slice(1).join("/");
 
-      const provider =
-        (typeof params.provider === "string" && params.provider.trim()) ||
-        (typeof pluginCfg.defaultProvider === "string" && pluginCfg.defaultProvider.trim()) ||
-        primaryProvider ||
-        undefined;
-
-      const model =
-        (typeof params.model === "string" && params.model.trim()) ||
-        (typeof pluginCfg.defaultModel === "string" && pluginCfg.defaultModel.trim()) ||
-        primaryModel ||
-        undefined;
+      const requestProvider = normalizeOptionalString(params.provider);
+      const configuredProvider = normalizeOptionalString(pluginCfg.defaultProvider);
+      const requestModel = normalizeOptionalString(params.model);
+      const configuredModel = normalizeOptionalString(pluginCfg.defaultModel);
+      const requestedProvider =
+        requestProvider || configuredProvider || primaryProvider || undefined;
+      const rawModel = requestModel || configuredModel || primaryModel || undefined;
+      const hasModelOverride = Boolean(
+        requestProvider || configuredProvider || requestModel || configuredModel,
+      );
+      // Parsing only: the provider assumed for a bare id or alias target. It selects no model.
+      const defaultProvider =
+        normalizeOptionalString(requestedProvider) ??
+        normalizeOptionalString(api.runtime.agent.defaults.provider);
+      const normalizedModel = normalizeOptionalString(rawModel);
+      const providerPrefix = requestedProvider?.trim();
+      let selectedModelRef = {
+        provider: requestedProvider,
+        model:
+          providerPrefix && normalizedModel?.startsWith(`${providerPrefix}/`)
+            ? normalizedModel.slice(providerPrefix.length + 1)
+            : normalizedModel,
+      };
+      if (normalizedModel && defaultProvider) {
+        const cfg = api.config;
+        const aliasIndex = buildModelAliasIndex({ cfg, defaultProvider });
+        const resolved = resolveModelRefFromString({
+          cfg,
+          raw: normalizedModel,
+          defaultProvider,
+          aliasIndex,
+        });
+        // Selected providers own nested model IDs, but configured aliases still own their target.
+        if (!(requestProvider || (!requestModel && configuredProvider)) || resolved?.alias) {
+          selectedModelRef = resolved?.ref ?? selectedModelRef;
+        }
+      }
+      const { provider, model } = selectedModelRef;
 
       const authProfileId =
-        // oxlint-disable-next-line typescript/no-explicit-any
-        (typeof (params as any).authProfileId === "string" &&
-          // oxlint-disable-next-line typescript/no-explicit-any
-          (params as any).authProfileId.trim()) ||
-        (typeof pluginCfg.defaultAuthProfileId === "string" &&
-          pluginCfg.defaultAuthProfileId.trim()) ||
-        undefined;
+        normalizeOptionalString(params.authProfileId) ??
+        normalizeOptionalString(pluginCfg.defaultAuthProfileId);
 
-      const modelKey = toModelKey(provider, model);
-      if (!provider || !model || !modelKey) {
+      const providerId = provider?.trim();
+      const modelId = model?.trim();
+      // Without an override, the completion runtime owns default model selection.
+      if (hasModelOverride && (!providerId || !modelId)) {
         throw new Error(
-          `provider/model could not be resolved (provider=${String(provider ?? "")}, model=${String(model ?? "")})`,
+          `provider/model could not be resolved (provider=${provider ?? ""}, model=${model ?? ""})`,
         );
       }
 
-      const allowed = Array.isArray(pluginCfg.allowedModels) ? pluginCfg.allowedModels : undefined;
-      if (allowed && allowed.length > 0 && !allowed.includes(modelKey)) {
-        throw new Error(
-          `Model not allowed by llm-task plugin config: ${modelKey}. Allowed models: ${allowed.join(", ")}`,
-        );
+      const thinkingRaw = readNonBlankString(params.thinking);
+      const thinkLevel = thinkingRaw
+        ? api.runtime.agent.normalizeThinkingLevel(thinkingRaw)
+        : undefined;
+      if (thinkingRaw && !thinkLevel) {
+        throw new Error(`Invalid thinking level "${thinkingRaw}".`);
       }
 
       const timeoutMs =
-        (typeof params.timeoutMs === "number" && params.timeoutMs > 0
-          ? params.timeoutMs
-          : undefined) ||
-        (typeof pluginCfg.timeoutMs === "number" && pluginCfg.timeoutMs > 0
-          ? pluginCfg.timeoutMs
-          : undefined) ||
+        readPositiveIntegerParam(params, "timeoutMs") ??
+        asPositiveSafeInteger(pluginCfg.timeoutMs) ??
         30_000;
 
-      const streamParams = {
-        temperature: typeof params.temperature === "number" ? params.temperature : undefined,
-        maxTokens:
-          typeof params.maxTokens === "number"
-            ? params.maxTokens
-            : typeof pluginCfg.maxTokens === "number"
-              ? pluginCfg.maxTokens
-              : undefined,
-      };
+      const temperature = readFiniteNumberParam(params, "temperature");
+      const maxTokens =
+        readPositiveIntegerParam(params, "maxTokens") ?? asPositiveSafeInteger(pluginCfg.maxTokens);
 
-      // oxlint-disable-next-line typescript/no-explicit-any
-      const input = (params as any).input as unknown;
+      const input = params.input;
       let inputJson: string;
       try {
         inputJson = JSON.stringify(input ?? null, null, 2);
@@ -179,81 +118,61 @@ export function createLlmTaskTool(api: OpenClawPluginApi) {
         "Do not include commentary.",
         "Do not call tools.",
       ].join(" ");
+      const outputSchema =
+        params.schema && typeof params.schema === "object" && !Array.isArray(params.schema)
+          ? (params.schema as JsonSchemaObject)
+          : undefined;
 
-      const fullPrompt = `${system}\n\nTASK:\n${prompt}\n\nINPUT_JSON:\n${inputJson}\n`;
-
-      let tmpDir: string | null = null;
-      try {
-        tmpDir = await fs.mkdtemp(
-          path.join(resolvePreferredOpenClawTmpDir(), "openclaw-llm-task-"),
-        );
-        const sessionId = `llm-task-${Date.now()}`;
-        const sessionFile = path.join(tmpDir, "session.json");
-
-        const runEmbeddedPiAgent = await loadRunEmbeddedPiAgent();
-
-        const result = await runEmbeddedPiAgent({
-          sessionId,
-          sessionFile,
-          workspaceDir: api.config?.agents?.defaults?.workspace ?? process.cwd(),
-          config: api.config,
-          prompt: fullPrompt,
-          timeoutMs,
-          runId: `llm-task-${Date.now()}`,
-          provider,
-          model,
+      const result = await api.runtime.llm.complete({
+        messages: [
+          {
+            role: "user",
+            content: `TASK:\n${prompt}\n\nINPUT_JSON:\n${inputJson}\n`,
+          },
+        ],
+        systemPrompt: system,
+        model: hasModelOverride ? `${providerId}/${modelId}` : undefined,
+        reasoning: thinkLevel,
+        maxTokens,
+        temperature,
+        signal,
+        purpose: "llm-task",
+        ...(outputSchema ? { outputSchema } : {}),
+        execution: {
+          mode: "isolated-agent-runtime",
           authProfileId,
-          authProfileIdSource: authProfileId ? "user" : "auto",
-          streamParams,
-          disableTools: true,
+          timeoutMs,
+        },
+      });
+
+      const trimmed = result.text.trim();
+      const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+      const raw = match ? (match[1] ?? "").trim() : trimmed;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error("LLM returned invalid JSON");
+      }
+
+      if (outputSchema) {
+        const validation = validateJsonSchemaValue({
+          schema: outputSchema,
+          cacheKey: "llm-task.result",
+          value: parsed,
+          cache: false,
         });
-
-        // oxlint-disable-next-line typescript/no-explicit-any
-        const text = collectText((result as any).payloads);
-        if (!text) {
-          throw new Error("LLM returned empty output");
-        }
-
-        const raw = stripCodeFences(text);
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          throw new Error("LLM returned invalid JSON");
-        }
-
-        // oxlint-disable-next-line typescript/no-explicit-any
-        const schema = (params as any).schema as unknown;
-        if (schema && typeof schema === "object" && !Array.isArray(schema)) {
-          const ajv = new Ajv.default({ allErrors: true, strict: false });
-          // oxlint-disable-next-line typescript/no-explicit-any
-          const validate = ajv.compile(schema as any);
-          const ok = validate(parsed);
-          if (!ok) {
-            const msg =
-              validate.errors
-                ?.map(
-                  (e: { instancePath?: string; message?: string }) =>
-                    `${e.instancePath || "<root>"} ${e.message || "invalid"}`,
-                )
-                .join("; ") ?? "invalid";
-            throw new Error(`LLM JSON did not match schema: ${msg}`);
-          }
-        }
-
-        return {
-          content: [{ type: "text", text: JSON.stringify(parsed, null, 2) }],
-          details: { json: parsed, provider, model },
-        };
-      } finally {
-        if (tmpDir) {
-          try {
-            await fs.rm(tmpDir, { recursive: true, force: true });
-          } catch {
-            // ignore
-          }
+        if (!validation.ok) {
+          const msg = validation.errors.map((error) => error.text).join("; ") || "invalid";
+          throw new Error(`LLM JSON did not match schema: ${msg}`);
         }
       }
+
+      return textResult(JSON.stringify(parsed), {
+        json: parsed,
+        provider: result.provider,
+        model: result.model,
+      });
     },
-  };
+  } satisfies AnyAgentTool;
 }

@@ -1,395 +1,462 @@
-/**
- * Inbound webhook handler for Synology Chat outgoing webhooks.
- * Parses form-urlencoded/JSON body, validates security, delivers to agent.
- */
-
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as querystring from "node:querystring";
+import type {
+  ChannelIngressContextBinding,
+  ResolvedChannelMessageIngress,
+} from "openclaw/plugin-sdk/channel-ingress-runtime";
+import { pruneMapToMaxSize } from "openclaw/plugin-sdk/collection-runtime";
+import { writeJsonWithoutCharset as respondJson } from "openclaw/plugin-sdk/http-response-runtime";
 import {
+  asOptionalRecord,
+  normalizeLowercaseStringOrEmpty,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { safeParseJson } from "openclaw/plugin-sdk/text-utility-runtime";
+import {
+  beginWebhookRequestPipelineOrReject,
+  createFixedWindowRateLimiter,
+  createWebhookInFlightLimiter,
   isRequestBodyLimitError,
   readRequestBodyWithLimit,
+  resolveRequestClientIp,
   requestBodyErrorToText,
-} from "openclaw/plugin-sdk/synology-chat";
-import { sendMessage, resolveChatUserId } from "./client.js";
-import { validateToken, authorizeUserForDm, sanitizeInput, RateLimiter } from "./security.js";
+  type FixedWindowRateLimiter,
+} from "openclaw/plugin-sdk/webhook-ingress";
+import { sendHttpRequestRejection } from "openclaw/plugin-sdk/webhook-request-guards";
+import * as synologyClient from "./client.js";
+import { validateToken, authorizeUserForDmWithIngress, sanitizeInput } from "./security.js";
 import type { SynologyWebhookPayload, ResolvedSynologyChatAccount } from "./types.js";
+import {
+  SynologyIngressPermanentError,
+  firstNonEmptyString,
+  type SynologyIngressLifecycle,
+  type SynologyIngressMonitor,
+  type SynologyWebhookRawEvent,
+} from "./webhook-ingress.js";
 
-// One rate limiter per account, created lazily
-const rateLimiters = new Map<string, RateLimiter>();
+const rateLimiters = new Map<string, { limit: number; limiter: FixedWindowRateLimiter }>();
+const invalidTokenRateLimiters = new Map<string, InvalidTokenRateLimiter>();
+const webhookInFlightLimiter = createWebhookInFlightLimiter();
+const PREAUTH_MAX_BODY_BYTES = 64 * 1024;
+const PREAUTH_BODY_TIMEOUT_MS = 5_000;
+const PREAUTH_MAX_REQUESTS_PER_MINUTE = 10;
+const INVALID_TOKEN_WINDOW_MS = 60_000;
+const INVALID_TOKEN_MAX_TRACKED_KEYS = 5_000;
 
-function getRateLimiter(account: ResolvedSynologyChatAccount): RateLimiter {
-  let rl = rateLimiters.get(account.accountId);
-  if (!rl || rl.maxRequests() !== account.rateLimitPerMinute) {
-    rl?.clear();
-    rl = new RateLimiter(account.rateLimitPerMinute);
-    rateLimiters.set(account.accountId, rl);
-  }
-  return rl;
-}
+type SynologyInboundMessage = {
+  resolveChannelIngress: (
+    contextBinding: ChannelIngressContextBinding,
+  ) => Promise<ResolvedChannelMessageIngress>;
+  messageId: string;
+  body: string;
+  from: string;
+  senderName: string;
+  chatType: string;
+  commandAuthorized: boolean;
+  chatUserId?: string;
+};
 
-export function clearSynologyWebhookRateLimiterStateForTest(): void {
-  for (const limiter of rateLimiters.values()) {
-    limiter.clear();
-  }
-  rateLimiters.clear();
-}
+type InvalidTokenRateLimitState = {
+  count: number;
+  windowStartMs: number;
+};
 
-export function getSynologyWebhookRateLimiterCountForTest(): number {
-  return rateLimiters.size;
-}
+class InvalidTokenRateLimiter {
+  private readonly state = new Map<string, InvalidTokenRateLimitState>();
 
-/** Read the full request body as a string. */
-async function readBody(req: IncomingMessage): Promise<
-  | { ok: true; body: string }
-  | {
-      ok: false;
-      statusCode: number;
-      error: string;
+  constructor(readonly limit: number) {}
+
+  private normalizeState(key: string, nowMs: number): InvalidTokenRateLimitState | undefined {
+    const existing = this.state.get(key);
+    if (!existing) {
+      return undefined;
     }
-> {
-  try {
-    const body = await readRequestBodyWithLimit(req, {
-      maxBytes: 1_048_576,
-      timeoutMs: 30_000,
-    });
-    return { ok: true, body };
-  } catch (err) {
-    if (isRequestBodyLimitError(err)) {
-      return {
-        ok: false,
-        statusCode: err.statusCode,
-        error: requestBodyErrorToText(err.code),
-      };
+    if (nowMs - existing.windowStartMs >= INVALID_TOKEN_WINDOW_MS) {
+      this.state.delete(key);
+      return undefined;
     }
-    return {
-      ok: false,
-      statusCode: 400,
-      error: "Invalid request body",
-    };
+    return existing;
   }
-}
 
-function firstNonEmptyString(value: unknown): string | undefined {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const normalized = firstNonEmptyString(item);
-      if (normalized) return normalized;
+  isLocked(key: string): boolean {
+    if (!key) {
+      return false;
     }
-    return undefined;
+    const existing = this.normalizeState(key, Date.now());
+    return (existing?.count ?? 0) > this.limit;
   }
-  if (value === null || value === undefined) return undefined;
-  const str = String(value).trim();
-  return str.length > 0 ? str : undefined;
+
+  recordFailure(key: string): boolean {
+    if (!key) {
+      return false;
+    }
+    const nowMs = Date.now();
+    const existing = this.normalizeState(key, nowMs);
+    const nextCount = (existing?.count ?? 0) + 1;
+    const windowStartMs = existing?.windowStartMs ?? nowMs;
+    this.state.delete(key);
+    this.state.set(key, { count: nextCount, windowStartMs });
+    pruneMapToMaxSize(this.state, INVALID_TOKEN_MAX_TRACKED_KEYS);
+    return nextCount > this.limit;
+  }
+
+  clear(): void {
+    this.state.clear();
+  }
 }
 
 function pickAlias(record: Record<string, unknown>, aliases: string[]): string | undefined {
   for (const alias of aliases) {
     const normalized = firstNonEmptyString(record[alias]);
-    if (normalized) return normalized;
+    if (normalized) {
+      return normalized;
+    }
   }
   return undefined;
 }
 
-function parseQueryParams(req: IncomingMessage): Record<string, unknown> {
-  try {
-    const url = new URL(req.url ?? "", "http://localhost");
-    const out: Record<string, unknown> = {};
-    for (const [key, value] of url.searchParams.entries()) {
-      out[key] = value;
-    }
-    return out;
-  } catch {
+function parseJsonBody(body: string): Record<string, unknown> {
+  if (!body.trim()) {
     return {};
   }
-}
-
-function parseFormBody(body: string): Record<string, unknown> {
-  return querystring.parse(body) as Record<string, unknown>;
-}
-
-function parseJsonBody(body: string): Record<string, unknown> {
-  if (!body.trim()) return {};
-  const parsed = JSON.parse(body);
-  if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+  const parsed = asOptionalRecord(safeParseJson(body));
+  if (!parsed) {
     throw new Error("Invalid JSON body");
   }
-  return parsed as Record<string, unknown>;
-}
-
-function headerValue(header: string | string[] | undefined): string | undefined {
-  return firstNonEmptyString(header);
+  return parsed;
 }
 
 function extractTokenFromHeaders(req: IncomingMessage): string | undefined {
   const explicit =
-    headerValue(req.headers["x-synology-token"]) ??
-    headerValue(req.headers["x-webhook-token"]) ??
-    headerValue(req.headers["x-openclaw-token"]);
-  if (explicit) return explicit;
-
-  const auth = headerValue(req.headers.authorization);
-  if (!auth) return undefined;
-
-  const bearerMatch = auth.match(/^Bearer\s+(.+)$/i);
-  if (bearerMatch?.[1]) return bearerMatch[1].trim();
-  return auth.trim();
-}
-
-/**
- * Parse/normalize incoming webhook payload.
- *
- * Supports:
- * - application/x-www-form-urlencoded
- * - application/json
- *
- * Token resolution order: body.token -> query.token -> headers
- * Field aliases:
- * - user_id <- user_id | userId | user
- * - text    <- text | message | content
- */
-function parsePayload(req: IncomingMessage, body: string): SynologyWebhookPayload | null {
-  const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
-
-  let bodyFields: Record<string, unknown> = {};
-  if (contentType.includes("application/json")) {
-    bodyFields = parseJsonBody(body);
-  } else if (contentType.includes("application/x-www-form-urlencoded")) {
-    bodyFields = parseFormBody(body);
-  } else {
-    // Fallback for clients with missing/incorrect content-type.
-    // Try JSON first, then form-urlencoded.
-    try {
-      bodyFields = parseJsonBody(body);
-    } catch {
-      bodyFields = parseFormBody(body);
-    }
+    firstNonEmptyString(req.headers["x-synology-token"]) ??
+    firstNonEmptyString(req.headers["x-webhook-token"]) ??
+    firstNonEmptyString(req.headers["x-openclaw-token"]);
+  if (explicit) {
+    return explicit;
   }
 
-  const queryFields = parseQueryParams(req);
-  const headerToken = extractTokenFromHeaders(req);
+  const auth = firstNonEmptyString(req.headers.authorization);
+  if (!auth) {
+    return undefined;
+  }
 
-  const token =
-    pickAlias(bodyFields, ["token"]) ?? pickAlias(queryFields, ["token"]) ?? headerToken;
-  const userId =
-    pickAlias(bodyFields, ["user_id", "userId", "user"]) ??
-    pickAlias(queryFields, ["user_id", "userId", "user"]);
-  const text =
-    pickAlias(bodyFields, ["text", "message", "content"]) ??
-    pickAlias(queryFields, ["text", "message", "content"]);
+  const bearerMatch = auth.match(/^Bearer\s+(.+)$/i);
+  if (bearerMatch?.[1]) {
+    return bearerMatch[1].trim();
+  }
+  return auth;
+}
 
-  if (!token || !userId || !text) return null;
+function parsePayload(
+  rawEvent: SynologyWebhookRawEvent,
+  token: string | undefined,
+): SynologyWebhookPayload | null {
+  const { bodyFields, queryFields } = rawEvent;
+
+  const field = (...aliases: string[]) =>
+    pickAlias(bodyFields, aliases) ?? pickAlias(queryFields, aliases);
+  const userId = field("user_id", "userId", "user");
+  const text = field("text", "message", "content");
+
+  if (!token || !userId || !text) {
+    return null;
+  }
 
   return {
     token,
-    channel_id:
-      pickAlias(bodyFields, ["channel_id"]) ?? pickAlias(queryFields, ["channel_id"]) ?? undefined,
-    channel_name:
-      pickAlias(bodyFields, ["channel_name"]) ??
-      pickAlias(queryFields, ["channel_name"]) ??
-      undefined,
+    channel_id: field("channel_id"),
+    channel_name: field("channel_name"),
     user_id: userId,
-    username:
-      pickAlias(bodyFields, ["username", "user_name", "name"]) ??
-      pickAlias(queryFields, ["username", "user_name", "name"]) ??
-      "unknown",
-    post_id: pickAlias(bodyFields, ["post_id"]) ?? pickAlias(queryFields, ["post_id"]) ?? undefined,
-    timestamp:
-      pickAlias(bodyFields, ["timestamp"]) ?? pickAlias(queryFields, ["timestamp"]) ?? undefined,
+    username: field("username", "user_name", "name") ?? "unknown",
+    post_id: field("post_id"),
+    timestamp: field("timestamp"),
     text,
-    trigger_word:
-      pickAlias(bodyFields, ["trigger_word", "triggerWord"]) ??
-      pickAlias(queryFields, ["trigger_word", "triggerWord"]) ??
-      undefined,
+    trigger_word: field("trigger_word", "triggerWord"),
   };
 }
 
-/** Send a JSON response. */
-function respondJson(res: ServerResponse, statusCode: number, body: Record<string, unknown>) {
-  res.writeHead(statusCode, { "Content-Type": "application/json" });
-  res.end(JSON.stringify(body));
-}
-
-/** Send a no-content ACK. */
-function respondNoContent(res: ServerResponse) {
-  res.writeHead(204);
-  res.end();
-}
+const SYNOLOGY_WEBHOOK_ACCEPTED_HEADER = "x-openclaw-delivery-accepted";
+const SYNOLOGY_WEBHOOK_ACCEPTED_VALUE = "durable";
 
 export interface WebhookHandlerDeps {
   account: ResolvedSynologyChatAccount;
-  deliver: (msg: {
-    body: string;
-    from: string;
-    senderName: string;
-    provider: string;
-    chatType: string;
-    sessionKey: string;
-    accountId: string;
-    commandAuthorized: boolean;
-    /** Chat API user_id for sending replies (may differ from webhook user_id) */
-    chatUserId?: string;
-  }) => Promise<string | null>;
+  receive: SynologyIngressMonitor["receive"];
+  trustedProxies?: string[];
+  allowRealIpFallback?: boolean;
   log?: {
     info: (...args: unknown[]) => void;
     warn: (...args: unknown[]) => void;
     error: (...args: unknown[]) => void;
   };
+  bodyTimeoutMs?: number;
 }
 
-/**
- * Create an HTTP request handler for Synology Chat outgoing webhooks.
- *
- * This handler:
- * 1. Parses form-urlencoded/JSON payload
- * 2. Validates token (constant-time)
- * 3. Checks user allowlist
- * 4. Checks rate limit
- * 5. Sanitizes input
- * 6. Immediately ACKs request (204)
- * 7. Delivers to the agent asynchronously and sends final reply via incomingUrl
- */
+export async function processSynologyWebhookIngressEvent(params: {
+  account: ResolvedSynologyChatAccount;
+  deliver: (msg: SynologyInboundMessage, lifecycle: SynologyIngressLifecycle) => Promise<unknown>;
+  log?: WebhookHandlerDeps["log"];
+  rawEvent: SynologyWebhookRawEvent;
+  lifecycle: SynologyIngressLifecycle;
+}): Promise<void> {
+  const payload = parsePayload(params.rawEvent, params.account.token);
+  if (!payload || !payload.post_id) {
+    throw new SynologyIngressPermanentError(
+      "invalid-event",
+      "Synology Chat claimed webhook cannot be normalized.",
+    );
+  }
+  const resolveChannelIngress = async (contextBinding?: ChannelIngressContextBinding) => {
+    const auth = await authorizeUserForDmWithIngress({
+      accountId: params.account.accountId,
+      userId: payload.user_id,
+      dmPolicy: params.account.dmPolicy,
+      allowedUserIds: params.account.allowedUserIds,
+      contextBinding,
+    });
+    if (!auth.senderAccess.allowed) {
+      throw new SynologyIngressPermanentError(
+        "synology-auth",
+        `Synology Chat user ${payload.user_id} is no longer authorized.`,
+      );
+    }
+    return auth;
+  };
+  const channelIngress = await resolveChannelIngress();
+  let body = sanitizeInput(payload.text);
+  if (payload.trigger_word && body.startsWith(payload.trigger_word)) {
+    body = body.slice(payload.trigger_word.length).trim();
+  }
+  if (!body) {
+    return;
+  }
+  params.log?.info?.(`Message from ${payload.username} (${payload.user_id}): len=${body.length}`);
+
+  const authorizedWebhookUserId = payload.user_id;
+  const { account, log } = params;
+  const deliveryUserId = await (async () => {
+    if (!account.dangerouslyAllowNameMatching) {
+      return payload.user_id;
+    }
+
+    const resolvedChatApiUserId = await synologyClient.resolveLegacyWebhookNameToChatUserId({
+      incomingUrl: account.incomingUrl,
+      mutableWebhookUsername: payload.username,
+      allowInsecureSsl: account.allowInsecureSsl,
+      log,
+    });
+    if (resolvedChatApiUserId !== undefined) {
+      return String(resolvedChatApiUserId);
+    }
+    log?.warn(
+      `Could not resolve Chat API user_id for "${payload.username}" — falling back to webhook user_id ${payload.user_id}. Reply delivery may fail.`,
+    );
+    return payload.user_id;
+  })();
+  await params.deliver(
+    {
+      body,
+      resolveChannelIngress,
+      messageId: payload.post_id,
+      from: authorizedWebhookUserId,
+      senderName: payload.username,
+      chatType: "direct",
+      commandAuthorized: channelIngress.senderAccess.allowed,
+      chatUserId: deliveryUserId,
+    },
+    params.lifecycle,
+  );
+}
+
 export function createWebhookHandler(deps: WebhookHandlerDeps) {
-  const { account, deliver, log } = deps;
-  const rateLimiter = getRateLimiter(account);
+  const { account, log } = deps;
+  let rateLimiterEntry = rateLimiters.get(account.accountId);
+  if (!rateLimiterEntry || rateLimiterEntry.limit !== account.rateLimitPerMinute) {
+    rateLimiterEntry?.limiter.clear();
+    rateLimiterEntry = {
+      limit: account.rateLimitPerMinute,
+      limiter: createFixedWindowRateLimiter({
+        windowMs: 60_000,
+        maxRequests: Math.max(1, Math.floor(account.rateLimitPerMinute)),
+        maxTrackedKeys: 5_000,
+      }),
+    };
+    rateLimiters.set(account.accountId, rateLimiterEntry);
+  }
+  const rateLimiter = rateLimiterEntry.limiter;
+  const limit = Math.min(account.rateLimitPerMinute, PREAUTH_MAX_REQUESTS_PER_MINUTE);
+  let invalidTokenLimiterEntry = invalidTokenRateLimiters.get(account.accountId);
+  if (!invalidTokenLimiterEntry || invalidTokenLimiterEntry.limit !== limit) {
+    invalidTokenLimiterEntry?.clear();
+    invalidTokenLimiterEntry = new InvalidTokenRateLimiter(limit);
+    invalidTokenRateLimiters.set(account.accountId, invalidTokenLimiterEntry);
+  }
+  const invalidTokenRateLimiter = invalidTokenLimiterEntry;
 
   return async (req: IncomingMessage, res: ServerResponse) => {
-    // Only accept POST
     if (req.method !== "POST") {
       respondJson(res, 405, { error: "Method not allowed" });
       return;
     }
-
-    // Parse body
-    const bodyResult = await readBody(req);
-    if (!bodyResult.ok) {
-      log?.error("Failed to read request body", bodyResult.error);
-      respondJson(res, bodyResult.statusCode, { error: bodyResult.error });
+    const requestLifecycle = beginWebhookRequestPipelineOrReject({
+      req,
+      res,
+      inFlightLimiter: webhookInFlightLimiter,
+      // Bound pre-auth body reads per account; invalid-token limits own client identity.
+      inFlightKey: account.accountId,
+    });
+    if (!requestLifecycle.ok) {
       return;
     }
 
-    // Parse payload
-    let payload: SynologyWebhookPayload | null = null;
+    let rawEvent: SynologyWebhookRawEvent;
     try {
-      payload = parsePayload(req, bodyResult.body);
-    } catch (err) {
-      log?.warn("Failed to parse webhook payload", err);
-      respondJson(res, 400, { error: "Invalid request body" });
-      return;
-    }
-    if (!payload) {
-      respondJson(res, 400, { error: "Missing required fields (token, user_id, text)" });
-      return;
-    }
-
-    // Token validation
-    if (!validateToken(payload.token, account.token)) {
-      log?.warn(`Invalid token from ${req.socket?.remoteAddress}`);
-      respondJson(res, 401, { error: "Invalid token" });
-      return;
-    }
-
-    // DM policy authorization
-    const auth = authorizeUserForDm(payload.user_id, account.dmPolicy, account.allowedUserIds);
-    if (!auth.allowed) {
-      if (auth.reason === "disabled") {
-        respondJson(res, 403, { error: "DMs are disabled" });
-        return;
-      }
-      if (auth.reason === "allowlist-empty") {
-        log?.warn("Synology Chat allowlist is empty while dmPolicy=allowlist; rejecting message");
-        respondJson(res, 403, {
-          error: "Allowlist is empty. Configure allowedUserIds or use dmPolicy=open.",
+      const bodyTimeoutMs = deps.bodyTimeoutMs;
+      let body: string;
+      try {
+        body = await readRequestBodyWithLimit(req, {
+          maxBytes: PREAUTH_MAX_BODY_BYTES,
+          timeoutMs: bodyTimeoutMs === undefined ? PREAUTH_BODY_TIMEOUT_MS : bodyTimeoutMs,
+          // Defer destruction so the rejection owner can flush its response before closing.
+          destroyOnLimit: false,
         });
+      } catch (err) {
+        const limited = isRequestBodyLimitError(err);
+        const error = limited ? requestBodyErrorToText(err.code) : "Invalid request body";
+        log?.error("Failed to read request body", error);
+        if (limited) {
+          await sendHttpRequestRejection(
+            req,
+            res,
+            err.statusCode,
+            JSON.stringify({ error }),
+            "application/json",
+          );
+          return;
+        }
+        respondJson(res, 400, { error });
         return;
       }
-      log?.warn(`Unauthorized user: ${payload.user_id}`);
-      respondJson(res, 403, { error: "User not authorized" });
-      return;
-    }
 
-    // Rate limit
-    if (!rateLimiter.check(payload.user_id)) {
-      log?.warn(`Rate limit exceeded for user: ${payload.user_id}`);
-      respondJson(res, 429, { error: "Rate limit exceeded" });
-      return;
-    }
+      let parsedRawEvent: SynologyWebhookRawEvent;
+      let parsedToken: string | undefined;
+      try {
+        // Token precedence is body, query, then headers.
+        const contentType = normalizeLowercaseStringOrEmpty(req.headers["content-type"]);
 
-    // Sanitize input
-    let cleanText = sanitizeInput(payload.text);
+        let bodyFields: Record<string, unknown>;
+        if (contentType.includes("application/json")) {
+          bodyFields = parseJsonBody(body);
+        } else if (contentType.includes("application/x-www-form-urlencoded")) {
+          bodyFields = querystring.parse(body);
+        } else {
+          // Fallback for clients with missing/incorrect content-type.
+          // Try JSON first, then form-urlencoded.
+          try {
+            bodyFields = parseJsonBody(body);
+          } catch {
+            bodyFields = querystring.parse(body);
+          }
+        }
 
-    // Strip trigger word
-    if (payload.trigger_word && cleanText.startsWith(payload.trigger_word)) {
-      cleanText = cleanText.slice(payload.trigger_word.length).trim();
-    }
+        let queryFields: Record<string, unknown>;
+        try {
+          const url = new URL(req.url ?? "", "http://localhost");
+          queryFields = {};
+          for (const [key, value] of url.searchParams.entries()) {
+            queryFields[key] = value;
+          }
+        } catch {
+          queryFields = {};
+        }
+        const headerToken = extractTokenFromHeaders(req);
 
-    if (!cleanText) {
-      respondNoContent(res);
-      return;
-    }
-
-    const preview = cleanText.length > 100 ? `${cleanText.slice(0, 100)}...` : cleanText;
-    log?.info(`Message from ${payload.username} (${payload.user_id}): ${preview}`);
-
-    // ACK immediately so Synology Chat won't remain in "Processing..."
-    respondNoContent(res);
-
-    // Default to webhook user_id; may be replaced with Chat API user_id below.
-    let replyUserId = payload.user_id;
-
-    // Deliver to agent asynchronously (with 120s timeout to match nginx proxy_read_timeout)
-    try {
-      // Resolve the Chat-internal user_id for sending replies.
-      // Synology Chat outgoing webhooks use a per-integration user_id that may
-      // differ from the global Chat API user_id required by method=chatbot.
-      // We resolve via the user_list API, matching by nickname/username.
-      const chatUserId = await resolveChatUserId(
-        account.incomingUrl,
-        payload.username,
-        account.allowInsecureSsl,
-        log,
-      );
-      if (chatUserId !== undefined) {
-        replyUserId = String(chatUserId);
-      } else {
-        log?.warn(
-          `Could not resolve Chat API user_id for "${payload.username}" — falling back to webhook user_id ${payload.user_id}. Reply delivery may fail.`,
-        );
+        parsedRawEvent = { bodyFields, queryFields };
+        parsedToken =
+          pickAlias(bodyFields, ["token"]) ?? pickAlias(queryFields, ["token"]) ?? headerToken;
+      } catch (err) {
+        log?.warn("Failed to parse webhook payload", err);
+        respondJson(res, 400, { error: "Invalid request body" });
+        return;
+      }
+      const payload = parsePayload(parsedRawEvent, parsedToken);
+      if (!payload) {
+        respondJson(res, 400, { error: "Missing required fields (token, user_id, text)" });
+        return;
+      }
+      const { trustedProxies, allowRealIpFallback } = deps;
+      const invalidTokenRateLimitKey =
+        resolveRequestClientIp(req, trustedProxies, allowRealIpFallback === true) ??
+        req.socket?.remoteAddress ??
+        "unknown";
+      // Once a source has exhausted its invalid-token budget, reject all requests in the window.
+      if (invalidTokenRateLimiter.isLocked(invalidTokenRateLimitKey)) {
+        log?.warn(`Rate limit exceeded for remote IP: ${invalidTokenRateLimitKey}`);
+        respondJson(res, 429, { error: "Rate limit exceeded" });
+        return;
       }
 
-      const sessionKey = `synology-chat-${payload.user_id}`;
-      const deliverPromise = deliver({
-        body: cleanText,
-        from: payload.user_id,
-        senderName: payload.username,
-        provider: "synology-chat",
-        chatType: "direct",
-        sessionKey,
+      if (!validateToken(payload.token, account.token)) {
+        if (invalidTokenRateLimiter.recordFailure(invalidTokenRateLimitKey)) {
+          log?.warn(`Rate limit exceeded for remote IP: ${invalidTokenRateLimitKey}`);
+          respondJson(res, 429, { error: "Rate limit exceeded" });
+          return;
+        }
+        log?.warn(`Invalid token from ${req.socket?.remoteAddress}`);
+        respondJson(res, 401, { error: "Invalid token" });
+        return;
+      }
+
+      const auth = await authorizeUserForDmWithIngress({
         accountId: account.accountId,
-        commandAuthorized: auth.allowed,
-        chatUserId: replyUserId,
+        userId: payload.user_id,
+        dmPolicy: account.dmPolicy,
+        allowedUserIds: account.allowedUserIds,
       });
-
-      const timeoutPromise = new Promise<null>((_, reject) =>
-        setTimeout(() => reject(new Error("Agent response timeout (120s)")), 120_000),
-      );
-
-      const reply = await Promise.race([deliverPromise, timeoutPromise]);
-
-      // Send reply back to Synology Chat using the resolved Chat user_id
-      if (reply) {
-        await sendMessage(account.incomingUrl, reply, replyUserId, account.allowInsecureSsl);
-        const replyPreview = reply.length > 100 ? `${reply.slice(0, 100)}...` : reply;
-        log?.info(`Reply sent to ${payload.username} (${replyUserId}): ${replyPreview}`);
+      if (!auth.senderAccess.allowed) {
+        if (auth.senderAccess.reasonCode === "dm_policy_disabled") {
+          respondJson(res, 403, { error: "DMs are disabled" });
+          return;
+        }
+        if (account.dmPolicy === "allowlist" && account.allowedUserIds.length === 0) {
+          log?.warn("Synology Chat allowlist is empty while dmPolicy=allowlist; rejecting message");
+          respondJson(res, 403, {
+            error:
+              'Allowlist is empty. Configure allowedUserIds or use dmPolicy=open with allowedUserIds=["*"].',
+          });
+          return;
+        }
+        log?.warn(`Unauthorized user: ${payload.user_id}`);
+        respondJson(res, 403, { error: "User not authorized" });
+        return;
       }
-    } catch (err) {
-      const errMsg = err instanceof Error ? `${err.message}\n${err.stack}` : String(err);
-      log?.error(`Failed to process message from ${payload.username}: ${errMsg}`);
-      await sendMessage(
-        account.incomingUrl,
-        "Sorry, an error occurred while processing your message.",
-        replyUserId,
-        account.allowInsecureSsl,
-      );
+
+      if (rateLimiter.isRateLimited(payload.user_id)) {
+        // Keep a separate post-auth budget so authenticated users are still throttled per sender.
+        log?.warn(`Rate limit exceeded for user: ${payload.user_id}`);
+        respondJson(res, 429, { error: "Rate limit exceeded" });
+        return;
+      }
+      rawEvent = parsedRawEvent;
+    } finally {
+      // Only bound the pre-auth request pipeline; async reply delivery is outside webhook ingress.
+      requestLifecycle.release();
     }
+
+    let admitted: Awaited<ReturnType<SynologyIngressMonitor["receive"]>>;
+    try {
+      admitted = await deps.receive(rawEvent);
+    } catch (error) {
+      log?.error?.("Failed to durably admit Synology Chat webhook", error);
+      respondJson(res, 503, { error: "Webhook admission failed" });
+      return;
+    }
+    if (admitted.kind === "invalid") {
+      respondJson(res, 400, { error: admitted.message });
+      return;
+    }
+    // Only a durably admitted event is acknowledged here; mark the ack so
+    // proxies can distinguish it from other responses.
+    res.setHeader(SYNOLOGY_WEBHOOK_ACCEPTED_HEADER, SYNOLOGY_WEBHOOK_ACCEPTED_VALUE);
+    res.writeHead(204);
+    res.end();
   };
 }

@@ -1,6 +1,8 @@
+import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
 import { describe, expect, it } from "vitest";
-import type { OpenClawConfig } from "../config/config.js";
-import { resolveEntriesWithActiveFallback, resolveModelEntries } from "./resolve.js";
+import type { OpenClawConfig } from "../config/types.js";
+import type { MediaUnderstandingModelConfig } from "../config/types.tools.js";
+import { resolveMediaRuntimeTimeoutMs, resolveModelEntries, resolveTimeoutMs } from "./resolve.js";
 import type { MediaUnderstandingCapability } from "./types.js";
 
 const providerRegistry = new Map<string, { capabilities: MediaUnderstandingCapability[] }>([
@@ -8,150 +10,115 @@ const providerRegistry = new Map<string, { capabilities: MediaUnderstandingCapab
   ["groq", { capabilities: ["audio"] }],
 ]);
 
-describe("resolveModelEntries", () => {
-  it("uses provider capabilities for shared entries without explicit caps", () => {
-    const cfg: OpenClawConfig = {
-      tools: {
-        media: {
-          models: [{ provider: "openai", model: "gpt-5.2" }],
-        },
-      },
-    };
+function resolve(
+  models: MediaUnderstandingModelConfig[],
+  capability: MediaUnderstandingCapability,
+  preferredModel?: string,
+) {
+  const cfg: OpenClawConfig = { tools: { media: { models } } };
+  return resolveModelEntries({ cfg, capability, config: { preferredModel }, providerRegistry });
+}
 
-    const imageEntries = resolveModelEntries({
-      cfg,
-      capability: "image",
-      providerRegistry,
-    });
-    expect(imageEntries).toHaveLength(1);
-
-    const audioEntries = resolveModelEntries({
-      cfg,
-      capability: "audio",
-      providerRegistry,
-    });
-    expect(audioEntries).toHaveLength(0);
+describe("media timeout resolution", () => {
+  it("caps configured media timeout seconds to timer-safe values", () => {
+    expect(resolveTimeoutMs(Number.MAX_VALUE, 60)).toBe(MAX_TIMER_TIMEOUT_MS);
+    expect(resolveTimeoutMs(undefined, Number.MAX_VALUE)).toBe(MAX_TIMER_TIMEOUT_MS);
   });
 
-  it("keeps per-capability entries even without explicit caps", () => {
-    const cfg: OpenClawConfig = {
-      tools: {
-        media: {
-          image: {
-            models: [{ provider: "openai", model: "gpt-5.2" }],
-          },
-        },
-      },
-    };
-
-    const imageEntries = resolveModelEntries({
-      cfg,
-      capability: "image",
-      config: cfg.tools?.media?.image,
-      providerRegistry,
-    });
-    expect(imageEntries).toHaveLength(1);
-  });
-
-  it("skips shared CLI entries without capabilities", () => {
-    const cfg: OpenClawConfig = {
-      tools: {
-        media: {
-          models: [{ type: "cli", command: "gemini", args: ["--file", "{{MediaPath}}"] }],
-        },
-      },
-    };
-
-    const entries = resolveModelEntries({
-      cfg,
-      capability: "image",
-      providerRegistry,
-    });
-    expect(entries).toHaveLength(0);
+  it("caps explicit runtime timeout milliseconds to timer-safe values", () => {
+    expect(resolveMediaRuntimeTimeoutMs(Number.MAX_SAFE_INTEGER)).toBe(MAX_TIMER_TIMEOUT_MS);
+    expect(resolveMediaRuntimeTimeoutMs(undefined)).toBe(30_000);
   });
 });
 
-describe("resolveEntriesWithActiveFallback", () => {
-  type ResolveWithFallbackInput = Parameters<typeof resolveEntriesWithActiveFallback>[0];
-  const defaultActiveModel = { provider: "groq", model: "whisper-large-v3" } as const;
+describe("resolveModelEntries", () => {
+  it.each(["audio", "video"] as const)(
+    "pins an explicit %s model, reusing only its exact configured descriptor",
+    (capability) => {
+      const other = { provider: "google", model: "configured", capabilities: [capability] };
+      const exact = { ...other, provider: "openai", model: "whisper-1", baseUrl: "https://a.test" };
+      const pinned = (models: MediaUnderstandingModelConfig[]) =>
+        resolveModelEntries({
+          cfg: { tools: { media: { models } } },
+          capability,
+          providerRegistry,
+          modelOverride: { provider: "openai", model: "whisper-1" },
+        });
+      const requested = [{ entry: { provider: "openai", model: "whisper-1" } }];
+      expect(pinned([])).toEqual(requested);
+      expect(pinned([other])).toEqual(requested);
+      expect(pinned([other, exact])).toEqual([
+        { entry: exact, configuredModelIndex: 1, secretOwnerId: "media-model:shared:1" },
+      ]);
+    },
+  );
 
-  function resolveWithActiveFallback(params: {
-    cfg: ResolveWithFallbackInput["cfg"];
-    capability: ResolveWithFallbackInput["capability"];
-    config: ResolveWithFallbackInput["config"];
-  }) {
-    return resolveEntriesWithActiveFallback({
-      cfg: params.cfg,
-      capability: params.capability,
-      config: params.config,
-      providerRegistry,
-      activeModel: defaultActiveModel,
-    });
-  }
-
-  function expectResolvedProviders(params: {
-    cfg: OpenClawConfig;
-    capability: ResolveWithFallbackInput["capability"];
-    config: ResolveWithFallbackInput["config"];
-    providers: string[];
-  }) {
-    const entries = resolveWithActiveFallback({
-      cfg: params.cfg,
-      capability: params.capability,
-      config: params.config,
-    });
-    expect(entries).toHaveLength(params.providers.length);
-    expect(entries.map((entry) => entry.provider)).toEqual(params.providers);
-  }
-
-  it("uses active model when enabled and no models are configured", () => {
-    const cfg: OpenClawConfig = {
-      tools: {
-        media: {
-          audio: { enabled: true },
-        },
-      },
-    };
-
-    expectResolvedProviders({
-      cfg,
-      capability: "audio",
-      config: cfg.tools?.media?.audio,
-      providers: ["groq"],
-    });
+  it("uses the implicit audio default's endpoint only for that pin", () => {
+    const implicit = { provider: "groq", baseUrl: "https://proxy.test" };
+    const exact = { ...implicit, model: "default", baseUrl: "https://explicit.test" };
+    const endpoint = (model: string, models: MediaUnderstandingModelConfig[] = [implicit]) =>
+      resolveModelEntries({
+        cfg: { tools: { media: { models } } },
+        capability: "audio",
+        providerRegistry,
+        modelOverride: { provider: "groq", model },
+        defaultModel: "default",
+      })[0]?.entry.baseUrl;
+    expect(endpoint("default")).toBe(implicit.baseUrl);
+    expect(endpoint("different")).toBeUndefined();
+    expect(endpoint("default", [implicit, exact])).toBe(exact.baseUrl);
   });
 
-  it("ignores active model when configured entries exist", () => {
-    const cfg: OpenClawConfig = {
-      tools: {
-        media: {
-          audio: { enabled: true, models: [{ provider: "openai", model: "whisper-1" }] },
-        },
+  it("uses provider capabilities for shared entries without explicit caps", () => {
+    const models = [{ provider: "openai", model: "gpt-5.4" }];
+    const imageEntries = resolve(models, "image");
+    expect(imageEntries).toMatchObject([
+      {
+        entry: { provider: "openai", model: "gpt-5.4" },
+        secretOwnerId: "media-model:shared:0",
       },
-    };
+    ]);
 
-    expectResolvedProviders({
-      cfg,
-      capability: "audio",
-      config: cfg.tools?.media?.audio,
-      providers: ["openai"],
-    });
+    expect(resolve(models, "audio")).toHaveLength(0);
   });
 
-  it("skips active model when provider lacks capability", () => {
-    const cfg: OpenClawConfig = {
-      tools: {
-        media: {
-          video: { enabled: true },
-        },
-      },
-    };
+  it("orders capability-tagged shared entries by the per-capability preference", () => {
+    const imageEntries = resolve(
+      [
+        { type: "cli", command: "unused-media-fixture" },
+        { provider: "openai", model: "gpt-5.4-mini", capabilities: ["image"] },
+        { provider: "openai", model: "gpt-5.4", capabilities: ["image"] },
+      ],
+      "image",
+      "openai/gpt-5.4",
+    );
+    expect(imageEntries).toMatchObject([
+      { entry: { model: "gpt-5.4" }, secretOwnerId: "media-model:shared:2" },
+      { entry: { model: "gpt-5.4-mini" }, secretOwnerId: "media-model:shared:1" },
+    ]);
+  });
 
-    const entries = resolveWithActiveFallback({
-      cfg,
-      capability: "video",
-      config: cfg.tools?.media?.video,
-    });
-    expect(entries).toHaveLength(0);
+  it("ranks an exact provider-qualified preference above a matching bare model id", () => {
+    const entries = resolve(
+      [
+        { provider: "openrouter", model: "openai/gpt-5.4", capabilities: ["image"] },
+        { provider: "openai", model: "gpt-5.4", capabilities: ["image"] },
+      ],
+      "image",
+      "openai/gpt-5.4",
+    );
+    expect(entries[0]?.entry).toMatchObject({ provider: "openai", model: "gpt-5.4" });
+  });
+
+  it("prefers a provider-default entry without requiring a model id", () => {
+    const entries = resolve(
+      [
+        { provider: "groq", model: "whisper-large-v3", capabilities: ["audio"] },
+        { provider: "openai", capabilities: ["audio"] },
+      ],
+      "audio",
+      "provider:openai",
+    );
+    expect(entries[0]?.entry.provider).toBe("openai");
   });
 });

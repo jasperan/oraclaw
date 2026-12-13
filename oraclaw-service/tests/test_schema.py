@@ -13,19 +13,19 @@ from oraclaw_service.db.schema import (
 
 def test_schema_version():
     """Schema version follows semver."""
-    assert SCHEMA_VERSION == "0.1.0"
+    assert SCHEMA_VERSION == "0.2.0"
     parts = SCHEMA_VERSION.split(".")
     assert len(parts) == 3
     assert all(p.isdigit() for p in parts)
 
 
 def test_all_tables_count():
-    """All 8 tables are defined."""
-    assert len(ALL_TABLES) == 8
+    """All 9 tables are defined."""
+    assert len(ALL_TABLES) == 9
     expected = {
         "ORACLAW_META", "ORACLAW_FILES", "ORACLAW_CHUNKS",
         "ORACLAW_MEMORIES", "ORACLAW_EMBEDDING_CACHE",
-        "ORACLAW_SESSIONS", "ORACLAW_TRANSCRIPTS", "ORACLAW_CONFIG",
+        "ORACLAW_SESSIONS", "ORACLAW_TRANSCRIPTS", "ORACLAW_CONFIG", "ORACLAW_OBJECTS",
     }
     assert set(ALL_TABLES) == expected
 

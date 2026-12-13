@@ -1,149 +1,72 @@
 import { describe, expect, it } from "vitest";
-import {
-  isHeartbeatOnlyResponse,
-  pickLastDeliverablePayload,
-  pickLastNonEmptyTextFromPayloads,
-  pickSummaryFromPayloads,
-} from "./helpers.js";
+import { withAgentTerminalPayloadSnapshot } from "../../agents/agent-terminal-snapshot.js";
+import { captureAgentTerminalSnapshot } from "../../agents/embedded-agent-runner/run/attempt-terminal-snapshot.js";
+import { setReplyPayloadMetadata } from "../../auto-reply/reply-payload.js";
+import { resolveCronPayloadOutcome } from "./helpers.js";
 
-describe("pickSummaryFromPayloads", () => {
-  it("picks real text over error payload", () => {
-    const payloads = [
-      { text: "Here is your summary" },
-      { text: "Tool error: rate limited", isError: true },
-    ];
-    expect(pickSummaryFromPayloads(payloads)).toBe("Here is your summary");
+describe("cron delivery outcomes", () => {
+  it.each(["exec", "node_exec", "gateway_exec", "sandbox_exec"])(
+    "uses a recovered final answer instead of a stale %s warning",
+    (toolName) => {
+      const warning = setReplyPayloadMetadata(
+        { text: "Tool failed", isError: true },
+        { toolErrorWarning: { toolName } },
+      );
+      const recovered = resolveCronPayloadOutcome({
+        payloads: [warning],
+        finalAssistantVisibleText: "Recovered scheduled result",
+      });
+      expect(recovered.deliveryPayloads).toEqual([{ text: "Recovered scheduled result" }]);
+      expect(recovered.hasFatalErrorPayload).toBe(false);
+      expect(resolveCronPayloadOutcome({ payloads: [warning] }).hasFatalErrorPayload).toBe(true);
+      expect(
+        resolveCronPayloadOutcome({
+          payloads: [warning],
+          finalAssistantVisibleText: "Earlier partial result",
+          failureSignal: { fatalForCron: true, message: "Execution denied" },
+        }).hasFatalErrorPayload,
+      ).toBe(true);
+    },
+  );
+
+  it.each(["NO_REPLY", "no_r", "NO_R"])("keeps prepared literal %s visible", (text) => {
+    const payloads = [{ text }, { text: "Scheduled result" }];
+    const outcome = resolveCronPayloadOutcome({ payloads });
+    expect(outcome.deliveryDisposition).toEqual({ kind: "visible" });
+    expect(outcome.deliveryPayloads).toEqual(payloads);
+    expect(resolveCronPayloadOutcome({ payloads: [{ text }] }).deliveryDisposition).toEqual({
+      kind: "visible",
+    });
   });
 
-  it("falls back to error payload when no real text exists", () => {
-    const payloads = [{ text: "Tool error: rate limited", isError: true }];
-    expect(pickSummaryFromPayloads(payloads)).toBe("Tool error: rate limited");
-  });
+  it("keeps media visible even when its text is a silent acknowledgement", () => {
+    const payload = { text: "NO_REPLY", mediaUrl: "https://example.com/update.png" };
+    const outcome = resolveCronPayloadOutcome({ payloads: [payload] });
 
-  it("returns undefined for empty payloads", () => {
-    expect(pickSummaryFromPayloads([])).toBeUndefined();
-  });
-
-  it("treats isError: undefined as non-error", () => {
-    const payloads = [
-      { text: "normal text", isError: undefined },
-      { text: "error text", isError: true },
-    ];
-    expect(pickSummaryFromPayloads(payloads)).toBe("normal text");
-  });
-});
-
-describe("pickLastNonEmptyTextFromPayloads", () => {
-  it("picks real text over error payload", () => {
-    const payloads = [{ text: "Real output" }, { text: "Service error", isError: true }];
-    expect(pickLastNonEmptyTextFromPayloads(payloads)).toBe("Real output");
-  });
-
-  it("falls back to error payload when no real text exists", () => {
-    const payloads = [{ text: "Service error", isError: true }];
-    expect(pickLastNonEmptyTextFromPayloads(payloads)).toBe("Service error");
-  });
-
-  it("returns undefined for empty payloads", () => {
-    expect(pickLastNonEmptyTextFromPayloads([])).toBeUndefined();
-  });
-
-  it("treats isError: undefined as non-error", () => {
-    const payloads = [
-      { text: "good", isError: undefined },
-      { text: "bad", isError: true },
-    ];
-    expect(pickLastNonEmptyTextFromPayloads(payloads)).toBe("good");
+    expect(outcome.deliveryDisposition).toEqual({ kind: "visible" });
+    expect(outcome.deliveryPayloads).toEqual([payload]);
   });
 });
 
-describe("pickLastDeliverablePayload", () => {
-  it("picks real payload over error payload", () => {
-    const real = { text: "Delivered content" };
-    const error = { text: "Error warning", isError: true as const };
-    expect(pickLastDeliverablePayload([real, error])).toBe(real);
-  });
-
-  it("falls back to error payload when no real payload exists", () => {
-    const error = { text: "Error warning", isError: true as const };
-    expect(pickLastDeliverablePayload([error])).toBe(error);
-  });
-
-  it("returns undefined for empty payloads", () => {
-    expect(pickLastDeliverablePayload([])).toBeUndefined();
-  });
-
-  it("picks media payload over error text payload", () => {
-    const media = { mediaUrl: "https://example.com/img.png" };
-    const error = { text: "Error warning", isError: true as const };
-    expect(pickLastDeliverablePayload([media, error])).toBe(media);
-  });
-
-  it("treats isError: undefined as non-error", () => {
-    const normal = { text: "ok", isError: undefined };
-    const error = { text: "bad", isError: true as const };
-    expect(pickLastDeliverablePayload([normal, error])).toBe(normal);
-  });
-});
-
-describe("isHeartbeatOnlyResponse", () => {
-  const ACK_MAX = 300;
-
-  it("returns true for empty payloads", () => {
-    expect(isHeartbeatOnlyResponse([], ACK_MAX)).toBe(true);
-  });
-
-  it("returns true for a single HEARTBEAT_OK payload", () => {
-    expect(isHeartbeatOnlyResponse([{ text: "HEARTBEAT_OK" }], ACK_MAX)).toBe(true);
-  });
-
-  it("returns false for a single non-heartbeat payload", () => {
-    expect(isHeartbeatOnlyResponse([{ text: "Something important happened" }], ACK_MAX)).toBe(
-      false,
+describe("selected native failure payload", () => {
+  it("never lends a prior payload observation to an unowned replacement or recovered answer", () => {
+    const snapshot = captureAgentTerminalSnapshot({
+      terminalMessage: undefined,
+      reachedPromptBoundary: true,
+      success: false,
+      hasHookError: true,
+    });
+    const owned = withAgentTerminalPayloadSnapshot(
+      { text: "Native incomplete turn", isError: true },
+      snapshot,
     );
-  });
-
-  it("returns true when multiple payloads include narration followed by HEARTBEAT_OK", () => {
-    // Agent narrates its work then signals nothing needs attention.
+    expect(resolveCronPayloadOutcome({ payloads: [owned] }).agentTerminal).toBe(snapshot);
     expect(
-      isHeartbeatOnlyResponse(
-        [
-          { text: "It's 12:49 AM — quiet hours. Let me run the checks quickly." },
-          { text: "Emails: Just 2 calendar invites. Not urgent." },
-          { text: "HEARTBEAT_OK" },
-        ],
-        ACK_MAX,
-      ),
-    ).toBe(true);
-  });
-
-  it("returns false when media is present even with HEARTBEAT_OK text", () => {
+      resolveCronPayloadOutcome({ payloads: [owned, { text: "Replacement error", isError: true }] })
+        .agentTerminal,
+    ).toBeUndefined();
     expect(
-      isHeartbeatOnlyResponse(
-        [{ text: "HEARTBEAT_OK", mediaUrl: "https://example.com/img.png" }],
-        ACK_MAX,
-      ),
-    ).toBe(false);
-  });
-
-  it("returns false when media is in a different payload than HEARTBEAT_OK", () => {
-    expect(
-      isHeartbeatOnlyResponse(
-        [
-          { text: "HEARTBEAT_OK" },
-          { text: "Here's an image", mediaUrl: "https://example.com/img.png" },
-        ],
-        ACK_MAX,
-      ),
-    ).toBe(false);
-  });
-
-  it("returns false when no payload contains HEARTBEAT_OK", () => {
-    expect(
-      isHeartbeatOnlyResponse(
-        [{ text: "Checked emails — found 3 urgent messages from your manager." }],
-        ACK_MAX,
-      ),
-    ).toBe(false);
+      resolveCronPayloadOutcome({ payloads: [owned, { text: "Recovered answer" }] }).agentTerminal,
+    ).toBeUndefined();
   });
 });

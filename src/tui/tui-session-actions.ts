@@ -1,70 +1,147 @@
-import type { TUI } from "@mariozechner/pi-tui";
-import type { SessionsPatchResult } from "../gateway/protocol/index.js";
+import type { TUI } from "@earendil-works/pi-tui";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalString, type FastMode } from "@openclaw/normalization-core/string-coerce";
+import type { SessionsPatchResult } from "../../packages/gateway-protocol/src/index.js";
+import type { ChatInputReceipts } from "../../packages/gateway-protocol/src/schema/logs-chat.js";
+import { resolveSessionInfoModelSelection } from "../agents/model-selection-display.js";
+import type { SessionEntry } from "../config/sessions/types.js";
+import { isAbortError } from "../infra/abort-signal.js";
+import type { AgentHistoryActivity } from "../infra/agent-activity-events.js";
 import {
   normalizeAgentId,
   normalizeMainKey,
   parseAgentSessionKey,
 } from "../routing/session-key.js";
+import { readPrivateCommandDisplay } from "../shared/private-command-display.js";
+import { createTuiRefreshCoalescer } from "./coalesced-refresh.js";
 import type { ChatLog } from "./components/chat-log.js";
-import type { GatewayAgentsList, GatewayChatClient } from "./gateway-chat.js";
-import { asString, extractTextFromMessage, isCommandMessage } from "./tui-formatters.js";
-import type { SessionInfo, TuiOptions, TuiStateAccess } from "./tui-types.js";
+import type { TuiAgentsList, TuiBackend, TuiSessionMutationResult } from "./tui-backend.js";
+import {
+  formatPrimitiveString,
+  extractTextFromMessage,
+  formatTuiErrorMessage,
+  isCommandMarkedMessage,
+} from "./tui-formatters.js";
+import { extractTuiImageSources } from "./tui-images.js";
+import {
+  captureTuiSessionIncarnation,
+  captureTuiSessionSelection,
+  matchesTuiSessionMetadata,
+  matchesTuiSessionSelection,
+  readTuiSessionUserMessage,
+} from "./tui-session-events.js";
+import { readTuiSessionHistory } from "./tui-session-history.js";
+import {
+  copyDefinedSessionInfo,
+  sessionInfoUiEquals,
+  type SessionInfoDefaults,
+  type SessionInfoEntry,
+} from "./tui-session-info.js";
+import { isListedTuiSession } from "./tui-session-list-policy.js";
+import {
+  getTuiSessionProjection,
+  readTuiSessionProjectionScope,
+  reduceTuiSessionProjection,
+} from "./tui-session-projection.js";
+import { describeTuiStop, sendTuiStop, TUI_TURN_ONLY_STOP } from "./tui-session-stop.js";
+import * as submit from "./tui-submit-state.js";
+import { includeTuiHistoryMessage, renderTuiHistoryToolResult } from "./tui-tool-activity.js";
+import type {
+  TuiHistoryLoadResult,
+  TuiOptions,
+  TuiSessionRow,
+  TuiStateAccess,
+} from "./tui-types.js";
 
 type SessionActionContext = {
-  client: GatewayChatClient;
+  client: TuiBackend;
   chatLog: ChatLog;
+  btw: { clear: () => void };
   tui: TUI;
   opts: TuiOptions;
   state: TuiStateAccess;
   agentNames: Map<string, string>;
   initialSessionInput: string;
   initialSessionAgentId: string | null;
-  resolveSessionKey: (raw?: string) => string;
-  updateHeader: () => void;
+  resolveSessionSelection: (raw?: string, agentId?: string) => { key: string; agentId: string };
+  updateHeader: (resolvedAlias?: boolean) => void;
   updateFooter: () => void;
   updateAutocompleteProvider: () => void;
   setActivityStatus: (text: string) => void;
+  invalidateRunOwnership?: () => void;
   clearLocalRunIds?: () => void;
-};
-
-type SessionInfoDefaults = {
-  model?: string | null;
-  modelProvider?: string | null;
-  contextTokens?: number | null;
-};
-
-type SessionInfoEntry = SessionInfo & {
-  modelOverride?: string;
-  providerOverride?: string;
+  rememberSessionKey?: (sessionKey: string) => void | Promise<void>;
+  onSessionSelection?: () => void;
+  flushEditorSubmit?: () => void;
 };
 
 export function createSessionActions(context: SessionActionContext) {
   const {
     client,
     chatLog,
+    btw,
     tui,
     opts,
     state,
     agentNames,
     initialSessionInput,
     initialSessionAgentId,
-    resolveSessionKey,
+    resolveSessionSelection,
     updateHeader,
     updateFooter,
     updateAutocompleteProvider,
     setActivityStatus,
+    invalidateRunOwnership,
     clearLocalRunIds,
+    rememberSessionKey,
+    onSessionSelection,
   } = context;
-  let refreshSessionInfoPromise: Promise<void> = Promise.resolve();
+  let historyLoadGeneration = 0;
   let lastSessionDefaults: SessionInfoDefaults | null = null;
 
-  const applyAgentsResult = (result: GatewayAgentsList) => {
+  const applySessionSelection = (nextSelection: { key: string; agentId: string }) => {
+    if (
+      matchesTuiSessionSelection(state, {
+        sessionKey: nextSelection.key,
+        agentId: nextSelection.agentId,
+      })
+    ) {
+      return false;
+    }
+
+    context.flushEditorSubmit?.();
+    client.cancelPendingRequests?.(captureTuiSessionSelection(state));
+    invalidateRunOwnership?.();
+    reduceTuiSessionProjection(state, {
+      type: "sessionReset",
+      scope: readTuiSessionProjectionScope(state),
+    });
+    state.currentAgentId = nextSelection.agentId;
+    state.currentSessionKey = nextSelection.key;
+    state.activeChatRunId = null;
+    submit.clearPendingSubmit(state);
+    setActivityStatus("idle");
+    state.currentSessionId = null;
+    state.sessionInfo = {};
+    lastSessionDefaults = null;
+    state.historyLoaded = false;
+    chatLog.clearAll();
+    clearLocalRunIds?.();
+    btw.clear();
+    updateHeader();
+    updateFooter();
+    updateAutocompleteProvider();
+    return true;
+  };
+
+  const applyAgentsResult = (result: TuiAgentsList) => {
     state.agentDefaultId = normalizeAgentId(result.defaultId);
     state.sessionMainKey = normalizeMainKey(result.mainKey);
     state.sessionScope = result.scope ?? state.sessionScope;
     state.agents = result.agents.map((agent) => ({
       id: normalizeAgentId(agent.id),
-      name: agent.name?.trim() || undefined,
+      kind: agent.kind,
+      name: normalizeOptionalString(agent.name),
     }));
     agentNames.clear();
     for (const agent of state.agents) {
@@ -81,62 +158,76 @@ export function createSessionActions(context: SessionActionContext) {
         state.currentAgentId =
           state.agents[0]?.id ?? normalizeAgentId(result.defaultId ?? state.currentAgentId);
       }
-      const nextSessionKey = resolveSessionKey(initialSessionInput);
-      if (nextSessionKey !== state.currentSessionKey) {
-        state.currentSessionKey = nextSessionKey;
+      const nextSelection = resolveSessionSelection(initialSessionInput);
+      state.currentAgentId = nextSelection.agentId;
+      if (nextSelection.key !== state.currentSessionKey) {
+        state.currentSessionKey = nextSelection.key;
       }
       state.initialSessionApplied = true;
     } else if (!state.agents.some((agent) => agent.id === state.currentAgentId)) {
-      state.currentAgentId =
+      const nextAgentId =
         state.agents[0]?.id ?? normalizeAgentId(result.defaultId ?? state.currentAgentId);
+      if (nextAgentId !== state.currentAgentId) {
+        applySessionSelection(resolveSessionSelection(undefined, nextAgentId));
+        return;
+      }
     }
     updateHeader();
     updateFooter();
   };
 
-  const refreshAgents = async () => {
+  const refreshAgents = async (ownsRefresh: () => boolean = () => true): Promise<boolean> => {
     try {
       const result = await client.listAgents();
-      applyAgentsResult(result);
-    } catch (err) {
-      chatLog.addSystem(`agents list failed: ${String(err)}`);
+      if (ownsRefresh()) {
+        applyAgentsResult(result);
+      }
+      return true;
+    } catch (error) {
+      const message = formatTuiErrorMessage(error);
+      if (ownsRefresh()) {
+        chatLog.addSystem(`agents list failed: ${message}`);
+      }
+      return false;
     }
   };
 
-  const updateAgentFromSessionKey = (key: string) => {
+  const adoptSessionKey = (key: string | undefined, resolvedAlias = false) => {
+    if (!key || key === state.currentSessionKey) {
+      return false;
+    }
     const parsed = parseAgentSessionKey(key);
-    if (!parsed) {
-      return;
+    if (parsed) {
+      const agentId = normalizeAgentId(parsed.agentId);
+      if (agentId !== state.currentAgentId) {
+        state.currentAgentId = agentId;
+      }
     }
-    const next = normalizeAgentId(parsed.agentId);
-    if (next !== state.currentAgentId) {
-      state.currentAgentId = next;
-    }
+    state.currentSessionKey = key;
+    updateHeader(resolvedAlias);
+    return true;
   };
 
   const resolveModelSelection = (entry?: SessionInfoEntry) => {
-    if (entry?.modelProvider || entry?.model) {
-      return {
-        modelProvider: entry.modelProvider ?? state.sessionInfo.modelProvider,
-        model: entry.model ?? state.sessionInfo.model,
-      };
-    }
-    const overrideModel = entry?.modelOverride?.trim();
-    if (overrideModel) {
-      const overrideProvider = entry?.providerOverride?.trim() || state.sessionInfo.modelProvider;
-      return { modelProvider: overrideProvider, model: overrideModel };
-    }
-    return {
-      modelProvider: state.sessionInfo.modelProvider,
-      model: state.sessionInfo.model,
-    };
+    return resolveSessionInfoModelSelection({
+      currentProvider: state.sessionInfo.modelProvider,
+      currentModel: state.sessionInfo.model,
+      defaultProvider: lastSessionDefaults?.modelProvider,
+      defaultModel: lastSessionDefaults?.model,
+      entryProvider: entry?.modelProvider,
+      entryModel: entry?.model,
+      overrideProvider: entry?.providerOverride,
+      overrideModel: entry?.modelOverride,
+    });
   };
 
   const applySessionInfo = (params: {
     entry?: SessionInfoEntry | null;
     defaults?: SessionInfoDefaults | null;
     force?: boolean;
+    clearMissingUsage?: boolean;
   }) => {
+    const hasEntryUpdate = "entry" in params;
     const entry = params.entry ?? undefined;
     const defaults = params.defaults ?? lastSessionDefaults ?? undefined;
     const previousDefaults = lastSessionDefaults;
@@ -162,144 +253,279 @@ export function createSessionActions(context: SessionActionContext) {
     }
 
     const next = { ...state.sessionInfo };
-    if (entry?.thinkingLevel !== undefined) {
-      next.thinkingLevel = entry.thinkingLevel;
-    }
-    if (entry?.verboseLevel !== undefined) {
-      next.verboseLevel = entry.verboseLevel;
-    }
-    if (entry?.reasoningLevel !== undefined) {
-      next.reasoningLevel = entry.reasoningLevel;
-    }
-    if (entry?.responseUsage !== undefined) {
-      next.responseUsage = entry.responseUsage;
-    }
-    if (entry?.inputTokens !== undefined) {
-      next.inputTokens = entry.inputTokens;
-    }
-    if (entry?.outputTokens !== undefined) {
-      next.outputTokens = entry.outputTokens;
+    copyDefinedSessionInfo(next, entry, [
+      "thinkingLevel",
+      "agentRuntime",
+      "fastMode",
+      "verboseLevel",
+      "traceLevel",
+      "reasoningLevel",
+      "responseUsage",
+      "effectiveResponseUsage",
+      "inputTokens",
+      "outputTokens",
+      "displayName",
+      "updatedAt",
+    ]);
+    if (entry?.thinkingLevels !== undefined || defaults?.thinkingLevels !== undefined) {
+      next.thinkingLevels = entry?.thinkingLevels ?? defaults?.thinkingLevels;
     }
     if (entry?.totalTokens !== undefined) {
       next.totalTokens = entry.totalTokens;
+      next.totalTokensFresh = entry.totalTokensFresh === true;
+    } else if (entry?.totalTokensFresh === true) {
+      next.totalTokens = 0;
+      next.totalTokensFresh = true;
+    }
+    if (params.clearMissingUsage) {
+      if (entry?.inputTokens === undefined) {
+        next.inputTokens = null;
+      }
+      if (entry?.outputTokens === undefined) {
+        next.outputTokens = null;
+      }
+      if (entry?.totalTokens === undefined && entry?.totalTokensFresh !== true) {
+        next.totalTokens = null;
+        next.totalTokensFresh = undefined;
+      }
+    }
+    if (hasEntryUpdate) {
+      next.goal = entry?.goal;
     }
     if (entry?.contextTokens !== undefined || defaults?.contextTokens !== undefined) {
       next.contextTokens =
         entry?.contextTokens ?? defaults?.contextTokens ?? state.sessionInfo.contextTokens;
     }
-    if (entry?.displayName !== undefined) {
-      next.displayName = entry.displayName;
-    }
-    if (entry?.updatedAt !== undefined) {
-      next.updatedAt = entry.updatedAt;
-    }
 
-    const selection = resolveModelSelection(entry);
-    if (selection.modelProvider !== undefined) {
-      next.modelProvider = selection.modelProvider;
-    }
-    if (selection.model !== undefined) {
-      next.model = selection.model;
-    }
+    copyDefinedSessionInfo(next, resolveModelSelection(entry), ["modelProvider", "model"]);
 
+    const previous = state.sessionInfo;
+    const uiChanged = !sessionInfoUiEquals(previous, next);
+    if (!uiChanged && previous.updatedAt === next.updatedAt) {
+      return;
+    }
     state.sessionInfo = next;
-    updateAutocompleteProvider();
-    updateFooter();
-    tui.requestRender();
+    if (uiChanged) {
+      updateAutocompleteProvider();
+      updateFooter();
+      tui.requestRender();
+    }
   };
 
   const runRefreshSessionInfo = async () => {
+    const selection = captureTuiSessionSelection(state);
+    const historyGeneration = historyLoadGeneration;
+    const sessionGeneration = state.sessionGeneration ?? 0;
+    const isCurrentRefresh = () =>
+      historyGeneration === historyLoadGeneration &&
+      sessionGeneration === (state.sessionGeneration ?? 0) &&
+      matchesTuiSessionSelection(state, selection);
     try {
-      const resolveListAgentId = () => {
-        if (state.currentSessionKey === "global" || state.currentSessionKey === "unknown") {
-          return undefined;
-        }
-        const parsed = parseAgentSessionKey(state.currentSessionKey);
-        return parsed?.agentId ? normalizeAgentId(parsed.agentId) : state.currentAgentId;
-      };
-      const listAgentId = resolveListAgentId();
-      const result = await client.listSessions({
-        includeGlobal: false,
-        includeUnknown: false,
-        agentId: listAgentId,
+      const result = await client.describeSession({
+        sessionKey: selection.sessionKey,
+        ...(!parseAgentSessionKey(selection.sessionKey) && selection.sessionKey !== "unknown"
+          ? { agentId: selection.agentId }
+          : {}),
       });
-      const normalizeMatchKey = (key: string) => parseAgentSessionKey(key)?.rest ?? key;
-      const currentMatchKey = normalizeMatchKey(state.currentSessionKey);
-      const entry = result.sessions.find((row) => {
-        // Exact match
-        if (row.key === state.currentSessionKey) {
-          return true;
-        }
-        // Also match canonical keys like "agent:default:main" against "main"
-        return normalizeMatchKey(row.key) === currentMatchKey;
-      });
-      if (entry?.key && entry.key !== state.currentSessionKey) {
-        updateAgentFromSessionKey(entry.key);
-        state.currentSessionKey = entry.key;
-        updateHeader();
+      if (!isCurrentRefresh()) {
+        return;
       }
+      const entry = result.session;
+      if (entry && (!entry.key || !matchesTuiSessionMetadata(state, entry))) {
+        return;
+      }
+      adoptSessionKey(entry?.key);
+      state.currentSessionId = typeof entry?.sessionId === "string" ? entry.sessionId : null;
       applySessionInfo({
         entry,
         defaults: result.defaults,
       });
     } catch (err) {
-      chatLog.addSystem(`sessions list failed: ${String(err)}`);
+      if (!isCurrentRefresh()) {
+        return;
+      }
+      chatLog.addSystem(`session description failed: ${formatTuiErrorMessage(err)}`);
     }
   };
 
-  const refreshSessionInfo = async () => {
-    refreshSessionInfoPromise = refreshSessionInfoPromise.then(
-      runRefreshSessionInfo,
-      runRefreshSessionInfo,
-    );
-    await refreshSessionInfoPromise;
+  const refreshSessionInfoRunner = createTuiRefreshCoalescer(runRefreshSessionInfo);
+  const refreshSessionInfo = () => refreshSessionInfoRunner.run();
+
+  const applySessionEventRow = (row: TuiSessionRow) => {
+    if (!isListedTuiSession(row)) {
+      return false;
+    }
+    adoptSessionKey(row.key);
+    applySessionInfo({ entry: row });
+    return true;
   };
 
-  const applySessionInfoFromPatch = (result?: SessionsPatchResult | null) => {
-    if (!result?.entry) {
+  const applySessionInfoFromPatch = (
+    result?: SessionsPatchResult | TuiSessionMutationResult | null,
+  ) => {
+    if (!result?.entry || !matchesTuiSessionMetadata(state, result)) {
       return;
     }
-    if (result.key && result.key !== state.currentSessionKey) {
-      updateAgentFromSessionKey(result.key);
-      state.currentSessionKey = result.key;
-      updateHeader();
-    }
+    adoptSessionKey(result.key);
     const resolved = result.resolved;
-    const entry =
-      resolved && (resolved.modelProvider || resolved.model)
-        ? {
-            ...result.entry,
-            modelProvider: resolved.modelProvider ?? result.entry.modelProvider,
-            model: resolved.model ?? result.entry.model,
-          }
-        : result.entry;
+    const entry = resolved
+      ? {
+          ...result.entry,
+          modelProvider: resolved.modelProvider ?? result.entry.modelProvider,
+          model: resolved.model ?? result.entry.model,
+          ...(resolved.agentRuntime ? { agentRuntime: resolved.agentRuntime } : {}),
+          ...(resolved.thinkingLevel ? { thinkingLevel: resolved.thinkingLevel } : {}),
+          ...(resolved.thinkingLevels ? { thinkingLevels: resolved.thinkingLevels } : {}),
+        }
+      : result.entry;
     applySessionInfo({ entry, force: true });
   };
 
-  const loadHistory = async () => {
+  const applySessionMutationResult = (
+    result?: TuiSessionMutationResult | null,
+    requestSelection = captureTuiSessionSelection(state),
+  ): boolean => {
+    if (!matchesTuiSessionSelection(state, requestSelection)) {
+      return false;
+    }
+    onSessionSelection?.();
+    if (!result?.entry) {
+      return false;
+    }
+    historyLoadGeneration += 1;
+    state.sessionGeneration = (state.sessionGeneration ?? 0) + 1;
+    reduceTuiSessionProjection(state, {
+      type: "sessionReset",
+      scope: readTuiSessionProjectionScope(state),
+    });
+    adoptSessionKey(result.key);
+    const sessionId = result.entry.sessionId;
+    state.currentSessionId = typeof sessionId === "string" ? sessionId : null;
+    applySessionInfoFromPatch(result);
+    chatLog.clearAll();
+    btw.clear();
+    chatLog.addSystem(`session ${state.currentSessionKey}`);
+    state.historyLoaded = true;
+    void rememberSessionKey?.(state.currentSessionKey);
+    tui.requestRender(true);
+    return true;
+  };
+
+  const dropPendingRun = (runId: string) => {
+    reduceTuiSessionProjection(state, {
+      type: "sendFailed",
+      runId,
+      scope: readTuiSessionProjectionScope(state),
+    });
+    chatLog.dropPendingUser(runId);
+  };
+
+  const loadHistory = async ({
+    preserveBtw = false,
+  }: { preserveBtw?: boolean } = {}): Promise<TuiHistoryLoadResult> => {
+    const incarnation = preserveBtw ? captureTuiSessionIncarnation(state) : undefined;
+    const generation = ++historyLoadGeneration;
+    const sessionGeneration = state.sessionGeneration ?? 0;
+    const selection = captureTuiSessionSelection(state);
+    const isCurrentLoad = () =>
+      generation === historyLoadGeneration &&
+      (state.sessionGeneration ?? 0) === sessionGeneration &&
+      matchesTuiSessionSelection(state, selection);
     try {
-      const history = await client.loadHistory({
-        sessionKey: state.currentSessionKey,
+      const read = await readTuiSessionHistory({
+        client,
+        sessionKey: selection.sessionKey,
+        agentId: selection.agentId,
+        homeSessionKey: resolveSessionSelection(undefined, selection.agentId).key,
         limit: opts.historyLimit ?? 200,
+        pendingRunId: state.pendingSubmit?.runId,
+        isCurrent: isCurrentLoad,
       });
-      const record = history as {
+      if (!read || !isCurrentLoad()) {
+        return { loaded: false };
+      }
+      const record = read.history as {
         messages?: unknown[];
+        inputReceipts?: ChatInputReceipts;
+        activity?: AgentHistoryActivity[];
         sessionId?: string;
+        sessionInfo?: SessionInfoEntry &
+          Partial<Pick<SessionEntry, "abortedLastRun" | "lastRunError" | "status">> & {
+            activeRunIds?: unknown;
+          };
+        defaults?: SessionInfoDefaults;
         thinkingLevel?: string;
+        fastMode?: FastMode;
         verboseLevel?: string;
+        traceLevel?: string;
+        inFlightRun?: { runId?: unknown; text?: unknown };
+        runtimePluginsPrewarm?: { status?: string; error?: string };
       };
-      state.currentSessionId = typeof record.sessionId === "string" ? record.sessionId : null;
-      state.sessionInfo.thinkingLevel = record.thinkingLevel ?? state.sessionInfo.thinkingLevel;
-      state.sessionInfo.verboseLevel = record.verboseLevel ?? state.sessionInfo.verboseLevel;
-      const showTools = (state.sessionInfo.verboseLevel ?? "off") !== "off";
-      chatLog.clearAll();
-      chatLog.addSystem(`session ${state.currentSessionKey}`);
-      for (const entry of record.messages ?? []) {
-        if (!entry || typeof entry !== "object") {
-          continue;
+      const sessionInfo = record.sessionInfo;
+      const historyKey = sessionInfo?.key ?? read.legacyHistoryKey;
+      if (adoptSessionKey(historyKey, Boolean(read.legacyHistoryKey))) {
+        selection.sessionKey = state.currentSessionKey;
+        selection.agentId = state.currentAgentId;
+      }
+      const historySessionInfo =
+        sessionInfo && sessionInfo.thinkingLevel === undefined && record.thinkingLevel !== undefined
+          ? { ...sessionInfo, thinkingLevel: record.thinkingLevel }
+          : sessionInfo;
+      state.currentSessionId =
+        typeof sessionInfo?.sessionId === "string"
+          ? sessionInfo.sessionId
+          : typeof record.sessionId === "string"
+            ? record.sessionId
+            : null;
+      applySessionInfo({
+        entry: historySessionInfo ?? {
+          sessionId: record.sessionId,
+          thinkingLevel: record.thinkingLevel,
+          fastMode: record.fastMode,
+          verboseLevel: record.verboseLevel,
+          traceLevel: record.traceLevel,
+        },
+        defaults: record.defaults,
+        clearMissingUsage: Boolean(historySessionInfo),
+      });
+      if (!sessionInfo) {
+        await refreshSessionInfo();
+        if (!isCurrentLoad()) {
+          return { loaded: false };
         }
-        const message = entry as Record<string, unknown>;
-        if (isCommandMessage(message)) {
+      }
+      for (const receipt of record.inputReceipts ?? []) {
+        if (
+          (receipt.state === "consumed" || receipt.cancelled) &&
+          submit.clearPendingSubmit(state, receipt.runId)
+        ) {
+          dropPendingRun(receipt.runId);
+        }
+      }
+      const pendingRunIds = new Set(
+        getTuiSessionProjection(state).entries.flatMap((entry) =>
+          entry.pending && entry.pendingRunId ? [entry.pendingRunId] : [],
+        ),
+      );
+      const projection = reduceTuiSessionProjection(state, {
+        type: "snapshotLoaded",
+        messages: record.messages ?? [],
+        scope: readTuiSessionProjectionScope(state),
+        options: {
+          shouldIncludeMessage: (message) =>
+            includeTuiHistoryMessage(message, state.sessionInfo.verboseLevel),
+        },
+      });
+      const restoreBtw = incarnation?.isCurrent() ? chatLog.captureBtw() : undefined;
+      chatLog.clearAll();
+      btw.clear();
+      chatLog.addSystem(`session ${state.currentSessionKey}`);
+      const activityByMessageId = new Map(
+        record.activity?.map((entry) => [entry.messageId, entry.items]),
+      );
+      for (const entry of projection.entries) {
+        const message = entry.message as Record<string, unknown>;
+        if (isCommandMarkedMessage(message)) {
           const text = extractTextFromMessage(message);
           if (text) {
             chatLog.addSystem(text);
@@ -309,7 +535,19 @@ export function createSessionActions(context: SessionActionContext) {
         if (message.role === "user") {
           const text = extractTextFromMessage(message);
           if (text) {
-            chatLog.addUser(text);
+            const liveUserMessage = readTuiSessionUserMessage({ message });
+            if (entry.pending && entry.pendingRunId) {
+              chatLog.addPendingUser(entry.pendingRunId, text);
+            } else if (entry.live && liveUserMessage) {
+              chatLog.addLiveUser(text, liveUserMessage);
+            } else if (liveUserMessage) {
+              chatLog.addUser(text, {
+                messageId: liveUserMessage.messageId,
+                ...(liveUserMessage.images ? { images: liveUserMessage.images } : {}),
+              });
+            } else {
+              chatLog.addUser(text, { images: extractTuiImageSources(message) });
+            }
           }
           continue;
         }
@@ -318,79 +556,193 @@ export function createSessionActions(context: SessionActionContext) {
             includeThinking: state.showThinking,
           });
           if (text) {
-            chatLog.finalizeAssistant(text);
+            const privateRunId = readPrivateCommandDisplay(message)
+              ? (entry.identity?.runId ?? entry.identity?.id ?? undefined)
+              : undefined;
+            chatLog.finalizeAssistant(text, privateRunId, extractTuiImageSources(message));
           }
           continue;
         }
         if (message.role === "toolResult") {
-          if (!showTools) {
-            continue;
-          }
-          const toolCallId = asString(message.toolCallId, "");
-          const toolName = asString(message.toolName, "tool");
-          const component = chatLog.startTool(toolCallId, toolName, {});
-          component.setResult(
-            {
-              content: Array.isArray(message.content)
-                ? (message.content as Record<string, unknown>[])
-                : [],
-              details:
-                typeof message.details === "object" && message.details
-                  ? (message.details as Record<string, unknown>)
-                  : undefined,
-            },
-            { isError: Boolean(message.isError) },
-          );
+          const messageId = entry.identity?.id;
+          renderTuiHistoryToolResult({
+            chatLog,
+            message,
+            items: messageId ? activityByMessageId.get(messageId) : undefined,
+            verboseLevel: state.sessionInfo.verboseLevel,
+          });
         }
       }
+      submit.reconcilePendingSubmitHistory(
+        state,
+        projection.entries.flatMap((entry) => {
+          const sendId = entry.identity?.sendId;
+          return !entry.pending && sendId && pendingRunIds.has(sendId) ? [sendId] : [];
+        }),
+      );
+      const inFlightRunId = formatPrimitiveString(record.inFlightRun?.runId, "");
+      const inFlightText = formatPrimitiveString(record.inFlightRun?.text, "");
+      if (inFlightRunId) {
+        if (inFlightText) {
+          chatLog.updateAssistant(inFlightText, inFlightRunId);
+        }
+        state.activeChatRunId = inFlightRunId;
+        setActivityStatus("streaming");
+      }
       state.historyLoaded = true;
+      if (record.runtimePluginsPrewarm?.status === "failed") {
+        chatLog.addSystem(
+          `runtime prewarm failed: ${record.runtimePluginsPrewarm.error ?? "unknown"}`,
+        );
+      }
+      restoreBtw?.();
+      void rememberSessionKey?.(state.currentSessionKey);
+      tui.requestRender(true);
+      const status = sessionInfo?.status;
+      const runOutcome = inFlightRunId
+        ? ({ state: "active", runId: inFlightRunId } as const)
+        : status === "failed" || status === "timeout"
+          ? ({
+              state: "failed",
+              errorMessage: sessionInfo?.lastRunError ?? `session run ${status}`,
+            } as const)
+          : status === "killed" || sessionInfo?.abortedLastRun === true
+            ? ({ state: "interrupted" } as const)
+            : ({ state: "completed" } as const);
+      const activeRunIds = sessionInfo?.activeRunIds;
+      return {
+        loaded: true,
+        runOutcome,
+        ...(Array.isArray(activeRunIds) && activeRunIds.every((id) => typeof id === "string")
+          ? { activeRunIds }
+          : {}),
+      };
     } catch (err) {
-      chatLog.addSystem(`history failed: ${String(err)}`);
+      if (isCurrentLoad() && !isAbortError(err)) {
+        chatLog.addSystem(`history failed: ${formatTuiErrorMessage(err)}`);
+        tui.requestRender(true);
+      }
+      return { loaded: false };
     }
-    await refreshSessionInfo();
-    tui.requestRender();
   };
 
-  const setSession = async (rawKey: string) => {
-    const nextKey = resolveSessionKey(rawKey);
-    updateAgentFromSessionKey(nextKey);
-    state.currentSessionKey = nextKey;
-    state.activeChatRunId = null;
-    state.currentSessionId = null;
-    // Session keys can move backwards in updatedAt ordering; drop previous session freshness
-    // so refresh data for the newly selected session isn't rejected as stale.
-    state.sessionInfo.updatedAt = null;
-    state.historyLoaded = false;
-    clearLocalRunIds?.();
-    updateHeader();
-    updateFooter();
-    await loadHistory();
+  const setSession = async (rawKey: string, agentId?: string) => {
+    const changed = applySessionSelection(resolveSessionSelection(rawKey, agentId));
+    state.initialSessionApplied = true;
+    onSessionSelection?.();
+    if (changed || !state.historyLoaded) {
+      await loadHistory();
+    } else {
+      void rememberSessionKey?.(state.currentSessionKey);
+    }
   };
 
-  const abortActive = async () => {
-    if (!state.activeChatRunId) {
-      chatLog.addSystem("no active run");
+  const abortActive = async (params?: { wholeSession?: boolean }) => {
+    const admission = submit.resolveTuiSessionActionAdmission(state);
+    if (admission.status === "blocked") {
+      chatLog.addSystem(submit.tuiSessionActionBlockedMessage(admission, opts.local === true));
       tui.requestRender();
       return;
     }
+    if (
+      opts.local === true &&
+      state.activityStatus === "finishing context" &&
+      !params?.wholeSession &&
+      !submit.getPendingSubmitAcceptedRunId(state)
+    ) {
+      chatLog.addSystem("agent is finishing context; wait for it to finish before aborting");
+      tui.requestRender();
+      return;
+    }
+    const { selection, isCurrent: isCurrentAbort } = captureTuiSessionIncarnation(state);
+    const pendingRunId = submit.getPendingSubmitAcceptedRunId(state);
+    const pendingSubmissionId = state.pendingSubmit?.runId;
+    const activeRunId = state.activeChatRunId;
     try {
-      await client.abortChat({
-        sessionKey: state.currentSessionKey,
-        runId: state.activeChatRunId,
-      });
-      setActivityStatus("aborted");
+      const target = {
+        sessionKey: selection.sessionKey,
+        ...(!parseAgentSessionKey(selection.sessionKey) ? { agentId: selection.agentId } : {}),
+      };
+      const result = await sendTuiStop(client, target, params?.wholeSession, pendingRunId);
+      const history = result.aborted
+        ? undefined
+        : await client.loadHistory({ ...target, limit: 1 });
+      const sessionInfo = asOptionalRecord(asOptionalRecord(history)?.sessionInfo);
+      if (!isCurrentAbort()) {
+        return;
+      }
+      if (!result.aborted && sessionInfo?.hasActiveRun !== false) {
+        chatLog.addSystem(
+          result.turnOnly ? TUI_TURN_ONLY_STOP : "run is still active; waiting for completion",
+          { coalesceConsecutive: true },
+        );
+        tui.requestRender();
+        return;
+      }
+      const clearIdleRun =
+        !result.aborted &&
+        state.activeChatRunId === activeRunId &&
+        submit.getPendingSubmitAcceptedRunId(state) === pendingRunId &&
+        state.pendingSubmit?.phase !== "sending";
+      if (!result.aborted) {
+        chatLog.addSystem("no active run", { coalesceConsecutive: true });
+      }
+      for (const runId of result.runIds ?? []) {
+        const stillTracked =
+          state.activeChatRunId === runId || submit.getPendingSubmitAcceptedRunId(state) === runId;
+        if (runId !== activeRunId && !stillTracked) {
+          dropPendingRun(runId);
+        }
+      }
+      if (pendingRunId) {
+        const pendingDraft = submit.getPendingSubmitDraft(state);
+        submit.clearPendingSubmit(state, pendingRunId);
+        if (pendingDraft?.runId === pendingRunId) {
+          dropPendingRun(pendingRunId);
+        }
+      }
+      if (clearIdleRun) {
+        invalidateRunOwnership?.();
+        state.activeChatRunId = null;
+      }
+      const hasNewerRun = state.activeChatRunId && state.activeChatRunId !== activeRunId;
+      const hasNewerSubmission =
+        state.pendingSubmit && state.pendingSubmit.runId !== pendingSubmissionId;
+      const hasTerminalProjection = [activeRunId, pendingRunId, ...(result.runIds ?? [])].some(
+        (runId) => {
+          const run = runId ? state.sessionProjection?.runs[runId] : undefined;
+          return run && run.status !== "streaming";
+        },
+      );
+      if (
+        !hasNewerRun &&
+        !hasNewerSubmission &&
+        !hasTerminalProjection &&
+        (result.aborted || (!state.activeChatRunId && !submit.hasPendingSubmit(state)))
+      ) {
+        setActivityStatus(result.aborted ? "aborted" : "idle");
+      }
+      const note = await describeTuiStop(client, target, result, { ...params, local: opts.local });
+      if (note && isCurrentAbort()) {
+        chatLog.addSystem(note);
+      }
     } catch (err) {
-      chatLog.addSystem(`abort failed: ${String(err)}`);
+      if (!isCurrentAbort()) {
+        return;
+      }
+      chatLog.addSystem(`abort failed: ${formatTuiErrorMessage(err)}`);
       setActivityStatus("abort failed");
     }
     tui.requestRender();
   };
 
   return {
-    applyAgentsResult,
     refreshAgents,
+    applySessionSelection,
     refreshSessionInfo,
+    applySessionEventRow,
     applySessionInfoFromPatch,
+    applySessionMutationResult,
     loadHistory,
     setSession,
     abortActive,

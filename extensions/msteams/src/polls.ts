@@ -1,13 +1,28 @@
 import crypto from "node:crypto";
-import { resolveMSTeamsStorePath } from "./storage.js";
-import { readJsonFile, withFileLock, writeJsonFile } from "./store-fs.js";
+import {
+  parseStrictNonNegativeInteger,
+  parseDateStringTimestampMs,
+} from "openclaw/plugin-sdk/number-runtime";
+import type { PluginStateEntry } from "openclaw/plugin-sdk/plugin-state-runtime";
+import {
+  isRecord,
+  normalizeOptionalString,
+  normalizeStringEntries,
+  uniqueStrings,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { getMSTeamsRuntime } from "./runtime.js";
+import {
+  resolveMSTeamsAccountStateNamespace,
+  toPluginJsonValue,
+  withMSTeamsSqliteMutationLock,
+} from "./sqlite-state.js";
 
-export type MSTeamsPollVote = {
+type MSTeamsPollVote = {
   pollId: string;
   selections: string[];
 };
 
-export type MSTeamsPoll = {
+type StoredMSTeamsPoll = {
   id: string;
   question: string;
   options: string[];
@@ -16,39 +31,37 @@ export type MSTeamsPoll = {
   updatedAt?: string;
   conversationId?: string;
   messageId?: string;
-  votes: Record<string, string[]>;
 };
 
 export type MSTeamsPollStore = {
-  createPoll: (poll: MSTeamsPoll) => Promise<void>;
-  getPoll: (pollId: string) => Promise<MSTeamsPoll | null>;
+  createPoll: (poll: StoredMSTeamsPoll) => Promise<void>;
+  getPoll: (pollId: string) => Promise<StoredMSTeamsPoll | null>;
   recordVote: (params: {
     pollId: string;
     voterId: string;
     selections: string[];
-  }) => Promise<MSTeamsPoll | null>;
+  }) => Promise<true | null>;
 };
 
-export type MSTeamsPollCard = {
+type MSTeamsPollCard = {
   pollId: string;
-  question: string;
-  options: string[];
-  maxSelections: number;
   card: Record<string, unknown>;
-  fallbackText: string;
 };
 
-type PollStoreData = {
-  version: 1;
-  polls: Record<string, MSTeamsPoll>;
+type StoredMSTeamsPollVoteBucket = {
+  pollId: string;
+  bucket: string;
+  votes: Record<string, string[]>;
+  updatedAt: string;
 };
 
-const STORE_FILENAME = "msteams-polls.json";
-const MAX_POLLS = 1000;
-const POLL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
+const MSTEAMS_POLLS_NAMESPACE = "polls";
+const MSTEAMS_POLL_VOTE_BUCKETS_NAMESPACE = "poll-vote-buckets";
+const MSTEAMS_MAX_POLLS = 1000;
+const MSTEAMS_SQLITE_MAX_POLL_ROWS = MSTEAMS_MAX_POLLS + 1000;
+const MSTEAMS_POLL_VOTE_BUCKET_COUNT = 32;
+const MSTEAMS_MAX_POLL_VOTE_BUCKET_ROWS = (MSTEAMS_MAX_POLLS + 1) * MSTEAMS_POLL_VOTE_BUCKET_COUNT;
+const MSTEAMS_POLL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 function normalizeChoiceValue(value: unknown): string | null {
   if (typeof value === "string") {
@@ -70,10 +83,7 @@ function extractSelections(value: unknown): string[] {
     return [];
   }
   if (normalized.includes(",")) {
-    return normalized
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter(Boolean);
+    return normalizeStringEntries(normalized.split(","));
   }
   return [normalized];
 }
@@ -90,8 +100,7 @@ function readNestedValue(value: unknown, keys: Array<string | number>): unknown 
 }
 
 function readNestedString(value: unknown, keys: Array<string | number>): string | undefined {
-  const found = readNestedValue(value, keys);
-  return typeof found === "string" && found.trim() ? found.trim() : undefined;
+  return normalizeOptionalString(readNestedValue(value, keys));
 }
 
 export function extractMSTeamsPollVote(
@@ -108,20 +117,22 @@ export function extractMSTeamsPollVote(
     readNestedString(value, ["openclaw", "poll", "id"]) ??
     readNestedString(value, ["data", "openclawPollId"]) ??
     readNestedString(value, ["data", "pollId"]) ??
-    readNestedString(value, ["data", "openclaw", "pollId"]);
+    readNestedString(value, ["data", "openclaw", "pollId"]) ??
+    // Action.Execute (Universal Action Model) payload shape: value.action.data
+    readNestedString(value, ["action", "data", "openclawPollId"]) ??
+    readNestedString(value, ["action", "data", "pollId"]);
   if (!pollId) {
     return null;
   }
 
-  const directSelections = extractSelections(value.choices);
-  const nestedSelections = extractSelections(readNestedValue(value, ["choices"]));
-  const dataSelections = extractSelections(readNestedValue(value, ["data", "choices"]));
   const selections =
-    directSelections.length > 0
-      ? directSelections
-      : nestedSelections.length > 0
-        ? nestedSelections
-        : dataSelections;
+    [
+      value.choices,
+      readNestedValue(value, ["data", "choices"]),
+      readNestedValue(value, ["action", "data", "choices"]),
+    ]
+      .map(extractSelections)
+      .find((choices) => choices.length > 0) ?? [];
 
   if (selections.length === 0) {
     return null;
@@ -137,11 +148,10 @@ export function buildMSTeamsPollCard(params: {
   question: string;
   options: string[];
   maxSelections?: number;
-  pollId?: string;
 }): MSTeamsPollCard {
-  const pollId = params.pollId ?? crypto.randomUUID();
+  const pollId = crypto.randomUUID();
   const maxSelections =
-    typeof params.maxSelections === "number" && params.maxSelections > 1
+    params.maxSelections !== undefined && params.maxSelections > 1
       ? Math.floor(params.maxSelections)
       : 1;
   const cappedMaxSelections = Math.min(Math.max(1, maxSelections), params.options.length);
@@ -150,9 +160,7 @@ export function buildMSTeamsPollCard(params: {
     value: String(index),
   }));
   const hint =
-    cappedMaxSelections > 1
-      ? `Select up to ${cappedMaxSelections} option${cappedMaxSelections === 1 ? "" : "s"}.`
-      : "Select one option.";
+    cappedMaxSelections > 1 ? `Select up to ${cappedMaxSelections} options.` : "Select one option.";
 
   const card = {
     type: "AdaptiveCard",
@@ -182,134 +190,185 @@ export function buildMSTeamsPollCard(params: {
     ],
     actions: [
       {
-        type: "Action.Submit",
+        type: "Action.Execute",
         title: "Vote",
+        verb: "openclaw.poll.vote",
         data: {
           openclawPollId: pollId,
           pollId,
-        },
-        msteams: {
-          type: "messageBack",
-          text: "openclaw poll vote",
-          displayText: "Vote recorded",
-          value: { openclawPollId: pollId, pollId },
         },
       },
     ],
   };
 
-  const fallbackLines = [
-    `Poll: ${params.question}`,
-    ...params.options.map((option, index) => `${index + 1}. ${option}`),
-  ];
-
   return {
     pollId,
-    question: params.question,
-    options: params.options,
-    maxSelections: cappedMaxSelections,
     card,
-    fallbackText: fallbackLines.join("\n"),
   };
 }
 
-export type MSTeamsPollStoreFsOptions = {
-  env?: NodeJS.ProcessEnv;
-  homedir?: () => string;
-  stateDir?: string;
-  storePath?: string;
-};
-
-function parseTimestamp(value?: string): number | null {
-  if (!value) {
-    return null;
-  }
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
+function isPollExpired(poll: StoredMSTeamsPoll): boolean {
+  const cutoff = Date.now() - MSTEAMS_POLL_TTL_MS;
+  const timestamp = parseDateStringTimestampMs(poll.updatedAt ?? poll.createdAt) ?? 0;
+  return !(timestamp >= cutoff);
 }
 
-function pruneExpired(polls: Record<string, MSTeamsPoll>) {
-  const cutoff = Date.now() - POLL_TTL_MS;
-  const entries = Object.entries(polls).filter(([, poll]) => {
-    const ts = parseTimestamp(poll.updatedAt ?? poll.createdAt) ?? 0;
-    return ts >= cutoff;
-  });
-  return Object.fromEntries(entries);
-}
-
-function pruneToLimit(polls: Record<string, MSTeamsPoll>) {
-  const entries = Object.entries(polls);
-  if (entries.length <= MAX_POLLS) {
-    return polls;
-  }
-  entries.sort((a, b) => {
-    const aTs = parseTimestamp(a[1].updatedAt ?? a[1].createdAt) ?? 0;
-    const bTs = parseTimestamp(b[1].updatedAt ?? b[1].createdAt) ?? 0;
-    return aTs - bTs;
-  });
-  const keep = entries.slice(entries.length - MAX_POLLS);
-  return Object.fromEntries(keep);
-}
-
-export function normalizeMSTeamsPollSelections(poll: MSTeamsPoll, selections: string[]) {
+function normalizeMSTeamsPollSelections(poll: StoredMSTeamsPoll, selections: string[]) {
   const maxSelections = Math.max(1, poll.maxSelections);
   const mapped = selections
-    .map((entry) => Number.parseInt(entry, 10))
-    .filter((value) => Number.isFinite(value))
-    .filter((value) => value >= 0 && value < poll.options.length)
+    .map((entry) => parseStrictNonNegativeInteger(entry))
+    .filter((value): value is number => value !== undefined && value < poll.options.length)
     .map((value) => String(value));
-  const limited = maxSelections > 1 ? mapped.slice(0, maxSelections) : mapped.slice(0, 1);
-  return Array.from(new Set(limited));
+  // Deduplicate first so repeats do not consume selection slots.
+  return uniqueStrings(mapped).slice(0, maxSelections);
 }
 
-export function createMSTeamsPollStoreFs(params?: MSTeamsPollStoreFsOptions): MSTeamsPollStore {
-  const filePath = resolveMSTeamsStorePath({
-    filename: STORE_FILENAME,
-    env: params?.env,
-    homedir: params?.homedir,
-    stateDir: params?.stateDir,
-    storePath: params?.storePath,
+function hashMSTeamsPollVote(pollId: string, voterId: string): string {
+  return crypto.createHash("sha256").update(pollId).update("\0").update(voterId).digest("hex");
+}
+
+function buildMSTeamsPollStateKey(pollId: string): string {
+  return crypto.createHash("sha256").update(pollId).digest("hex");
+}
+
+function selectMSTeamsPollVoteBucket(pollId: string, voterId: string): string {
+  const bucket = Number.parseInt(hashMSTeamsPollVote(pollId, voterId).slice(0, 8), 16);
+  return String(bucket % MSTEAMS_POLL_VOTE_BUCKET_COUNT).padStart(4, "0");
+}
+
+function buildMSTeamsPollVoteBucketKey(pollId: string, bucket: string): string {
+  const pollDigest = buildMSTeamsPollStateKey(pollId);
+  return `${pollDigest}:${bucket}`;
+}
+
+export function createMSTeamsPollStoreState(params?: { accountId?: string | null }) {
+  const namespace = resolveMSTeamsAccountStateNamespace(MSTEAMS_POLLS_NAMESPACE, params?.accountId);
+  const pollStore = getMSTeamsRuntime().state.openKeyedStore<StoredMSTeamsPoll>({
+    namespace,
+    maxEntries: MSTEAMS_SQLITE_MAX_POLL_ROWS,
   });
-  const empty: PollStoreData = { version: 1, polls: {} };
+  const voteBucketStore = getMSTeamsRuntime().state.openKeyedStore<StoredMSTeamsPollVoteBucket>({
+    namespace: resolveMSTeamsAccountStateNamespace(
+      MSTEAMS_POLL_VOTE_BUCKETS_NAMESPACE,
+      params?.accountId,
+    ),
+    maxEntries: MSTEAMS_MAX_POLL_VOTE_BUCKET_ROWS,
+  });
 
-  const readStore = async (): Promise<PollStoreData> => {
-    const { value } = await readJsonFile<PollStoreData>(filePath, empty);
-    const pruned = pruneToLimit(pruneExpired(value.polls ?? {}));
-    return { version: 1, polls: pruned };
+  const deletePollVotes = async (
+    pollId: string,
+    cachedRows?: Map<string, PluginStateEntry<StoredMSTeamsPollVoteBucket>>,
+  ): Promise<void> => {
+    for (const row of cachedRows?.values() ?? (await voteBucketStore.entries())) {
+      if (row.value.pollId === pollId) {
+        await voteBucketStore.delete(row.key);
+        cachedRows?.delete(row.key);
+      }
+    }
   };
 
-  const writeStore = async (data: PollStoreData) => {
-    await writeJsonFile(filePath, data);
+  const prunePollStoreToLimit = async (): Promise<void> => {
+    let voteRows: Map<string, PluginStateEntry<StoredMSTeamsPollVoteBucket>> | undefined;
+    const deletePrunedPollVotes = async (pollId: string) => {
+      // Poll mutations hold the same lock, and vote buckets have no store TTL.
+      voteRows ??= new Map((await voteBucketStore.entries()).map((row) => [row.key, row]));
+      await deletePollVotes(pollId, voteRows);
+    };
+    const rows = [];
+    for (const row of await pollStore.entries()) {
+      if (isPollExpired(row.value)) {
+        await pollStore.delete(row.key);
+        await deletePrunedPollVotes(row.value.id);
+        continue;
+      }
+      rows.push(row);
+    }
+    if (rows.length <= MSTEAMS_MAX_POLLS) {
+      return;
+    }
+    const sorted = rows.toSorted((a, b) => {
+      const aTs = parseDateStringTimestampMs(a.value.updatedAt ?? a.value.createdAt) ?? 0;
+      const bTs = parseDateStringTimestampMs(b.value.updatedAt ?? b.value.createdAt) ?? 0;
+      return aTs - bTs || a.key.localeCompare(b.key);
+    });
+    for (const row of sorted.slice(0, rows.length - MSTEAMS_MAX_POLLS)) {
+      await pollStore.delete(row.key);
+      await deletePrunedPollVotes(row.value.id);
+    }
   };
 
-  const createPoll = async (poll: MSTeamsPoll) => {
-    await withFileLock(filePath, empty, async () => {
-      const data = await readStore();
-      data.polls[poll.id] = poll;
-      await writeStore({ version: 1, polls: pruneToLimit(data.polls) });
+  const createPoll = async (poll: StoredMSTeamsPoll, options?: { pendingPublication: boolean }) => {
+    await withMSTeamsSqliteMutationLock(namespace, async () => {
+      await pollStore.register(buildMSTeamsPollStateKey(poll.id), toPluginJsonValue(poll));
+      // A fresh card has no votes. Defer pruning until its publication succeeds.
+      if (!options?.pendingPublication) {
+        await deletePollVotes(poll.id);
+        await prunePollStoreToLimit();
+      }
     });
   };
 
-  const getPoll = async (pollId: string) =>
-    await withFileLock(filePath, empty, async () => {
-      const data = await readStore();
-      return data.polls[pollId] ?? null;
+  const setPollMessageId = async (pollId: string, messageId: string) => {
+    await withMSTeamsSqliteMutationLock(namespace, async () => {
+      const key = buildMSTeamsPollStateKey(pollId);
+      const poll = await pollStore.lookup(key);
+      if (!poll) {
+        throw new Error("Published Teams poll is no longer in the poll store");
+      }
+      await pollStore.register(key, { ...poll, messageId });
+      await prunePollStoreToLimit();
     });
+  };
 
-  const recordVote = async (params: { pollId: string; voterId: string; selections: string[] }) =>
-    await withFileLock(filePath, empty, async () => {
-      const data = await readStore();
-      const poll = data.polls[params.pollId];
+  const discardPoll = async (pollId: string) => {
+    await withMSTeamsSqliteMutationLock(namespace, async () => {
+      await pollStore.delete(buildMSTeamsPollStateKey(pollId));
+      await deletePollVotes(pollId);
+    });
+  };
+
+  const getPoll = async (pollId: string) => {
+    const poll = await pollStore.lookup(buildMSTeamsPollStateKey(pollId));
+    if (!poll) {
+      return null;
+    }
+    if (isPollExpired(poll)) {
+      return null;
+    }
+    return poll;
+  };
+
+  const recordVote = async (vote: { pollId: string; voterId: string; selections: string[] }) => {
+    return await withMSTeamsSqliteMutationLock<true | null>(namespace, async () => {
+      const pollKey = buildMSTeamsPollStateKey(vote.pollId);
+      const poll = await pollStore.lookup(pollKey);
       if (!poll) {
         return null;
       }
-      const normalized = normalizeMSTeamsPollSelections(poll, params.selections);
-      poll.votes[params.voterId] = normalized;
-      poll.updatedAt = new Date().toISOString();
-      data.polls[poll.id] = poll;
-      await writeStore({ version: 1, polls: pruneToLimit(data.polls) });
-      return poll;
+      if (isPollExpired(poll)) {
+        await pollStore.delete(pollKey);
+        await deletePollVotes(vote.pollId);
+        return null;
+      }
+      const normalized = normalizeMSTeamsPollSelections(poll, vote.selections);
+      const updatedAt = new Date().toISOString();
+      poll.updatedAt = updatedAt;
+      await pollStore.register(pollKey, poll);
+      const pollId = vote.pollId;
+      const voterId = vote.voterId;
+      const bucket = selectMSTeamsPollVoteBucket(pollId, voterId);
+      const key = buildMSTeamsPollVoteBucketKey(pollId, bucket);
+      const existing = await voteBucketStore.lookup(key);
+      await voteBucketStore.register(key, {
+        pollId,
+        bucket,
+        votes: { ...existing?.votes, [voterId]: normalized },
+        updatedAt,
+      });
+      await prunePollStoreToLimit();
+      return true;
     });
+  };
 
-  return { createPoll, getPoll, recordVote };
+  return { createPoll, getPoll, recordVote, setPollMessageId, discardPoll };
 }

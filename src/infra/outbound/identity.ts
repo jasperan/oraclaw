@@ -1,37 +1,21 @@
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { resolveAgentAvatar } from "../../agents/identity-avatar.js";
 import { resolveAgentIdentity } from "../../agents/identity.js";
-import type { OpenClawConfig } from "../../config/config.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { OutboundIdentity } from "./identity-types.js";
 
-export type OutboundIdentity = {
-  name?: string;
-  avatarUrl?: string;
-  emoji?: string;
-};
+export type { OutboundIdentity } from "./identity-types.js";
 
-export function normalizeOutboundIdentity(
-  identity?: OutboundIdentity | null,
-): OutboundIdentity | undefined {
-  if (!identity) {
-    return undefined;
-  }
-  const name = identity.name?.trim() || undefined;
-  const avatarUrl = identity.avatarUrl?.trim() || undefined;
-  const emoji = identity.emoji?.trim() || undefined;
-  if (!name && !avatarUrl && !emoji) {
-    return undefined;
-  }
-  return { name, avatarUrl, emoji };
-}
-
+/** Resolves an agent's configured identity into channel-safe outbound metadata. */
 export function resolveAgentOutboundIdentity(
   cfg: OpenClawConfig,
   agentId: string,
 ): OutboundIdentity | undefined {
-  const agentIdentity = resolveAgentIdentity(cfg, agentId);
+  const identity = resolveAgentIdentity(cfg, agentId);
   const avatar = resolveAgentAvatar(cfg, agentId);
-  return normalizeOutboundIdentity({
-    name: agentIdentity?.name,
-    emoji: agentIdentity?.emoji,
-    avatarUrl: avatar.kind === "remote" ? avatar.url : undefined,
-  });
+  const name = normalizeOptionalString(identity?.name);
+  const avatarUrl = normalizeOptionalString(avatar.kind === "remote" ? avatar.url : undefined);
+  const emoji = normalizeOptionalString(identity?.emoji);
+  const theme = normalizeOptionalString(identity?.theme);
+  return name || avatarUrl || emoji || theme ? { name, avatarUrl, emoji, theme } : undefined;
 }

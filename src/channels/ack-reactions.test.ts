@@ -1,208 +1,107 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  removeAckReactionAfterReply,
+  createAckReactionHandle,
+  removeAckReactionHandleAfterReply,
   shouldAckReaction,
-  shouldAckReactionForWhatsApp,
 } from "./ack-reactions.js";
 
-const flushMicrotasks = async () => {
-  await Promise.resolve();
-};
-
 describe("shouldAckReaction", () => {
+  const groupMentionsScope = {
+    scope: "group-mentions" as const,
+    isDirect: false,
+    isGroup: true,
+    isMentionableGroup: true,
+    canDetectMention: true,
+    effectiveWasMentioned: true,
+  };
+  const ack = (overrides: Partial<Parameters<typeof shouldAckReaction>[0]>) =>
+    shouldAckReaction({ ...groupMentionsScope, ...overrides });
+  const silent = { canDetectMention: false, effectiveWasMentioned: false };
+  const direct = { ...silent, isDirect: true, isGroup: false, isMentionableGroup: false };
+  const room = { inboundEventKind: "room_event" as const, effectiveWasMentioned: false };
+
   it("honors direct and group-all scopes", () => {
-    expect(
-      shouldAckReaction({
-        scope: "direct",
-        isDirect: true,
-        isGroup: false,
-        isMentionableGroup: false,
-        requireMention: false,
-        canDetectMention: false,
-        effectiveWasMentioned: false,
-      }),
-    ).toBe(true);
-
-    expect(
-      shouldAckReaction({
-        scope: "group-all",
-        isDirect: false,
-        isGroup: true,
-        isMentionableGroup: true,
-        requireMention: false,
-        canDetectMention: false,
-        effectiveWasMentioned: false,
-      }),
-    ).toBe(true);
+    expect(ack({ scope: "direct", ...direct })).toBe(true);
+    expect(ack({ scope: "group-all", ...silent })).toBe(true);
   });
-
   it("skips when scope is off", () => {
-    expect(
-      shouldAckReaction({
-        scope: "off",
-        isDirect: true,
-        isGroup: true,
-        isMentionableGroup: true,
-        requireMention: true,
-        canDetectMention: true,
-        effectiveWasMentioned: true,
-      }),
-    ).toBe(false);
+    expect(ack({ scope: "off", isDirect: true })).toBe(false);
   });
-
+  it.each([
+    ["all", true],
+    ["group-all", false],
+  ] as const)("applies %s scope to ambient room events", (scope, expected) => {
+    expect(ack({ scope, ...room })).toBe(expected);
+  });
   it("defaults to group-mentions gating", () => {
-    expect(
-      shouldAckReaction({
-        scope: undefined,
-        isDirect: false,
-        isGroup: true,
-        isMentionableGroup: true,
-        requireMention: true,
-        canDetectMention: true,
-        effectiveWasMentioned: true,
-      }),
-    ).toBe(true);
+    expect(ack({ scope: undefined })).toBe(true);
+    expect(ack({ scope: undefined, effectiveWasMentioned: false })).toBe(false);
   });
-
   it("requires mention gating for group-mentions", () => {
-    const groupMentionsScope = {
-      scope: "group-mentions" as const,
-      isDirect: false,
-      isGroup: true,
-      isMentionableGroup: true,
-      requireMention: true,
-      canDetectMention: true,
-      effectiveWasMentioned: true,
-    };
-
-    expect(
-      shouldAckReaction({
-        ...groupMentionsScope,
-        requireMention: false,
-      }),
-    ).toBe(false);
-
-    expect(
-      shouldAckReaction({
-        ...groupMentionsScope,
-        canDetectMention: false,
-      }),
-    ).toBe(false);
-
-    expect(
-      shouldAckReaction({
-        ...groupMentionsScope,
-        isMentionableGroup: false,
-      }),
-    ).toBe(false);
-
-    expect(
-      shouldAckReaction({
-        ...groupMentionsScope,
-      }),
-    ).toBe(true);
-
-    expect(
-      shouldAckReaction({
-        ...groupMentionsScope,
-        effectiveWasMentioned: false,
-        shouldBypassMention: true,
-      }),
-    ).toBe(true);
+    expect(ack({})).toBe(true);
+    expect(ack({ canDetectMention: false })).toBe(false);
+    expect(ack({ isMentionableGroup: false })).toBe(false);
+    expect(ack({ effectiveWasMentioned: false })).toBe(false);
+    expect(ack({ effectiveWasMentioned: false, shouldBypassMention: true })).toBe(true);
   });
 });
 
-describe("shouldAckReactionForWhatsApp", () => {
-  it("respects direct and group modes", () => {
-    expect(
-      shouldAckReactionForWhatsApp({
-        emoji: "👀",
-        isDirect: true,
-        isGroup: false,
-        directEnabled: false,
-        groupMode: "mentions",
-        wasMentioned: false,
-        groupActivated: false,
-      }),
-    ).toBe(false);
+function makeAck(overrides: Partial<Parameters<typeof createAckReactionHandle>[0]> = {}) {
+  const params = {
+    ackReactionValue: " 👀 ",
+    send: vi.fn().mockResolvedValue(undefined),
+    remove: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
+  return { ...params, handle: createAckReactionHandle(params) };
+}
 
-    expect(
-      shouldAckReactionForWhatsApp({
-        emoji: "👀",
-        isDirect: false,
-        isGroup: true,
-        directEnabled: true,
-        groupMode: "always",
-        wasMentioned: false,
-        groupActivated: false,
-      }),
-    ).toBe(true);
-
-    expect(
-      shouldAckReactionForWhatsApp({
-        emoji: "👀",
-        isDirect: false,
-        isGroup: true,
-        directEnabled: true,
-        groupMode: "never",
-        wasMentioned: true,
-        groupActivated: true,
-      }),
-    ).toBe(false);
-  });
-
-  it("honors mentions or activation for group-mentions", () => {
-    expect(
-      shouldAckReactionForWhatsApp({
-        emoji: "👀",
-        isDirect: false,
-        isGroup: true,
-        directEnabled: true,
-        groupMode: "mentions",
-        wasMentioned: false,
-        groupActivated: true,
-      }),
-    ).toBe(true);
-
-    expect(
-      shouldAckReactionForWhatsApp({
-        emoji: "👀",
-        isDirect: false,
-        isGroup: true,
-        directEnabled: true,
-        groupMode: "mentions",
-        wasMentioned: false,
-        groupActivated: false,
-      }),
-    ).toBe(false);
-  });
-});
-
-describe("removeAckReactionAfterReply", () => {
-  it("removes only when ack succeeded", async () => {
-    const remove = vi.fn().mockResolvedValue(undefined);
+describe("createAckReactionHandle", () => {
+  it("sends a trimmed ack and removes it after the reply", async () => {
+    const { handle, send, remove } = makeAck();
+    expect(handle?.ackReactionValue).toBe("👀");
+    expect(handle?.remove).toBe(remove);
+    expect(send).toHaveBeenCalledTimes(1);
+    await expect(handle?.ackReactionPromise).resolves.toBe(true);
     const onError = vi.fn();
-    removeAckReactionAfterReply({
-      removeAfterReply: true,
-      ackReactionPromise: Promise.resolve(true),
-      ackReactionValue: "👀",
-      remove,
-      onError,
-    });
-    await flushMicrotasks();
+    removeAckReactionHandleAfterReply({ removeAfterReply: true, onError, ackReaction: handle });
+    await Promise.resolve();
     expect(remove).toHaveBeenCalledTimes(1);
     expect(onError).not.toHaveBeenCalled();
   });
 
-  it("skips removal when ack did not happen", async () => {
-    const remove = vi.fn().mockResolvedValue(undefined);
-    removeAckReactionAfterReply({
-      removeAfterReply: true,
-      ackReactionPromise: Promise.resolve(false),
-      ackReactionValue: "👀",
-      remove,
+  it("reports a synchronous scope failure during deferred ack removal", async () => {
+    const error = new Error("Plugin fixture was reloaded or disabled");
+    const { handle } = makeAck({
+      remove: () => {
+        throw error;
+      },
     });
-    await flushMicrotasks();
+    const onError = vi.fn();
+    removeAckReactionHandleAfterReply({ removeAfterReply: true, onError, ackReaction: handle });
+    for (let i = 0; i < 5; i++) {
+      await Promise.resolve();
+    }
+    expect(onError).toHaveBeenCalledWith(error);
+  });
+
+  it("tracks a failed ack send without throwing", async () => {
+    const error = new Error("nope");
+    const onSendError = vi.fn();
+
+    const { handle, remove } = makeAck({
+      send: vi.fn().mockRejectedValue(error),
+      onSendError,
+    });
+
+    await expect(handle?.ackReactionPromise).resolves.toBe(false);
+    expect(onSendError).toHaveBeenCalledWith(error);
+    removeAckReactionHandleAfterReply({ removeAfterReply: true, ackReaction: handle });
+    await Promise.resolve();
     expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("skips empty ack values", () => {
+    expect(makeAck({ ackReactionValue: " " }).handle).toBeNull();
   });
 });

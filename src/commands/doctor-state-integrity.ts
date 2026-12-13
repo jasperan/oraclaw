@@ -1,47 +1,113 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { resolveDefaultAgentId } from "../agents/agent-scope.js";
+import { asNullableObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import { note } from "../../packages/terminal-core/src/note.js";
+import { readAgentRosterProperty } from "../agents/agent-scope-config.js";
 import { formatCliCommand } from "../cli/command-format.js";
-import type { OpenClawConfig } from "../config/config.js";
+import { resolveSessionStoreCompatibilityAgentId } from "../config/legacy.default-agent-owner.js";
 import { resolveOAuthDir, resolveStateDir } from "../config/paths.js";
+import { resolveCanonicalMainSessionKey } from "../config/sessions/main-session-key.js";
 import {
-  formatSessionArchiveTimestamp,
-  isPrimarySessionTranscriptFileName,
-  loadSessionStore,
-  resolveMainSessionKey,
-  resolveSessionFilePath,
+  resolveSessionFilePathCore,
   resolveSessionFilePathOptions,
-  resolveSessionTranscriptsDirForAgent,
-  resolveStorePath,
-} from "../config/sessions.js";
+} from "../config/sessions/paths.js";
+import {
+  loadExactSessionEntryReadOnly,
+  scanDoctorSessionEntriesStrict,
+} from "../config/sessions/session-accessor.js";
+import { resolveSqliteTargetFromSessionStorePath } from "../config/sessions/session-sqlite-target.js";
+import {
+  resolveConfiguredAgentDatabaseTargets,
+  resolveSessionStoreTargets,
+  type SessionStoreTarget,
+} from "../config/sessions/targets.js";
+import type { SessionEntry } from "../config/sessions/types.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { HealthFinding, HealthRepairEffect } from "../flows/health-checks.js";
+import { readDeferredPluginMigrations } from "../infra/deferred-plugin-migrations.js";
+import { preserveDeferredPluginSessionSource } from "../infra/deferred-plugin-session-sources.js";
+import { formatErrorMessage } from "../infra/errors.js";
 import { resolveRequiredHomeDir } from "../infra/home-dir.js";
-import { parseAgentSessionKey } from "../sessions/session-key-utils.js";
-import { note } from "../terminal/note.js";
-import { shortenHomePath } from "../utils.js";
+import { safeStatSync } from "../infra/path-guards.js";
+import { loadLegacySessionStore } from "../infra/state-migrations.legacy-session-store.js";
+import { listConfiguredChannelIdsForReadOnlyScope } from "../plugins/channel-plugin-ids.js";
+import { readAgentDatabaseAdmissionRefusal } from "../state/agent-database-admission.js";
+import { createRetainedAgentDatabaseMatcher } from "../state/agent-deletion-discovery.js";
+import { shortenHomeInString, shortenHomePath } from "../utils.js";
+import { repairHeartbeatPoisonedMainSession } from "./doctor-heartbeat-main-session-repair.js";
+import { describeHeartbeatSessionTargetIssues } from "./doctor-heartbeat-session-target.js";
+import type { DoctorPrompter } from "./doctor-prompter.js";
+import {
+  createPluginSessionStateDoctorScanner,
+  preparePluginSessionStateDoctorScan,
+  runPluginSessionStateDoctorRepairs,
+} from "./doctor-session-state-providers.js";
+import { countLabel } from "./doctor-state-integrity-format.js";
+import {
+  resolveSessionRuntimeDirectories,
+  type RuntimeDirLabel,
+} from "./doctor-state-integrity.directories.js";
+import { listOrphanAgentDirs } from "./doctor-state-integrity.orphan-dirs.js";
+import {
+  detectLinuxSdBackedStateDir,
+  detectLinuxVolatileStateDir,
+  detectMacCloudSyncedStateDir,
+  detectWindowsCloudSyncedStateDir,
+  formatLinuxSdBackedStateDirWarning,
+  formatLinuxVolatileStateDirWarning,
+  formatWindowsCloudSyncedStateDirWarning,
+} from "./doctor-state-storage-platform.js";
+import { collectRetainedUnconfiguredAgentDatabaseWarnings } from "./doctor-unconfigured-agent-databases.js";
 
-type DoctorPrompterLike = {
-  confirmSkipInNonInteractive: (params: {
-    message: string;
-    initialValue?: boolean;
-  }) => Promise<boolean>;
-};
+const STATE_INTEGRITY_CHECK_ID = "core/doctor/state-integrity";
 
-function existsDir(dir: string): boolean {
-  try {
-    return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function existsFile(filePath: string): boolean {
-  try {
-    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
+export type StateIntegrityHealthIssue = { path: string } & (
+  | {
+      kind: "mac-cloud-state-dir";
+      storage: string;
+    }
+  | {
+      kind: "windows-cloud-state-dir";
+      storage: string;
+    }
+  | {
+      kind: "linux-sd-state-dir";
+      mountPoint: string;
+      fsType: string;
+      source: string;
+    }
+  | {
+      kind: "linux-volatile-state-dir";
+      mountPoint: string;
+      fsType: string;
+    }
+  | {
+      kind: "missing-state-dir";
+    }
+  | {
+      kind: "state-dir-not-writable";
+      hint?: string;
+    }
+  | {
+      kind: "state-dir-too-open";
+      mode: number;
+    }
+  | {
+      kind: "config-file-too-open";
+      mode: number;
+    }
+  | {
+      kind: "missing-runtime-dir";
+      label: "OAuth dir";
+    }
+  | {
+      kind: "runtime-dir-not-writable";
+      label: RuntimeDirLabel;
+      hint?: string;
+    }
+);
 
 function canWriteDir(dir: string): boolean {
   try {
@@ -78,386 +144,94 @@ function dirPermissionHint(dir: string): string | null {
   return null;
 }
 
-function addUserRwx(mode: number): number {
-  const perms = mode & 0o777;
-  return perms | 0o700;
+function readGroupOrWorldAccessibleMode(targetPath: string): number | null {
+  const linkStat = fs.lstatSync(targetPath);
+  const isSymlink = linkStat.isSymbolicLink();
+  // Symlink permissions describe the link, not the target. Immutable stores cannot be repaired.
+  const stat = isSymlink ? fs.statSync(targetPath) : linkStat;
+  const resolvedPath = isSymlink ? fs.realpathSync(targetPath) : targetPath;
+  return !resolvedPath.startsWith("/nix/store/") && (stat.mode & 0o077) !== 0 ? stat.mode : null;
 }
 
 function countJsonlLines(filePath: string): number {
+  let fd: number;
   try {
-    const raw = fs.readFileSync(filePath, "utf-8");
-    if (!raw) {
-      return 0;
-    }
+    fd = fs.openSync(filePath, "r");
+  } catch {
+    return 0;
+  }
+  try {
+    const chunk = Buffer.alloc(64 * 1024);
     let count = 0;
-    for (let i = 0; i < raw.length; i += 1) {
-      if (raw[i] === "\n") {
-        count += 1;
+    let endsWithNewline = true;
+    for (;;) {
+      const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (bytesRead <= 0) {
+        break;
+      }
+      endsWithNewline = chunk[bytesRead - 1] === 0x0a;
+      for (let index = 0; index < bytesRead; index += 1) {
+        if (chunk[index] === 0x0a) {
+          count += 1;
+        }
       }
     }
-    if (!raw.endsWith("\n")) {
+    if (!endsWithNewline) {
       count += 1;
     }
     return count;
   } catch {
     return 0;
+  } finally {
+    fs.closeSync(fd);
   }
-}
-
-function findOtherStateDirs(stateDir: string): string[] {
-  const resolvedState = path.resolve(stateDir);
-  const roots =
-    process.platform === "darwin" ? ["/Users"] : process.platform === "linux" ? ["/home"] : [];
-  const found: string[] = [];
-  for (const root of roots) {
-    let entries: fs.Dirent[] = [];
-    try {
-      entries = fs.readdirSync(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      if (entry.name.startsWith(".")) {
-        continue;
-      }
-      const candidates = [".openclaw"].map((dir) => path.resolve(root, entry.name, dir));
-      for (const candidate of candidates) {
-        if (candidate === resolvedState) {
-          continue;
-        }
-        if (existsDir(candidate)) {
-          found.push(candidate);
-        }
-      }
-    }
-  }
-  return found;
-}
-
-function isPathUnderRoot(targetPath: string, rootPath: string): boolean {
-  const normalizedTarget = path.resolve(targetPath);
-  const normalizedRoot = path.resolve(rootPath);
-  const rootToken = path.parse(normalizedRoot).root;
-  if (normalizedRoot === rootToken) {
-    return normalizedTarget.startsWith(rootToken);
-  }
-  return (
-    normalizedTarget === normalizedRoot ||
-    normalizedTarget.startsWith(`${normalizedRoot}${path.sep}`)
-  );
-}
-
-function tryResolveRealPath(targetPath: string): string | null {
-  try {
-    return fs.realpathSync(targetPath);
-  } catch {
-    return null;
-  }
-}
-
-function decodeMountInfoPath(value: string): string {
-  return value.replace(/\\([0-7]{3})/g, (_, octal: string) =>
-    String.fromCharCode(Number.parseInt(octal, 8)),
-  );
-}
-
-function escapeControlCharsForTerminal(value: string): string {
-  let escaped = "";
-  for (const char of value) {
-    if (char === "\u001b") {
-      escaped += "\\x1b";
-      continue;
-    }
-    if (char === "\r") {
-      escaped += "\\r";
-      continue;
-    }
-    if (char === "\n") {
-      escaped += "\\n";
-      continue;
-    }
-    if (char === "\t") {
-      escaped += "\\t";
-      continue;
-    }
-    const code = char.charCodeAt(0);
-    if ((code >= 0 && code <= 8) || code === 11 || code === 12 || (code >= 14 && code <= 31)) {
-      escaped += `\\x${code.toString(16).padStart(2, "0")}`;
-      continue;
-    }
-    if (code === 127) {
-      escaped += "\\x7f";
-      continue;
-    }
-    escaped += char;
-  }
-  return escaped;
-}
-
-type LinuxMountInfoEntry = {
-  mountPoint: string;
-  fsType: string;
-  source: string;
-};
-
-export type LinuxSdBackedStateDir = {
-  path: string;
-  mountPoint: string;
-  fsType: string;
-  source: string;
-};
-
-function parseLinuxMountInfo(rawMountInfo: string): LinuxMountInfoEntry[] {
-  const entries: LinuxMountInfoEntry[] = [];
-  for (const line of rawMountInfo.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const separatorIndex = trimmed.indexOf(" - ");
-    if (separatorIndex === -1) {
-      continue;
-    }
-
-    const left = trimmed.slice(0, separatorIndex);
-    const right = trimmed.slice(separatorIndex + 3);
-    const leftFields = left.split(" ");
-    const rightFields = right.split(" ");
-    if (leftFields.length < 5 || rightFields.length < 2) {
-      continue;
-    }
-
-    entries.push({
-      mountPoint: decodeMountInfoPath(leftFields[4]),
-      fsType: rightFields[0],
-      source: decodeMountInfoPath(rightFields[1]),
-    });
-  }
-  return entries;
-}
-
-function isPathUnderRootWithPathOps(
-  targetPath: string,
-  rootPath: string,
-  pathOps: Pick<typeof path, "resolve" | "sep" | "parse">,
-): boolean {
-  const normalizedTarget = pathOps.resolve(targetPath);
-  const normalizedRoot = pathOps.resolve(rootPath);
-  const rootToken = pathOps.parse(normalizedRoot).root;
-  if (normalizedRoot === rootToken) {
-    return normalizedTarget.startsWith(rootToken);
-  }
-  return (
-    normalizedTarget === normalizedRoot ||
-    normalizedTarget.startsWith(`${normalizedRoot}${pathOps.sep}`)
-  );
-}
-
-function findLinuxMountInfoEntryForPath(
-  targetPath: string,
-  entries: LinuxMountInfoEntry[],
-  pathOps: Pick<typeof path, "resolve" | "sep" | "parse">,
-): LinuxMountInfoEntry | null {
-  const normalizedTarget = pathOps.resolve(targetPath);
-  let bestMatch: LinuxMountInfoEntry | null = null;
-  for (const entry of entries) {
-    if (!isPathUnderRootWithPathOps(normalizedTarget, entry.mountPoint, pathOps)) {
-      continue;
-    }
-    if (
-      !bestMatch ||
-      pathOps.resolve(entry.mountPoint).length > pathOps.resolve(bestMatch.mountPoint).length
-    ) {
-      bestMatch = entry;
-    }
-  }
-  return bestMatch;
-}
-
-function isMmcDevicePath(devicePath: string, pathOps: Pick<typeof path, "basename">): boolean {
-  const name = pathOps.basename(devicePath);
-  return /^mmcblk\d+(?:p\d+)?$/.test(name);
-}
-
-function tryReadLinuxMountInfo(): string | null {
-  try {
-    return fs.readFileSync("/proc/self/mountinfo", "utf8");
-  } catch {
-    return null;
-  }
-}
-
-export function detectLinuxSdBackedStateDir(
-  stateDir: string,
-  deps?: {
-    platform?: NodeJS.Platform;
-    mountInfo?: string;
-    resolveRealPath?: (targetPath: string) => string | null;
-    resolveDeviceRealPath?: (targetPath: string) => string | null;
-  },
-): LinuxSdBackedStateDir | null {
-  const platform = deps?.platform ?? process.platform;
-  if (platform !== "linux") {
-    return null;
-  }
-  const linuxPath = path.posix;
-
-  const resolveRealPath = deps?.resolveRealPath ?? tryResolveRealPath;
-  const resolvedStatePath = resolveRealPath(stateDir) ?? linuxPath.resolve(stateDir);
-  const mountInfo = deps?.mountInfo ?? tryReadLinuxMountInfo();
-  if (!mountInfo) {
-    return null;
-  }
-
-  const mountEntry = findLinuxMountInfoEntryForPath(
-    resolvedStatePath,
-    parseLinuxMountInfo(mountInfo),
-    linuxPath,
-  );
-  if (!mountEntry) {
-    return null;
-  }
-
-  const sourceCandidates = [mountEntry.source];
-  if (mountEntry.source.startsWith("/dev/")) {
-    const resolvedDevicePath = (deps?.resolveDeviceRealPath ?? tryResolveRealPath)(
-      mountEntry.source,
-    );
-    if (resolvedDevicePath) {
-      sourceCandidates.push(linuxPath.resolve(resolvedDevicePath));
-    }
-  }
-  if (!sourceCandidates.some((candidate) => isMmcDevicePath(candidate, linuxPath))) {
-    return null;
-  }
-
-  return {
-    path: linuxPath.resolve(resolvedStatePath),
-    mountPoint: linuxPath.resolve(mountEntry.mountPoint),
-    fsType: mountEntry.fsType,
-    source: mountEntry.source,
-  };
-}
-
-export function formatLinuxSdBackedStateDirWarning(
-  displayStateDir: string,
-  linuxSdBackedStateDir: LinuxSdBackedStateDir,
-): string {
-  const displayMountPoint =
-    linuxSdBackedStateDir.mountPoint === "/"
-      ? "/"
-      : shortenHomePath(linuxSdBackedStateDir.mountPoint);
-  const safeSource = escapeControlCharsForTerminal(linuxSdBackedStateDir.source);
-  const safeFsType = escapeControlCharsForTerminal(linuxSdBackedStateDir.fsType);
-  const safeMountPoint = escapeControlCharsForTerminal(displayMountPoint);
-  return [
-    `- State directory appears to be on SD/eMMC storage (${displayStateDir}; device ${safeSource}, fs ${safeFsType}, mount ${safeMountPoint}).`,
-    "- SD/eMMC media can be slower for random I/O and wear faster under session/log churn.",
-    "- For better startup and state durability, prefer SSD/NVMe (or USB SSD on Raspberry Pi) for OPENCLAW_STATE_DIR.",
-  ].join("\n");
-}
-
-export function detectMacCloudSyncedStateDir(
-  stateDir: string,
-  deps?: {
-    platform?: NodeJS.Platform;
-    homedir?: string;
-    resolveRealPath?: (targetPath: string) => string | null;
-  },
-): {
-  path: string;
-  storage: "iCloud Drive" | "CloudStorage provider";
-} | null {
-  const platform = deps?.platform ?? process.platform;
-  if (platform !== "darwin") {
-    return null;
-  }
-
-  // Cloud-sync roots should always be anchored to the OS account home on macOS.
-  // OPENCLAW_HOME can relocate app data defaults, but iCloud/CloudStorage remain under the OS home.
-  const homedir = deps?.homedir ?? os.homedir();
-  const roots = [
-    {
-      storage: "iCloud Drive" as const,
-      root: path.join(homedir, "Library", "Mobile Documents", "com~apple~CloudDocs"),
-    },
-    {
-      storage: "CloudStorage provider" as const,
-      root: path.join(homedir, "Library", "CloudStorage"),
-    },
-  ];
-  const realPath = (deps?.resolveRealPath ?? tryResolveRealPath)(stateDir);
-  // Prefer the resolved target path when available so symlink prefixes do not
-  // misclassify local state dirs as cloud-synced.
-  const candidates = realPath ? [path.resolve(realPath)] : [path.resolve(stateDir)];
-
-  for (const candidate of candidates) {
-    for (const { storage, root } of roots) {
-      if (isPathUnderRoot(candidate, root)) {
-        return { path: candidate, storage };
-      }
-    }
-  }
-
-  return null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 function isPairingPolicy(value: unknown): boolean {
-  return typeof value === "string" && value.trim().toLowerCase() === "pairing";
+  return normalizeOptionalLowercaseString(value) === "pairing";
 }
 
 function hasPairingPolicy(value: unknown): boolean {
-  if (!isRecord(value)) {
+  const record = asNullableObjectRecord(value);
+  if (!record) {
     return false;
   }
-  if (isPairingPolicy(value.dmPolicy)) {
-    return true;
-  }
-  if (isRecord(value.dm) && isPairingPolicy(value.dm.policy)) {
-    return true;
-  }
-  if (!isRecord(value.accounts)) {
-    return false;
-  }
-  for (const accountCfg of Object.values(value.accounts)) {
-    if (hasPairingPolicy(accountCfg)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isSlashRoutingSessionKey(sessionKey: string): boolean {
-  const raw = sessionKey.trim().toLowerCase();
-  if (!raw) {
-    return false;
-  }
-  const scoped = parseAgentSessionKey(raw)?.rest ?? raw;
-  return /^[^:]+:slash:[^:]+(?:$|:)/.test(scoped);
+  return (
+    isPairingPolicy(record.dmPolicy) ||
+    isPairingPolicy(asNullableObjectRecord(record.dm)?.policy) ||
+    Object.values(asNullableObjectRecord(record.accounts) ?? {}).some(hasPairingPolicy)
+  );
 }
 
 function shouldRequireOAuthDir(cfg: OpenClawConfig, env: NodeJS.ProcessEnv): boolean {
   if (env.OPENCLAW_OAUTH_DIR?.trim()) {
     return true;
   }
-  const channels = cfg.channels;
-  if (!isRecord(channels)) {
+  const channels = asNullableObjectRecord(cfg.channels);
+  if (!channels) {
     return false;
   }
-  // WhatsApp auth always uses the credentials tree.
-  if (isRecord(channels.whatsapp)) {
+  const withPersistedAuth = new Set(
+    listConfiguredChannelIdsForReadOnlyScope({
+      config: cfg,
+      env,
+    }),
+  );
+  const withoutPersistedAuth = new Set(
+    listConfiguredChannelIdsForReadOnlyScope({
+      config: cfg,
+      env,
+      includePersistedAuthState: false,
+    }),
+  );
+  if ([...withPersistedAuth].some((channelId) => !withoutPersistedAuth.has(channelId))) {
     return true;
   }
-  // Pairing allowlists are persisted under credentials/<channel>-allowFrom.json.
+  // Legacy pairing allowlists lived under credentials/<channel>-allowFrom.json;
+  // only channels with an effective plugin owner need that directory's repair hint.
   for (const [channelId, channelCfg] of Object.entries(channels)) {
-    if (channelId === "defaults" || channelId === "modelByChannel") {
+    const scopedChannelId = normalizeOptionalLowercaseString(channelId);
+    if (!scopedChannelId || !withPersistedAuth.has(scopedChannelId)) {
       continue;
     }
     if (hasPairingPolicy(channelCfg)) {
@@ -467,31 +241,294 @@ function shouldRequireOAuthDir(cfg: OpenClawConfig, env: NodeJS.ProcessEnv): boo
   return false;
 }
 
+export function detectStateIntegrityHealthIssues(
+  cfg: OpenClawConfig,
+  params?: {
+    configPath?: string;
+    env?: NodeJS.ProcessEnv;
+  },
+): StateIntegrityHealthIssue[] {
+  const issues: StateIntegrityHealthIssue[] = [];
+  const appendDetectedIssue = (issue: StateIntegrityHealthIssue | null) => {
+    if (issue) {
+      issues.push(issue);
+    }
+  };
+  const env = params?.env ?? process.env;
+  const homedir = () => resolveRequiredHomeDir(env, os.homedir);
+  const stateDir = resolveStateDir(env, homedir);
+  const oauthDir = resolveOAuthDir(env, stateDir);
+  const dirCandidates = resolveSessionRuntimeDirectories(cfg, env, homedir);
+  const requireOAuthDir = shouldRequireOAuthDir(cfg, env);
+
+  const macCloud = detectMacCloudSyncedStateDir(stateDir);
+  appendDetectedIssue(macCloud && { kind: "mac-cloud-state-dir", ...macCloud });
+
+  const windowsCloud = detectWindowsCloudSyncedStateDir(stateDir, env);
+  appendDetectedIssue(windowsCloud && { kind: "windows-cloud-state-dir", ...windowsCloud });
+
+  const linuxSd = detectLinuxSdBackedStateDir(stateDir);
+  appendDetectedIssue(linuxSd && { kind: "linux-sd-state-dir", ...linuxSd });
+
+  const linuxVolatile = detectLinuxVolatileStateDir(stateDir);
+  appendDetectedIssue(linuxVolatile && { kind: "linux-volatile-state-dir", ...linuxVolatile });
+
+  const stateDirExists = safeStatSync(stateDir)?.isDirectory() === true;
+  if (!stateDirExists) {
+    issues.push({ kind: "missing-state-dir", path: stateDir });
+  }
+
+  if (stateDirExists && !canWriteDir(stateDir)) {
+    const hint = dirPermissionHint(stateDir);
+    issues.push({
+      kind: "state-dir-not-writable",
+      path: stateDir,
+      ...(hint ? { hint } : {}),
+    });
+  }
+
+  if (stateDirExists && process.platform !== "win32") {
+    try {
+      const mode = readGroupOrWorldAccessibleMode(stateDir);
+      if (mode !== null) {
+        issues.push({ kind: "state-dir-too-open", path: stateDir, mode });
+      }
+    } catch {
+      // Legacy noteStateIntegrity reports stat failures. Structured findings
+      // are limited to actionable state that can be inspected safely.
+    }
+  }
+
+  if (
+    params?.configPath &&
+    safeStatSync(params.configPath)?.isFile() &&
+    process.platform !== "win32"
+  ) {
+    try {
+      const mode = readGroupOrWorldAccessibleMode(params.configPath);
+      if (mode !== null) {
+        issues.push({ kind: "config-file-too-open", path: params.configPath, mode });
+      }
+    } catch {
+      // See state-dir stat handling above.
+    }
+  }
+
+  if (stateDirExists) {
+    if (requireOAuthDir) {
+      dirCandidates.set(oauthDir, "OAuth dir");
+    }
+    for (const [dir, label] of dirCandidates) {
+      if (!safeStatSync(dir)?.isDirectory()) {
+        if (label === "OAuth dir") {
+          issues.push({ kind: "missing-runtime-dir", label, path: dir });
+          continue;
+        }
+        // Transcript-archive writers create session dirs lazily (session-accessor.sqlite-archive.ts),
+        // and readers tolerate ENOENT, so absence is healthy on fresh profiles.
+        continue;
+      }
+      if (!canWriteDir(dir)) {
+        const hint = dirPermissionHint(dir);
+        issues.push({
+          kind: "runtime-dir-not-writable",
+          label,
+          path: dir,
+          ...(hint ? { hint } : {}),
+        });
+      }
+    }
+  }
+
+  return issues;
+}
+
+export function stateIntegrityIssueToHealthFinding(
+  issue: StateIntegrityHealthIssue,
+): HealthFinding {
+  const finding = (
+    message: string,
+    fixHint: string,
+    severity: HealthFinding["severity"] = "warning",
+    target?: string,
+  ): HealthFinding => ({
+    checkId: STATE_INTEGRITY_CHECK_ID,
+    severity,
+    message,
+    path: issue.path,
+    ...(target !== undefined ? { target } : {}),
+    fixHint,
+  });
+  switch (issue.kind) {
+    case "mac-cloud-state-dir":
+      return finding(
+        `State directory is under macOS cloud-synced storage (${issue.storage}), which can cause slow I/O and sync races.`,
+        "Move OPENCLAW_STATE_DIR to local non-synced storage such as ~/.openclaw.",
+      );
+    case "windows-cloud-state-dir":
+      return finding(
+        `State directory is under Windows cloud-synced storage (${issue.storage}), which can cause slow I/O, sync races, and Files On-Demand dehydration.`,
+        "Move OPENCLAW_STATE_DIR to local non-synced storage such as %USERPROFILE%\\.openclaw.",
+      );
+    case "linux-sd-state-dir":
+      return finding(
+        `State directory appears to be on SD/eMMC storage (${issue.source}, ${issue.fsType}), which can hurt startup and durability.`,
+        "Move OPENCLAW_STATE_DIR to SSD/NVMe-backed storage.",
+        "warning",
+        issue.mountPoint,
+      );
+    case "linux-volatile-state-dir":
+      return finding(
+        `State directory is on volatile ${issue.fsType} storage and may disappear on reboot.`,
+        "Move OPENCLAW_STATE_DIR to persistent local storage.",
+        "warning",
+        issue.mountPoint,
+      );
+    case "missing-state-dir":
+      return finding(
+        "State directory is missing. Sessions, credentials, logs, and config are stored there.",
+        "Run `openclaw doctor --fix` to create the state directory.",
+        "error",
+      );
+    case "state-dir-not-writable":
+      return finding(
+        issue.hint
+          ? `State directory is not writable. ${issue.hint}`
+          : "State directory is not writable.",
+        "Run `openclaw doctor --fix` to repair state directory permissions.",
+        "error",
+      );
+    case "state-dir-too-open":
+      return finding(
+        "State directory permissions are too open. Recommend chmod 700.",
+        "Run `openclaw doctor --fix` to tighten state directory permissions.",
+      );
+    case "config-file-too-open":
+      return finding(
+        "Config file is group/world readable. Recommend chmod 600.",
+        "Run `openclaw doctor --fix` to tighten config file permissions.",
+      );
+    case "missing-runtime-dir":
+      return finding(
+        `${issue.label} is missing.`,
+        "Run `openclaw doctor --fix` to create missing runtime state directories.",
+      );
+    case "runtime-dir-not-writable":
+      return finding(
+        issue.hint
+          ? `${issue.label} is not writable. ${issue.hint}`
+          : `${issue.label} is not writable.`,
+        "Run `openclaw doctor --fix` to repair runtime state directory permissions.",
+        "error",
+      );
+  }
+  return issue satisfies never;
+}
+
+export function stateIntegrityIssueToRepairEffect(
+  issue: StateIntegrityHealthIssue,
+): HealthRepairEffect {
+  const effect = (
+    action: string,
+    dryRunSafe = false,
+    kind: HealthRepairEffect["kind"] = "state",
+  ): HealthRepairEffect => ({ kind, action, target: issue.path, dryRunSafe });
+  switch (issue.kind) {
+    case "mac-cloud-state-dir":
+    case "windows-cloud-state-dir":
+    case "linux-sd-state-dir":
+    case "linux-volatile-state-dir":
+      return effect("would-recommend-moving-state-dir", true);
+    case "missing-state-dir":
+      return effect("would-create-state-dir");
+    case "state-dir-not-writable":
+    case "state-dir-too-open":
+      return effect("would-repair-state-dir-permissions");
+    case "config-file-too-open":
+      return effect("would-tighten-config-file-permissions", false, "file");
+    case "missing-runtime-dir":
+      return effect("would-create-runtime-state-dir");
+    case "runtime-dir-not-writable":
+      return effect("would-repair-runtime-state-dir-permissions");
+  }
+  return issue satisfies never;
+}
+
+/** Emits state integrity warnings and applies selected runtime repairs. */
 export async function noteStateIntegrity(
   cfg: OpenClawConfig,
-  prompter: DoctorPrompterLike,
+  prompter: Pick<DoctorPrompter, "confirmRuntimeRepair">,
   configPath?: string,
+  options?: { stateDirExistedAtStart?: boolean },
 ) {
   const warnings: string[] = [];
   const changes: string[] = [];
   const env = process.env;
   const homedir = () => resolveRequiredHomeDir(env, os.homedir);
   const stateDir = resolveStateDir(env, homedir);
-  const defaultStateDir = path.join(homedir(), ".openclaw");
   const oauthDir = resolveOAuthDir(env, stateDir);
-  const agentId = resolveDefaultAgentId(cfg);
-  const sessionsDir = resolveSessionTranscriptsDirForAgent(agentId, env, homedir);
-  const storePath = resolveStorePath(cfg.session?.store, { agentId });
-  const storeDir = path.dirname(storePath);
-  const absoluteStorePath = path.resolve(storePath);
+  const dirCandidates = resolveSessionRuntimeDirectories(cfg, env, homedir);
   const displayStateDir = shortenHomePath(stateDir);
   const displayOauthDir = shortenHomePath(oauthDir);
-  const displaySessionsDir = shortenHomePath(sessionsDir);
-  const displayStoreDir = shortenHomePath(storeDir);
   const displayConfigPath = configPath ? shortenHomePath(configPath) : undefined;
   const requireOAuthDir = shouldRequireOAuthDir(cfg, env);
   const cloudSyncedStateDir = detectMacCloudSyncedStateDir(stateDir);
+  const windowsCloudSyncedStateDir = detectWindowsCloudSyncedStateDir(stateDir);
   const linuxSdBackedStateDir = detectLinuxSdBackedStateDir(stateDir);
+  const linuxVolatileStateDir = detectLinuxVolatileStateDir(stateDir);
+  const repairWritableDirectory = async (
+    dir: string,
+    displayDir: string,
+    label?: RuntimeDirLabel,
+  ) => {
+    if (canWriteDir(dir)) {
+      return;
+    }
+    warnings.push(`- ${label ?? "State directory"} not writable (${displayDir}).`);
+    const hint = dirPermissionHint(dir);
+    if (hint) {
+      warnings.push(`  ${hint}`);
+    }
+    if (
+      await prompter.confirmRuntimeRepair({
+        message: `Repair permissions on ${label ?? displayDir}?`,
+        initialValue: true,
+      })
+    ) {
+      try {
+        fs.chmodSync(dir, (fs.statSync(dir).mode & 0o777) | 0o700);
+        changes.push(`- Repaired permissions on ${label ? `${label}: ` : ""}${displayDir}`);
+      } catch (err) {
+        warnings.push(`- Failed to repair ${displayDir}: ${String(err)}`);
+      }
+    }
+  };
+  const tightenPermissions = async (
+    targetPath: string,
+    displayPath: string,
+    mode: number,
+    warning: string,
+    failureLabel: string,
+  ) => {
+    const octalMode = mode.toString(8);
+    try {
+      if (readGroupOrWorldAccessibleMode(targetPath) === null) {
+        return;
+      }
+      warnings.push(warning);
+      if (
+        await prompter.confirmRuntimeRepair({
+          message: `Tighten permissions on ${displayPath} to ${octalMode}?`,
+          initialValue: true,
+        })
+      ) {
+        fs.chmodSync(targetPath, mode);
+        changes.push(`- Tightened permissions on ${displayPath} to ${octalMode}`);
+      }
+    } catch (err) {
+      warnings.push(`- Failed to read ${failureLabel}: ${String(err)}`);
+    }
+  };
 
   if (cloudSyncedStateDir) {
     warnings.push(
@@ -503,11 +540,24 @@ export async function noteStateIntegrity(
       ].join("\n"),
     );
   }
+  if (windowsCloudSyncedStateDir) {
+    warnings.push(
+      formatWindowsCloudSyncedStateDirWarning(displayStateDir, windowsCloudSyncedStateDir),
+    );
+  }
   if (linuxSdBackedStateDir) {
     warnings.push(formatLinuxSdBackedStateDirWarning(displayStateDir, linuxSdBackedStateDir));
   }
+  if (linuxVolatileStateDir) {
+    warnings.push(formatLinuxVolatileStateDirWarning(displayStateDir, linuxVolatileStateDir));
+  }
 
-  let stateDirExists = existsDir(stateDir);
+  let stateDirExists = safeStatSync(stateDir)?.isDirectory() === true;
+  if (stateDirExists && options?.stateDirExistedAtStart === false) {
+    warnings.push(
+      `- State directory was missing at doctor start and was initialized during startup checks (${displayStateDir}).`,
+    );
+  }
   if (!stateDirExists) {
     warnings.push(
       `- CRITICAL: state directory missing (${displayStateDir}). Sessions, credentials, logs, and config are stored there.`,
@@ -517,7 +567,7 @@ export async function noteStateIntegrity(
         "- Gateway is in remote mode; run doctor on the remote host where the gateway runs.",
       );
     }
-    const create = await prompter.confirmSkipInNonInteractive({
+    const create = await prompter.confirmRuntimeRepair({
       message: `Create ${displayStateDir} now?`,
       initialValue: false,
     });
@@ -532,113 +582,45 @@ export async function noteStateIntegrity(
     }
   }
 
-  if (stateDirExists && !canWriteDir(stateDir)) {
-    warnings.push(`- State directory not writable (${displayStateDir}).`);
-    const hint = dirPermissionHint(stateDir);
-    if (hint) {
-      warnings.push(`  ${hint}`);
-    }
-    const repair = await prompter.confirmSkipInNonInteractive({
-      message: `Repair permissions on ${displayStateDir}?`,
-      initialValue: true,
-    });
-    if (repair) {
-      try {
-        const stat = fs.statSync(stateDir);
-        const target = addUserRwx(stat.mode);
-        fs.chmodSync(stateDir, target);
-        changes.push(`- Repaired permissions on ${displayStateDir}`);
-      } catch (err) {
-        warnings.push(`- Failed to repair ${displayStateDir}: ${String(err)}`);
-      }
-    }
+  if (stateDirExists) {
+    await repairWritableDirectory(stateDir, displayStateDir);
   }
   if (stateDirExists && process.platform !== "win32") {
-    try {
-      const dirLstat = fs.lstatSync(stateDir);
-      const isDirSymlink = dirLstat.isSymbolicLink();
-      // For symlinks, check the resolved target permissions instead of the
-      // symlink itself (which always reports 777). Skip the warning only when
-      // the target lives in a known immutable store (e.g. /nix/store/).
-      const stat = isDirSymlink ? fs.statSync(stateDir) : dirLstat;
-      const resolvedDir = isDirSymlink ? fs.realpathSync(stateDir) : stateDir;
-      const isImmutableStore = resolvedDir.startsWith("/nix/store/");
-      if (!isImmutableStore && (stat.mode & 0o077) !== 0) {
-        warnings.push(
-          `- State directory permissions are too open (${displayStateDir}). Recommend chmod 700.`,
-        );
-        const tighten = await prompter.confirmSkipInNonInteractive({
-          message: `Tighten permissions on ${displayStateDir} to 700?`,
-          initialValue: true,
-        });
-        if (tighten) {
-          fs.chmodSync(stateDir, 0o700);
-          changes.push(`- Tightened permissions on ${displayStateDir} to 700`);
-        }
-      }
-    } catch (err) {
-      warnings.push(`- Failed to read ${displayStateDir} permissions: ${String(err)}`);
-    }
+    await tightenPermissions(
+      stateDir,
+      displayStateDir,
+      0o700,
+      `- State directory permissions are too open (${displayStateDir}). Recommend chmod 700.`,
+      `${displayStateDir} permissions`,
+    );
   }
 
-  if (configPath && existsFile(configPath) && process.platform !== "win32") {
-    try {
-      const configLstat = fs.lstatSync(configPath);
-      const isSymlink = configLstat.isSymbolicLink();
-      // For symlinks, check the resolved target permissions. Skip the warning
-      // only when the target lives in an immutable store (e.g. /nix/store/).
-      const stat = isSymlink ? fs.statSync(configPath) : configLstat;
-      const resolvedConfig = isSymlink ? fs.realpathSync(configPath) : configPath;
-      const isImmutableConfig = resolvedConfig.startsWith("/nix/store/");
-      if (!isImmutableConfig && (stat.mode & 0o077) !== 0) {
-        warnings.push(
-          `- Config file is group/world readable (${displayConfigPath ?? configPath}). Recommend chmod 600.`,
-        );
-        const tighten = await prompter.confirmSkipInNonInteractive({
-          message: `Tighten permissions on ${displayConfigPath ?? configPath} to 600?`,
-          initialValue: true,
-        });
-        if (tighten) {
-          fs.chmodSync(configPath, 0o600);
-          changes.push(`- Tightened permissions on ${displayConfigPath ?? configPath} to 600`);
-        }
-      }
-    } catch (err) {
-      warnings.push(
-        `- Failed to read config permissions (${displayConfigPath ?? configPath}): ${String(err)}`,
-      );
-    }
+  if (configPath && safeStatSync(configPath)?.isFile() && process.platform !== "win32") {
+    await tightenPermissions(
+      configPath,
+      displayConfigPath ?? configPath,
+      0o600,
+      `- Config file is group/world readable (${displayConfigPath ?? configPath}). Recommend chmod 600.`,
+      `config permissions (${displayConfigPath ?? configPath})`,
+    );
   }
 
   if (stateDirExists) {
-    const dirCandidates = new Map<string, string>();
-    dirCandidates.set(sessionsDir, "Sessions dir");
-    dirCandidates.set(storeDir, "Session store dir");
     if (requireOAuthDir) {
       dirCandidates.set(oauthDir, "OAuth dir");
-    } else if (!existsDir(oauthDir)) {
+    } else if (!safeStatSync(oauthDir)?.isDirectory()) {
       warnings.push(
         `- OAuth dir not present (${displayOauthDir}). Skipping create because no WhatsApp/pairing channel config is active.`,
       );
     }
-    const displayDirFor = (dir: string) => {
-      if (dir === sessionsDir) {
-        return displaySessionsDir;
-      }
-      if (dir === storeDir) {
-        return displayStoreDir;
-      }
-      if (dir === oauthDir) {
-        return displayOauthDir;
-      }
-      return shortenHomePath(dir);
-    };
-
     for (const [dir, label] of dirCandidates) {
-      const displayDir = displayDirFor(dir);
-      if (!existsDir(dir)) {
-        warnings.push(`- CRITICAL: ${label} missing (${displayDir}).`);
-        const create = await prompter.confirmSkipInNonInteractive({
+      const displayDir = shortenHomePath(dir);
+      if (!safeStatSync(dir)?.isDirectory()) {
+        if (label !== "OAuth dir") {
+          continue;
+        }
+        warnings.push(`- ${label} missing (${displayDir}).`);
+        const create = await prompter.confirmRuntimeRepair({
           message: `Create ${label} at ${displayDir}?`,
           initialValue: true,
         });
@@ -652,150 +634,197 @@ export async function noteStateIntegrity(
         }
         continue;
       }
-      if (!canWriteDir(dir)) {
-        warnings.push(`- ${label} not writable (${displayDir}).`);
-        const hint = dirPermissionHint(dir);
-        if (hint) {
-          warnings.push(`  ${hint}`);
-        }
-        const repair = await prompter.confirmSkipInNonInteractive({
-          message: `Repair permissions on ${label}?`,
-          initialValue: true,
-        });
-        if (repair) {
-          try {
-            const stat = fs.statSync(dir);
-            const target = addUserRwx(stat.mode);
-            fs.chmodSync(dir, target);
-            changes.push(`- Repaired permissions on ${label}: ${displayDir}`);
-          } catch (err) {
-            warnings.push(`- Failed to repair ${displayDir}: ${String(err)}`);
-          }
-        }
-      }
+      await repairWritableDirectory(dir, displayDir, label);
     }
   }
 
-  const extraStateDirs = new Set<string>();
-  if (path.resolve(stateDir) !== path.resolve(defaultStateDir)) {
-    if (existsDir(defaultStateDir)) {
-      extraStateDirs.add(defaultStateDir);
-    }
-  }
-  for (const other of findOtherStateDirs(stateDir)) {
-    extraStateDirs.add(other);
-  }
-  if (extraStateDirs.size > 0) {
+  const orphanAgentDirs = listOrphanAgentDirs(cfg, stateDir, (agentsRoot, error) => {
+    warnings.push(
+      `- Could not scan ${shortenHomePath(agentsRoot)} for orphan agent directories: ${shortenHomeInString(formatErrorMessage(error))}. Check the directory's permissions and owner, then rerun openclaw doctor.`,
+    );
+  });
+  if (orphanAgentDirs.length > 0) {
+    const labels = orphanAgentDirs
+      .slice(0, 3)
+      .map(({ dirName, agentId }) =>
+        dirName === agentId ? agentId : `${dirName} (id ${agentId})`,
+      );
+    const remaining = orphanAgentDirs.length - labels.length;
+    const authoredAgentRosterPath =
+      readAgentRosterProperty(cfg)?.kind === "list" ? "agents.list" : "agents.entries";
     warnings.push(
       [
-        "- Multiple state directories detected. This can split session history.",
-        ...Array.from(extraStateDirs).map((dir) => `  - ${shortenHomePath(dir)}`),
-        `  Active state dir: ${displayStateDir}`,
+        `- Found ${countLabel(orphanAgentDirs.length, "agent directory", "agent directories")} on disk without a matching ${authoredAgentRosterPath} entry.`,
+        "  These agents can still have sessions/auth state on disk, but config-driven routing, identity, and model selection will ignore them.",
+        `  Examples: ${labels.join(", ")}${remaining > 0 ? `, and ${remaining} more` : ""}`,
+        `  Restore the missing ${authoredAgentRosterPath} entries, or retire an agent that is no longer needed with ${formatCliCommand(`openclaw agents delete ${orphanAgentDirs[0]!.agentId}`, env)}, which also removes its database registration. If that reports the agent not found, it has no registration and its directory can be removed by hand from ${shortenHomePath(path.join(stateDir, "agents"))}.`,
       ].join("\n"),
     );
   }
-
-  const store = loadSessionStore(storePath);
-  const sessionPathOpts = resolveSessionFilePathOptions({ agentId, storePath });
-  const entries = Object.entries(store).filter(([, entry]) => entry && typeof entry === "object");
-  if (entries.length > 0) {
-    const recent = entries
-      .slice()
-      .toSorted((a, b) => {
-        const aUpdated = typeof a[1].updatedAt === "number" ? a[1].updatedAt : 0;
-        const bUpdated = typeof b[1].updatedAt === "number" ? b[1].updatedAt : 0;
-        return bUpdated - aUpdated;
-      })
-      .slice(0, 5);
-    const recentTranscriptCandidates = recent.filter(([key]) => !isSlashRoutingSessionKey(key));
-    const missing = recentTranscriptCandidates.filter(([, entry]) => {
-      const sessionId = entry.sessionId;
-      if (!sessionId) {
-        return false;
-      }
-      const transcriptPath = resolveSessionFilePath(sessionId, entry, sessionPathOpts);
-      return !existsFile(transcriptPath);
-    });
-    if (missing.length > 0) {
-      warnings.push(
-        [
-          `- ${missing.length}/${recentTranscriptCandidates.length} recent sessions are missing transcripts.`,
-          `  Verify sessions in store: ${formatCliCommand(`openclaw sessions --store "${absoluteStorePath}"`)}`,
-          `  Preview cleanup impact: ${formatCliCommand(`openclaw sessions cleanup --store "${absoluteStorePath}" --dry-run`)}`,
-          `  Prune missing entries: ${formatCliCommand(`openclaw sessions cleanup --store "${absoluteStorePath}" --enforce --fix-missing`)}`,
-        ].join("\n"),
-      );
-    }
-
-    const mainKey = resolveMainSessionKey(cfg);
-    const mainEntry = store[mainKey];
-    if (mainEntry?.sessionId) {
-      const transcriptPath = resolveSessionFilePath(
-        mainEntry.sessionId,
-        mainEntry,
-        sessionPathOpts,
-      );
-      if (!existsFile(transcriptPath)) {
-        warnings.push(
-          `- Main session transcript missing (${shortenHomePath(transcriptPath)}). History will appear to reset.`,
-        );
-      } else {
-        const lineCount = countJsonlLines(transcriptPath);
-        if (lineCount <= 1) {
-          warnings.push(
-            `- Main session transcript has only ${lineCount} line. Session history may not be appending.`,
-          );
-        }
-      }
-    }
+  if (stateDirExists) {
+    warnings.push(...collectRetainedUnconfiguredAgentDatabaseWarnings({ cfg, env }));
   }
 
-  if (existsDir(sessionsDir)) {
-    const referencedTranscriptPaths = new Set<string>();
-    for (const [, entry] of entries) {
-      if (!entry?.sessionId) {
+  const compatibilityAgentId = resolveSessionStoreCompatibilityAgentId(cfg);
+  const pending = readDeferredPluginMigrations({ env });
+  const isRetained = createRetainedAgentDatabaseMatcher(env, () =>
+    resolveConfiguredAgentDatabaseTargets(cfg, { env }),
+  );
+  const sessionTargets = resolveSessionStoreTargets(cfg, { allAgents: true }, { env }).toSorted(
+    (left, right) =>
+      left.agentId === compatibilityAgentId ? -1 : right.agentId === compatibilityAgentId ? 1 : 0,
+  );
+  const pluginStateOwners = await preparePluginSessionStateDoctorScan({ cfg, env });
+
+  const inspectAgentSessionIntegrity = async (
+    target: SessionStoreTarget,
+    inspectLegacyStore: boolean,
+  ) => {
+    const { agentId, storePath } = target;
+    const absoluteStorePath = path.resolve(storePath);
+
+    const sqliteStorePath = resolveSqliteTargetFromSessionStorePath(absoluteStorePath, {
+      agentId,
+      defaultAgentId: compatibilityAgentId,
+      env,
+    }).path;
+    if (isRetained(sqliteStorePath, agentId)) {
+      return;
+    }
+    const legacyStore =
+      inspectLegacyStore &&
+      safeStatSync(absoluteStorePath)?.isFile() &&
+      !preserveDeferredPluginSessionSource({ cfg, env, target, pending })
+        ? loadLegacySessionStore(absoluteStorePath)
+        : {};
+    const legacyEntries = Object.entries(legacyStore).filter(
+      (candidate): candidate is [string, SessionEntry] =>
+        candidate[1] != null && typeof candidate[1] === "object",
+    );
+    const legacySessionKeys = new Set(legacyEntries.map(([sessionKey]) => sessionKey));
+    const sqliteSessionKeys = new Set<string>();
+    const isSessionKeyOccupied = (sessionKey: string) =>
+      sqliteSessionKeys.has(sessionKey) || legacySessionKeys.has(sessionKey);
+    const mainKey = resolveCanonicalMainSessionKey({
+      agentId,
+      mainKey: cfg.session?.mainKey,
+      sessionScope: cfg.session?.scope,
+    });
+    const sqlitePluginStateScanner = createPluginSessionStateDoctorScanner({
+      agentId,
+      cfg,
+      env,
+      owners: pluginStateOwners,
+    });
+    const legacyPluginStateScanner = createPluginSessionStateDoctorScanner({
+      agentId,
+      cfg,
+      env,
+      owners: pluginStateOwners,
+    });
+    let mainEntry: SessionEntry | undefined;
+    const inspectMergedEntry = (sessionKey: string, entry: SessionEntry) => {
+      if (sessionKey === mainKey) {
+        mainEntry = entry;
+      }
+    };
+    const sqliteEntryCount = scanDoctorSessionEntriesStrict(
+      { agentId, storePath: sqliteStorePath },
+      ({ entry, sessionKey }) => {
+        sqliteSessionKeys.add(sessionKey);
+        sqlitePluginStateScanner.scanEntry(sessionKey, entry);
+        inspectMergedEntry(sessionKey, entry);
+      },
+    );
+    for (const [sessionKey, entry] of legacyEntries) {
+      if (sqliteSessionKeys.has(sessionKey)) {
         continue;
       }
-      try {
-        referencedTranscriptPaths.add(
-          path.resolve(resolveSessionFilePath(entry.sessionId, entry, sessionPathOpts)),
-        );
-      } catch {
-        // ignore invalid legacy paths
-      }
+      legacyPluginStateScanner.scanEntry(sessionKey, entry);
+      inspectMergedEntry(sessionKey, entry);
     }
-    const sessionDirEntries = fs.readdirSync(sessionsDir, { withFileTypes: true });
-    const orphanTranscriptPaths = sessionDirEntries
-      .filter((entry) => entry.isFile() && isPrimarySessionTranscriptFileName(entry.name))
-      .map((entry) => path.resolve(path.join(sessionsDir, entry.name)))
-      .filter((filePath) => !referencedTranscriptPaths.has(filePath));
-    if (orphanTranscriptPaths.length > 0) {
-      warnings.push(
-        `- Found ${orphanTranscriptPaths.length} orphan transcript file(s) in ${displaySessionsDir}. They are not referenced by sessions.json and can consume disk over time.`,
-      );
-      const archiveOrphans = await prompter.confirmSkipInNonInteractive({
-        message: `Archive ${orphanTranscriptPaths.length} orphan transcript file(s) in ${displaySessionsDir}?`,
-        initialValue: false,
+    const sessionPathOpts = resolveSessionFilePathOptions({ agentId, storePath });
+    // Session SQLite migration owns legacy transcript validation and archival.
+    // Repeating it here turns healthy pending imports into integrity warnings.
+    if (sqliteEntryCount > 0 || legacyEntries.length > 0) {
+      await runPluginSessionStateDoctorRepairs({
+        scan: await sqlitePluginStateScanner.result(),
+        store: { kind: "sqlite", agentId, path: sqliteStorePath },
+        prompter,
+        warnings,
+        changes,
       });
-      if (archiveOrphans) {
-        let archived = 0;
-        const archivedAt = formatSessionArchiveTimestamp();
-        for (const orphanPath of orphanTranscriptPaths) {
-          const archivedPath = `${orphanPath}.deleted.${archivedAt}`;
-          try {
-            fs.renameSync(orphanPath, archivedPath);
-            archived += 1;
-          } catch (err) {
+      await runPluginSessionStateDoctorRepairs({
+        scan: await legacyPluginStateScanner.result(),
+        store: { kind: "legacy", path: absoluteStorePath },
+        prompter,
+        warnings,
+        changes,
+      });
+      if (sqliteSessionKeys.has(mainKey)) {
+        mainEntry = loadExactSessionEntryReadOnly({
+          agentId,
+          sessionKey: mainKey,
+          storePath: sqliteStorePath,
+        })?.entry;
+      }
+
+      const heartbeatMainMoved = await repairHeartbeatPoisonedMainSession({
+        mainKey,
+        mainEntry,
+        isSessionKeyOccupied,
+        store: sqliteSessionKeys.has(mainKey)
+          ? { kind: "sqlite", agentId, path: sqliteStorePath }
+          : { kind: "legacy", path: absoluteStorePath },
+        stateDir,
+        sessionPathOpts,
+        prompter,
+        warnings,
+        changes,
+      });
+
+      // SQLite-owned transcripts live in the agent DB after import.
+      // Do not require the archived legacy JSONL for those sessions.
+      if (!heartbeatMainMoved && mainEntry?.sessionId && !sqliteSessionKeys.has(mainKey)) {
+        const transcriptPath = resolveSessionFilePathCore(
+          mainEntry.sessionId,
+          mainEntry,
+          sessionPathOpts,
+        );
+        if (!safeStatSync(transcriptPath)?.isFile()) {
+          warnings.push(
+            `- Main session transcript missing (${shortenHomePath(transcriptPath)}). History will appear to reset.`,
+          );
+        } else {
+          const lineCount = countJsonlLines(transcriptPath);
+          if (lineCount <= 1) {
             warnings.push(
-              `- Failed to archive orphan transcript ${shortenHomePath(orphanPath)}: ${String(err)}`,
+              `- Main session transcript has only ${lineCount} line. Session history may not be appending.`,
             );
           }
         }
-        if (archived > 0) {
-          changes.push(`- Archived ${archived} orphan transcript file(s) in ${displaySessionsDir}`);
-        }
       }
     }
+  };
+
+  // A fixed store can map to several agent-owned SQLite targets but only one legacy JSON file.
+  // Scan that file once under the compatibility owner so full-store work is not repeated.
+  const inspectedLegacyStores = new Set<string>();
+  for (const target of sessionTargets) {
+    if (
+      isRetained(target.storePath, target.agentId) ||
+      readAgentDatabaseAdmissionRefusal(target.agentId, { env })
+    ) {
+      continue;
+    }
+    const legacyStorePath = path.resolve(target.storePath);
+    const inspectLegacyStore =
+      !legacyStorePath.endsWith(".sqlite") && !inspectedLegacyStores.has(legacyStorePath);
+    await inspectAgentSessionIntegrity(target, inspectLegacyStore);
+    inspectedLegacyStores.add(legacyStorePath);
+  }
+  for (const warning of await describeHeartbeatSessionTargetIssues(cfg)) {
+    warnings.push(warning);
   }
 
   if (warnings.length > 0) {
@@ -804,22 +833,4 @@ export async function noteStateIntegrity(
   if (changes.length > 0) {
     note(changes.join("\n"), "Doctor changes");
   }
-}
-
-export function noteWorkspaceBackupTip(workspaceDir: string) {
-  if (!existsDir(workspaceDir)) {
-    return;
-  }
-  const gitMarker = path.join(workspaceDir, ".git");
-  if (fs.existsSync(gitMarker)) {
-    return;
-  }
-  note(
-    [
-      "- Tip: back up the workspace in a private git repo (GitHub or GitLab).",
-      "- Keep ~/.openclaw out of git; it contains credentials and session history.",
-      "- Details: /concepts/agent-workspace#git-backup-recommended",
-    ].join("\n"),
-    "Workspace",
-  );
 }

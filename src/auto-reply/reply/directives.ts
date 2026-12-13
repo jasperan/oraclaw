@@ -1,192 +1,116 @@
-import { escapeRegExp } from "../../utils.js";
-import type { NoticeLevel, ReasoningLevel } from "../thinking.js";
+import { escapeRegExp } from "../../shared/regexp.js";
 import {
+  type ReasoningLevel,
   type ElevatedLevel,
+  normalizeFastMode,
   normalizeElevatedLevel,
-  normalizeNoticeLevel,
   normalizeReasoningLevel,
+  normalizeTraceLevel,
   normalizeThinkLevel,
   normalizeVerboseLevel,
   type ThinkLevel,
   type VerboseLevel,
-} from "../thinking.js";
+} from "../thinking.shared.js";
+import {
+  removeDirectiveSpan,
+  skipDirectiveArgPrefix,
+  type DirectiveRemoval,
+} from "./directive-parsing.js";
 
-type ExtractedLevel<T> = {
+type NamedLevelDirective<T, Field extends string> = {
   cleaned: string;
-  level?: T;
   rawLevel?: string;
   hasDirective: boolean;
+} & {
+  [Key in Field]?: T;
 };
 
-const matchLevelDirective = (
-  body: string,
-  names: string[],
-): { start: number; end: number; rawLevel?: string } | null => {
-  const namePattern = names.map(escapeRegExp).join("|");
-  const match = body.match(new RegExp(`(?:^|\\s)\\/(?:${namePattern})(?=$|\\s|:)`, "i"));
-  if (!match || match.index === undefined) {
-    return null;
-  }
-  const start = match.index;
-  let end = match.index + match[0].length;
-  let i = end;
-  while (i < body.length && /\s/.test(body[i])) {
-    i += 1;
-  }
-  if (body[i] === ":") {
-    i += 1;
-    while (i < body.length && /\s/.test(body[i])) {
-      i += 1;
-    }
-  }
-  const argStart = i;
-  while (i < body.length && /[A-Za-z-]/.test(body[i])) {
-    i += 1;
-  }
-  const rawLevel = i > argStart ? body.slice(argStart, i) : undefined;
-  end = i;
-  return { start, end, rawLevel };
+type LevelDirectiveParseOptions = {
+  strict?: boolean;
+  onRemove?: DirectiveRemoval;
 };
 
-const extractLevelDirective = <T>(
-  body: string,
-  names: string[],
+function createLevelDirectiveExtractor<T, Field extends string>(
+  names: readonly string[],
+  field: Field,
   normalize: (raw?: string) => T | undefined,
-): ExtractedLevel<T> => {
-  const match = matchLevelDirective(body, names);
-  if (!match) {
-    return { cleaned: body.trim(), hasDirective: false };
-  }
-  const rawLevel = match.rawLevel;
-  const level = normalize(rawLevel);
-  const cleaned = body
-    .slice(0, match.start)
-    .concat(" ")
-    .concat(body.slice(match.end))
-    .replace(/\s+/g, " ")
-    .trim();
-  return {
-    cleaned,
-    level,
-    rawLevel,
-    hasDirective: true,
-  };
-};
-
-const extractSimpleDirective = (
-  body: string,
-  names: string[],
-): { cleaned: string; hasDirective: boolean } => {
+  spacedAlias?: RegExp,
+): (body?: string, options?: LevelDirectiveParseOptions) => NamedLevelDirective<T, Field> {
   const namePattern = names.map(escapeRegExp).join("|");
-  const match = body.match(
-    new RegExp(`(?:^|\\s)\\/(?:${namePattern})(?=$|\\s|:)(?:\\s*:\\s*)?`, "i"),
-  );
-  const cleaned = match ? body.replace(match[0], " ").replace(/\s+/g, " ").trim() : body.trim();
-  return {
-    cleaned,
-    hasDirective: Boolean(match),
-  };
-};
-
-export function extractThinkDirective(body?: string): {
-  cleaned: string;
-  thinkLevel?: ThinkLevel;
-  rawLevel?: string;
-  hasDirective: boolean;
-} {
-  if (!body) {
-    return { cleaned: "", hasDirective: false };
-  }
-  const extracted = extractLevelDirective(body, ["thinking", "think", "t"], normalizeThinkLevel);
-  return {
-    cleaned: extracted.cleaned,
-    thinkLevel: extracted.level,
-    rawLevel: extracted.rawLevel,
-    hasDirective: extracted.hasDirective,
-  };
-}
-
-export function extractVerboseDirective(body?: string): {
-  cleaned: string;
-  verboseLevel?: VerboseLevel;
-  rawLevel?: string;
-  hasDirective: boolean;
-} {
-  if (!body) {
-    return { cleaned: "", hasDirective: false };
-  }
-  const extracted = extractLevelDirective(body, ["verbose", "v"], normalizeVerboseLevel);
-  return {
-    cleaned: extracted.cleaned,
-    verboseLevel: extracted.level,
-    rawLevel: extracted.rawLevel,
-    hasDirective: extracted.hasDirective,
+  const pattern = new RegExp(`(?<!\\S)\\/(?:${namePattern})(?=$|\\s|:)`, "i");
+  return (body, options) => {
+    if (!body) {
+      return { cleaned: "", hasDirective: false } as NamedLevelDirective<T, Field>;
+    }
+    const match = pattern.exec(body);
+    let cleaned = body;
+    let rawLevel: string | undefined;
+    if (match) {
+      const start = match.index;
+      const directiveEnd = start + match[0].length;
+      const prefixEnd = directiveEnd + skipDirectiveArgPrefix(body.slice(directiveEnd));
+      const remainder = body.slice(prefixEnd);
+      const argument =
+        spacedAlias?.exec(remainder) ??
+        (options?.strict ? /^\s*(\S+)/ : /^\s*([\w-]+)/).exec(remainder);
+      const end = prefixEnd + (argument?.[0].length ?? 0);
+      const candidate = argument?.[1];
+      if (
+        candidate !== undefined &&
+        (options?.strict ||
+          normalize(candidate) !== undefined ||
+          body.slice(end).trim().length === 0)
+      ) {
+        rawLevel = candidate;
+      }
+      cleaned = removeDirectiveSpan(
+        body,
+        start,
+        rawLevel === undefined ? prefixEnd : end,
+        options?.onRemove,
+      );
+    }
+    return {
+      cleaned,
+      [field]: match ? normalize(rawLevel) : undefined,
+      rawLevel,
+      hasDirective: match !== null,
+    } as NamedLevelDirective<T, Field>;
   };
 }
 
-export function extractNoticeDirective(body?: string): {
-  cleaned: string;
-  noticeLevel?: NoticeLevel;
-  rawLevel?: string;
-  hasDirective: boolean;
-} {
-  if (!body) {
-    return { cleaned: "", hasDirective: false };
-  }
-  const extracted = extractLevelDirective(body, ["notice", "notices"], normalizeNoticeLevel);
-  return {
-    cleaned: extracted.cleaned,
-    noticeLevel: extracted.level,
-    rawLevel: extracted.rawLevel,
-    hasDirective: extracted.hasDirective,
-  };
-}
+export const extractThinkDirective = createLevelDirectiveExtractor(
+  ["thinking", "think", "t"],
+  "thinkLevel",
+  normalizeThinkLevel,
+  /^\s*(extra\s+high)(?=$|\s)/i,
+);
+export const extractVerboseDirective = createLevelDirectiveExtractor(
+  ["verbose", "v"],
+  "verboseLevel",
+  normalizeVerboseLevel,
+);
+export const extractTraceDirective = createLevelDirectiveExtractor(
+  ["trace"],
+  "traceLevel",
+  normalizeTraceLevel,
+);
+export const extractFastDirective = createLevelDirectiveExtractor(
+  ["fast"],
+  "fastMode",
+  normalizeFastMode,
+);
+export const extractElevatedDirective = createLevelDirectiveExtractor(
+  ["elevated", "elev"],
+  "elevatedLevel",
+  normalizeElevatedLevel,
+);
+export const extractReasoningDirective = createLevelDirectiveExtractor(
+  ["reasoning", "reason"],
+  "reasoningLevel",
+  normalizeReasoningLevel,
+);
 
-export function extractElevatedDirective(body?: string): {
-  cleaned: string;
-  elevatedLevel?: ElevatedLevel;
-  rawLevel?: string;
-  hasDirective: boolean;
-} {
-  if (!body) {
-    return { cleaned: "", hasDirective: false };
-  }
-  const extracted = extractLevelDirective(body, ["elevated", "elev"], normalizeElevatedLevel);
-  return {
-    cleaned: extracted.cleaned,
-    elevatedLevel: extracted.level,
-    rawLevel: extracted.rawLevel,
-    hasDirective: extracted.hasDirective,
-  };
-}
-
-export function extractReasoningDirective(body?: string): {
-  cleaned: string;
-  reasoningLevel?: ReasoningLevel;
-  rawLevel?: string;
-  hasDirective: boolean;
-} {
-  if (!body) {
-    return { cleaned: "", hasDirective: false };
-  }
-  const extracted = extractLevelDirective(body, ["reasoning", "reason"], normalizeReasoningLevel);
-  return {
-    cleaned: extracted.cleaned,
-    reasoningLevel: extracted.level,
-    rawLevel: extracted.rawLevel,
-    hasDirective: extracted.hasDirective,
-  };
-}
-
-export function extractStatusDirective(body?: string): {
-  cleaned: string;
-  hasDirective: boolean;
-} {
-  if (!body) {
-    return { cleaned: "", hasDirective: false };
-  }
-  return extractSimpleDirective(body, ["status"]);
-}
-
-export type { ElevatedLevel, NoticeLevel, ReasoningLevel, ThinkLevel, VerboseLevel };
+export type { ElevatedLevel, ReasoningLevel, ThinkLevel, VerboseLevel };
 export { extractExecDirective } from "./exec/directive.js";
+export { extractStatusDirective } from "./reply-inline.js";

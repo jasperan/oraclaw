@@ -1,10 +1,47 @@
+import "../test-utils/prepare-compiled-subprocesses.js";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { PassThrough, Readable } from "node:stream";
+import { __setFsSafeTestHooksForTest } from "@openclaw/fs-safe/test-hooks";
 import JSZip from "jszip";
-import sharp from "sharp";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { importFreshModule } from "openclaw/plugin-sdk/test-fixtures";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { isPathWithinBase } from "../../test/helpers/paths.js";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { FsSafeError } from "../infra/fs-safe.js";
+import { observeMainThreadFs } from "../test-utils/main-thread-fs-spies.test-support.js";
 import { createTempHomeEnv, type TempHomeEnv } from "../test-utils/temp-home.js";
+
+const binaryMime = "application/octet-stream";
+const streamDir = "stream-inbound";
+
+type FileStore = ReturnType<(typeof import("@openclaw/fs-safe/store"))["fileStore"]>;
+
+function mockFileStore(wrap: (store: FileStore) => Partial<FileStore>) {
+  vi.doMock("@openclaw/fs-safe/store", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("@openclaw/fs-safe/store")>();
+    return {
+      ...actual,
+      fileStore: (options: Parameters<typeof actual.fileStore>[0]) => {
+        const store = actual.fileStore(options);
+        return { ...store, ...wrap(store) };
+      },
+    };
+  });
+}
+
+async function fileFixture(filePath: string, content: string | Buffer, ageMs = 0, size?: number) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, content);
+  if (size !== undefined) {
+    await fs.truncate(filePath, size);
+  }
+  if (ageMs) {
+    const time = (Date.now() - ageMs) / 1000;
+    await fs.utimes(filePath, time, time);
+  }
+  return filePath;
+}
 
 describe("media store", () => {
   let store: typeof import("./store.js");
@@ -20,437 +57,612 @@ describe("media store", () => {
   afterAll(async () => {
     try {
       await tempHome.restore();
-    } catch {
-      // ignore cleanup failures in tests
+    } finally {
+      vi.resetModules();
     }
   });
 
   afterEach(() => {
+    __setFsSafeTestHooksForTest(undefined);
     vi.restoreAllMocks();
   });
 
-  async function withTempStore<T>(
-    fn: (store: typeof import("./store.js"), home: string) => Promise<T>,
-  ): Promise<T> {
-    return await fn(store, home);
+  async function expectPathMissing(targetPath: string) {
+    const result = fs.stat(targetPath);
+    await expect(result).rejects.toBeInstanceOf(Error);
+    await expect(result).rejects.toMatchObject({ code: "ENOENT" });
   }
 
-  it("creates and returns media directory", async () => {
-    await withTempStore(async (store, home) => {
-      const dir = await store.ensureMediaDir();
-      expect(isPathWithinBase(home, dir)).toBe(true);
-      expect(path.normalize(dir)).toContain(`${path.sep}.openclaw${path.sep}media`);
-      const stat = await fs.stat(dir);
-      expect(stat.isDirectory()).toBe(true);
-    });
+  it.each([
+    { maxBytes: undefined, size: 5 * 1024 * 1024 + 1, message: "Media exceeds 5MB limit" },
+    { maxBytes: 256 * 1024, size: 256 * 1024 + 1, message: "Media exceeds 256KB limit" },
+  ])("enforces buffer size limit: $message", async ({ maxBytes, size, message }) => {
+    await expect(
+      store.saveMediaBuffer(Buffer.alloc(size), binaryMime, "fractional-buffer", maxBytes),
+    ).rejects.toThrow(message);
   });
 
-  it("saves buffers and enforces size limit", async () => {
-    await withTempStore(async (store) => {
-      const buf = Buffer.from("hello");
-      const saved = await store.saveMediaBuffer(buf, "text/plain");
-      const savedStat = await fs.stat(saved.path);
-      expect(savedStat.size).toBe(buf.length);
-      expect(saved.contentType).toBe("text/plain");
-      expect(saved.path.endsWith(".txt")).toBe(true);
+  async function expectSourceError(
+    source: string,
+    expected: { code: string; name?: string; message?: string; cause?: unknown },
+    maxBytes?: number,
+  ) {
+    const result = store.saveMediaSource(source, undefined, "outbound", maxBytes);
+    await expect(result).rejects.toBeInstanceOf(Error);
+    await expect(result).rejects.toMatchObject(expected);
+    return result.catch((error: unknown) => error);
+  }
 
-      const jpeg = await sharp({
-        create: { width: 2, height: 2, channels: 3, background: "#123456" },
-      })
-        .jpeg({ quality: 80 })
-        .toBuffer();
-      const savedJpeg = await store.saveMediaBuffer(jpeg, "image/jpeg");
-      expect(savedJpeg.contentType).toBe("image/jpeg");
-      expect(savedJpeg.path.endsWith(".jpg")).toBe(true);
-
-      const huge = Buffer.alloc(5 * 1024 * 1024 + 1);
-      await expect(store.saveMediaBuffer(huge)).rejects.toThrow("Media exceeds 5MB limit");
-    });
+  it("rejects directory sources with a typed error", async () => {
+    await expectSourceError(home, { code: "not-file" });
   });
 
-  it("retries buffer writes when cleanup prunes the target directory", async () => {
-    await withTempStore(async (store) => {
-      const originalWriteFile = fs.writeFile.bind(fs);
-      let injectedEnoent = false;
-      vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
-        const [filePath] = args;
-        if (
-          !injectedEnoent &&
-          typeof filePath === "string" &&
-          filePath.includes(`${path.sep}race-buffer${path.sep}`)
-        ) {
-          injectedEnoent = true;
-          await fs.rm(path.dirname(filePath), { recursive: true, force: true });
-          const err = new Error("missing dir") as NodeJS.ErrnoException;
-          err.code = "ENOENT";
-          throw err;
-        }
-        return await originalWriteFile(...args);
-      });
-
-      const saved = await store.saveMediaBuffer(Buffer.from("hello"), "text/plain", "race-buffer");
-      const savedStat = await fs.stat(saved.path);
-      expect(injectedEnoent).toBe(true);
-      expect(savedStat.isFile()).toBe(true);
-    });
-  });
-
-  it("copies local files and cleans old media", async () => {
-    await withTempStore(async (store, home) => {
-      const srcFile = path.join(home, "tmp-src.txt");
-      await fs.mkdir(home, { recursive: true });
-      await fs.writeFile(srcFile, "local file");
-      const saved = await store.saveMediaSource(srcFile);
-      expect(saved.size).toBe(10);
-      const savedStat = await fs.stat(saved.path);
-      expect(savedStat.isFile()).toBe(true);
-      expect(path.extname(saved.path)).toBe(".txt");
-
-      // make the file look old and ensure cleanOldMedia removes it
-      const past = Date.now() - 10_000;
-      await fs.utimes(saved.path, past / 1000, past / 1000);
-      await store.cleanOldMedia(1);
-      await expect(fs.stat(saved.path)).rejects.toThrow();
-    });
-  });
-
-  it("retries local-source writes when cleanup prunes the target directory", async () => {
-    await withTempStore(async (store, home) => {
-      const srcFile = path.join(home, "tmp-src-race.txt");
-      await fs.writeFile(srcFile, "local file");
-
-      const originalWriteFile = fs.writeFile.bind(fs);
-      let injectedEnoent = false;
-      vi.spyOn(fs, "writeFile").mockImplementation(async (...args) => {
-        const [filePath] = args;
-        if (
-          !injectedEnoent &&
-          typeof filePath === "string" &&
-          filePath.includes(`${path.sep}race-source${path.sep}`)
-        ) {
-          injectedEnoent = true;
-          await fs.rm(path.dirname(filePath), { recursive: true, force: true });
-          const err = new Error("missing dir") as NodeJS.ErrnoException;
-          err.code = "ENOENT";
-          throw err;
-        }
-        return await originalWriteFile(...args);
-      });
-
-      const saved = await store.saveMediaSource(srcFile, undefined, "race-source");
-      const savedStat = await fs.stat(saved.path);
-      expect(injectedEnoent).toBe(true);
-      expect(savedStat.isFile()).toBe(true);
-    });
+  it("reports the fractional source byte limit", async () => {
+    const source = await fileFixture(
+      path.join(home, "fractional-source.bin"),
+      Buffer.alloc(1.5 * 1024 * 1024 + 1),
+    );
+    await expectSourceError(
+      source,
+      {
+        name: "SaveMediaSourceError",
+        code: "too-large",
+        message: "Media exceeds 1.50MB limit",
+        cause: expect.any(Error),
+      },
+      1.5 * 1024 * 1024,
+    );
   });
 
   it.runIf(process.platform !== "win32")("rejects symlink sources", async () => {
-    await withTempStore(async (store, home) => {
-      const target = path.join(home, "sensitive.txt");
-      const source = path.join(home, "source.txt");
-      await fs.writeFile(target, "sensitive");
-      await fs.symlink(target, source);
-
-      await expect(store.saveMediaSource(source)).rejects.toThrow("symlink");
-      await expect(store.saveMediaSource(source)).rejects.toMatchObject({ code: "invalid-path" });
-    });
+    const target = await fileFixture(path.join(home, "sensitive.txt"), "sensitive");
+    const source = path.join(home, "symlink-source.txt");
+    await fs.symlink(target, source);
+    expect(await expectSourceError(source, { code: "invalid-path" })).toHaveProperty(
+      "message",
+      expect.stringContaining("symlink"),
+    );
   });
 
-  it("rejects directory sources with typed error code", async () => {
-    await withTempStore(async (store, home) => {
-      await expect(store.saveMediaSource(home)).rejects.toMatchObject({ code: "not-file" });
+  it("saves streams with detected extension without buffering first", async () => {
+    const chunk = Buffer.from([0xff, 0xd8, 0xff, 0x00]);
+    const stream = (async function* () {
+      yield chunk;
+      chunk.fill(0);
+    })();
+    const saved = await store.saveMediaStream(stream, undefined, streamDir, 1024, "photo.bin");
+
+    expect(saved).toMatchObject({
+      id: expect.stringMatching(/^photo---[a-f0-9-]{36}\.jpg$/),
+      size: 4,
+      contentType: "image/jpeg",
     });
+    await expect(fs.readFile(saved.path)).resolves.toEqual(Buffer.from([0xff, 0xd8, 0xff, 0x00]));
   });
 
-  it("cleans old media files in first-level subdirectories", async () => {
-    await withTempStore(async (store) => {
-      const saved = await store.saveMediaBuffer(Buffer.from("nested"), "text/plain", "inbound");
-      const inboundDir = path.dirname(saved.path);
-      const past = Date.now() - 10_000;
-      await fs.utimes(saved.path, past / 1000, past / 1000);
-
-      await store.cleanOldMedia(1);
-
-      await expect(fs.stat(saved.path)).rejects.toThrow();
-      const inboundStat = await fs.stat(inboundDir);
-      expect(inboundStat.isDirectory()).toBe(true);
-    });
+  it("preserves the original generic extension of stored streams", async () => {
+    const buffer = Buffer.from("custom binary");
+    const original = "report.CuStOm";
+    const saved = await store.saveMediaStream(
+      Readable.from([buffer]),
+      binaryMime,
+      streamDir,
+      1024,
+      original,
+    );
+    expect(store.extractOriginalFilename(saved.path)).toBe(original);
+    await expect(fs.readFile(saved.path)).resolves.toEqual(buffer);
   });
 
-  it("cleans old media files in nested subdirectories and preserves fresh siblings", async () => {
-    await withTempStore(async (store) => {
-      const oldNested = await store.saveMediaBuffer(
-        Buffer.from("old nested"),
-        "text/plain",
-        path.join("remote-cache", "session-1", "images"),
-      );
-      const freshNested = await store.saveMediaBuffer(
-        Buffer.from("fresh nested"),
-        "text/plain",
-        path.join("remote-cache", "session-1", "docs"),
-      );
-      const oldFlat = await store.saveMediaBuffer(Buffer.from("old flat"), "text/plain", "inbound");
-      const past = Date.now() - 10_000;
-      await fs.utimes(oldNested.path, past / 1000, past / 1000);
-      await fs.utimes(oldFlat.path, past / 1000, past / 1000);
-
-      await store.cleanOldMedia(1_000, { recursive: true, pruneEmptyDirs: true });
-
-      await expect(fs.stat(oldNested.path)).rejects.toThrow();
-      await expect(fs.stat(oldFlat.path)).rejects.toThrow();
-      const freshStat = await fs.stat(freshNested.path);
-      expect(freshStat.isFile()).toBe(true);
-      await expect(fs.stat(path.dirname(oldNested.path))).rejects.toThrow();
-    });
-  });
-
-  it("keeps nested remote-cache files during shallow cleanup", async () => {
-    await withTempStore(async (store) => {
-      const nested = await store.saveMediaBuffer(
-        Buffer.from("old nested"),
-        "text/plain",
-        path.join("remote-cache", "session-1", "images"),
-      );
-      const past = Date.now() - 10_000;
-      await fs.utimes(nested.path, past / 1000, past / 1000);
-
-      await store.cleanOldMedia(1_000);
-
-      const stat = await fs.stat(nested.path);
-      expect(stat.isFile()).toBe(true);
-    });
-  });
-
-  it("prunes empty directory chains after recursive cleanup", async () => {
-    await withTempStore(async (store) => {
-      const nested = await store.saveMediaBuffer(
-        Buffer.from("old nested"),
-        "text/plain",
-        path.join("remote-cache", "session-prune", "images"),
-      );
+  it.each(["save", "resolve", "read"] as const)(
+    "rejects traversal subdirs before %s",
+    async (operation) => {
       const mediaDir = await store.ensureMediaDir();
-      const sessionDir = path.dirname(path.dirname(nested.path));
-      const remoteCacheDir = path.dirname(sessionDir);
-      const past = Date.now() - 10_000;
-      await fs.utimes(nested.path, past / 1000, past / 1000);
+      const outside = path.join(home, `outside-media-${operation}`);
+      if (operation !== "save") {
+        await fs.mkdir(outside, { recursive: true });
+        await fs.writeFile(path.join(outside, "passwd"), "not media");
+      }
+      const subdir = path.relative(mediaDir, outside);
+      const result =
+        operation === "save"
+          ? store.saveMediaBuffer(Buffer.from("escape"), "text/plain", subdir)
+          : operation === "resolve"
+            ? store.resolveMediaBufferPath("passwd", subdir)
+            : store.readMediaBuffer("passwd", subdir);
+      await expect(result).rejects.toThrow("unsafe media subdir");
+      if (operation === "save") {
+        await expectPathMissing(outside);
+      }
+    },
+  );
 
-      await store.cleanOldMedia(1_000, { recursive: true, pruneEmptyDirs: true });
-
-      await expect(fs.stat(sessionDir)).rejects.toThrow();
-      const remoteCacheStat = await fs.stat(remoteCacheDir);
-      const mediaStat = await fs.stat(mediaDir);
-      expect(remoteCacheStat.isDirectory()).toBe(true);
-      expect(mediaStat.isDirectory()).toBe(true);
-    });
+  it.each([
+    { contents: "source bytes", maxBytes: undefined },
+    { contents: "too large", maxBytes: 3 },
+  ])("reads media IDs within limit $maxBytes", async ({ contents, maxBytes }) => {
+    const saved = await store.saveMediaBuffer(Buffer.from(contents), "text/plain");
+    const result = store.readMediaBuffer(saved.id, "inbound", maxBytes);
+    if (maxBytes !== undefined) {
+      await expect(result).rejects.toMatchObject({
+        name: "FsSafeError",
+        code: "too-large",
+        message: `readMediaBuffer: media ID ${JSON.stringify(saved.id)} is 9 bytes; maximum is 3 bytes`,
+      });
+    } else {
+      const read = await result;
+      await expect(fs.realpath(read.path)).resolves.toBe(await fs.realpath(saved.path));
+      expect(read).toMatchObject({ size: contents.length, buffer: Buffer.from(contents) });
+    }
   });
+
+  it("finishes short nonblocking media reads", async () => {
+    const content = Buffer.from("synthetic media bytes");
+    const saved = await store.saveMediaBuffer(content, "text/plain");
+    let shortened = false;
+    __setFsSafeTestHooksForTest({
+      afterOpen: (filePath, handle) => {
+        if (path.basename(filePath) !== saved.id) {
+          return;
+        }
+        __setFsSafeTestHooksForTest(undefined);
+        const read = handle.read.bind(handle);
+        vi.spyOn(handle, "read").mockImplementationOnce((async (
+          buffer: Buffer,
+          offset: number,
+          length: number,
+          position: number | null,
+        ) => {
+          shortened = true;
+          return await read(buffer, offset, Math.min(1, length), position);
+        }) as typeof handle.read);
+      },
+    });
+
+    const result = await store.readMediaBuffer(saved.id);
+    expect(shortened).toBe(true);
+    expect(result.buffer.toString("utf8")).toBe(content.toString("utf8"));
+    expect(result.size).toBe(content.length);
+  });
+
+  it.each([
+    { name: "fake.png", header: "IMAGE/PNG", mime: "application/zip", ext: "zip" },
+    { name: "data.bin", header: undefined, mime: "application/zip", ext: "zip" },
+    { name: "archive.zip", header: "application/zip", mime: "application/zip", ext: "zip" },
+    { name: "document.hwpx", header: undefined, mime: "application/hwp+zip", ext: "hwpx" },
+    {
+      name: "document.hwpx",
+      header: binaryMime,
+      mime: "application/hwp+zip",
+      ext: "hwpx",
+    },
+    { name: "addon.xpi", header: undefined, mime: "application/x-xpinstall", ext: "xpi" },
+    { name: "lib.jar", header: "image/png", mime: "application/java-archive", ext: "jar" },
+    {
+      name: "app.apk",
+      header: undefined,
+      mime: "application/vnd.android.package-archive",
+      ext: "apk",
+    },
+  ])(
+    "stores generic ZIP bytes named $name ($header) as .$ext",
+    async ({ name, header, mime, ext }) => {
+      const zip = new JSZip();
+      zip.file("hello.txt", "hi");
+      const buffer = await zip.generateAsync({ type: "nodebuffer" });
+      const saved = await store.saveMediaBuffer(buffer, header, "inbound", 5 * 1024 * 1024, name);
+      expect(saved.contentType).toBe(mime);
+      expect(path.basename(saved.path)).toMatch(
+        new RegExp(`^${path.parse(name).name}---[a-f0-9-]{36}\\.${ext}$`),
+      );
+      expect((await fs.readFile(saved.path)).equals(buffer)).toBe(true);
+    },
+  );
+
+  it.each([
+    {
+      mode: "recursive",
+      options: { recursive: true, pruneEmptyDirs: true },
+      removed: [0, 1, 2, 4],
+    },
+    { mode: "shallow", options: undefined, removed: [0, 1] },
+    { mode: "root only", options: { recursive: false }, removed: [0] },
+  ])(
+    "cleans expired media at $mode depth and preserves live siblings",
+    async ({ mode, options, removed }) => {
+      const mediaDir = await store.ensureMediaDir();
+      expect(isPathWithinBase(home, mediaDir)).toBe(true);
+      expect(path.normalize(mediaDir)).toContain(`${path.sep}.openclaw${path.sep}media`);
+      expect((await fs.stat(mediaDir)).isDirectory()).toBe(true);
+      const files = await Promise.all(
+        ["", "inbound", "cache/session/images", "cache/session/docs", "prune/session/images"].map(
+          (subdir) => store.saveMediaBuffer(Buffer.from("media"), "text/plain", subdir),
+        ),
+      );
+      // Keep file ages independent of setup and cleanup latency.
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(now);
+      for (const [index, saved] of files.entries()) {
+        const time = (now - (index === 3 ? 0 : 10_000)) / 1000;
+        await fs.utimes(saved.path, time, time);
+      }
+      await store.cleanOldMedia(1_000, options);
+      for (const [index, saved] of files.entries()) {
+        if (removed.includes(index)) {
+          await expectPathMissing(saved.path);
+        } else {
+          expect((await fs.stat(saved.path)).isFile()).toBe(true);
+        }
+      }
+      if (mode === "recursive") {
+        for (const subdir of ["cache/session/images", "prune/session", "prune"]) {
+          await expectPathMissing(path.join(mediaDir, subdir));
+        }
+        expect((await fs.stat(mediaDir)).isDirectory()).toBe(true);
+      } else {
+        expect((await fs.stat(path.join(mediaDir, "inbound"))).isDirectory()).toBe(true);
+      }
+    },
+  );
 
   it.runIf(process.platform !== "win32")(
     "does not follow symlinked top-level directories during recursive cleanup",
     async () => {
-      await withTempStore(async (store, home) => {
-        const mediaDir = await store.ensureMediaDir();
-        const outsideDir = path.join(home, "outside-media");
-        const outsideFile = path.join(outsideDir, "old.txt");
-        const symlinkPath = path.join(mediaDir, "linked-dir");
-        await fs.mkdir(outsideDir, { recursive: true });
-        await fs.writeFile(outsideFile, "outside");
-        const past = Date.now() - 10_000;
-        await fs.utimes(outsideFile, past / 1000, past / 1000);
-        await fs.symlink(outsideDir, symlinkPath);
+      const mediaDir = await store.ensureMediaDir();
+      const outsideDir = path.join(home, "outside-media");
+      const outsideFile = path.join(outsideDir, "old.txt");
+      const symlinkPath = path.join(mediaDir, "linked-dir");
+      await fileFixture(outsideFile, "outside", 10_000);
+      await fs.symlink(outsideDir, symlinkPath);
 
-        await store.cleanOldMedia(1_000, { recursive: true, pruneEmptyDirs: true });
+      await store.cleanOldMedia(1_000, { recursive: true, pruneEmptyDirs: true });
 
-        const outsideStat = await fs.stat(outsideFile);
-        const symlinkStat = await fs.lstat(symlinkPath);
-        expect(outsideStat.isFile()).toBe(true);
-        expect(symlinkStat.isSymbolicLink()).toBe(true);
-      });
+      const outsideStat = await fs.stat(outsideFile);
+      const symlinkStat = await fs.lstat(symlinkPath);
+      expect(outsideStat.isFile()).toBe(true);
+      expect(symlinkStat.isSymbolicLink()).toBe(true);
     },
   );
 
-  it("sets correct mime for xlsx by extension", async () => {
-    await withTempStore(async (store, home) => {
-      const xlsxPath = path.join(home, "sheet.xlsx");
-      await fs.mkdir(home, { recursive: true });
-      await fs.writeFile(xlsxPath, "not really an xlsx");
+  it.each([
+    ["<>:\u0001.txt", /^[a-f0-9-]{36}\.txt$/],
+    [
+      "report\rC\nL\tT\fF\x1bE\x00N\x7fD\u202efd\u200bp\ufeffsafe.exe",
+      /^reportCLTFEND_fd_p_safe---[a-f0-9-]{36}\.txt$/,
+    ],
+  ] as const)("sanitizes original filename %j", async (originalFilename, expectedIdPattern) => {
+    const saved = await store.saveMediaBuffer(
+      Buffer.from("test content"),
+      "text/plain",
+      "inbound",
+      undefined,
+      originalFilename,
+    );
+    expect(saved.id).toMatch(expectedIdPattern);
+  });
+  describe("playback cache", () => {
+    const clearMedia = async () => {
+      await fs.rm(store.getMediaDir(), { recursive: true, force: true });
+    };
+    beforeEach(clearMedia);
+    afterEach(clearMedia);
+    it("evicts oldest playback transcodes when insertion enforcement exceeds its byte budget", async () => {
+      const mediaDir = await store.ensureMediaDir();
+      const cacheDir = path.join(mediaDir, store.PLAYBACK_TRANSCODE_SUBDIR);
+      const sparseSize = (512 * 1024 * 1024) / 2;
+      const oldPath = await fileFixture(path.join(cacheDir, "v2-old.mp4"), "", 2_000, sparseSize);
+      const newPath = await fileFixture(path.join(cacheDir, "v2-new.mp4"), "", 1_000, sparseSize);
 
-      const saved = await store.saveMediaSource(xlsxPath);
-      expect(saved.contentType).toBe(
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      const inserted = Buffer.from("inserted");
+      const insertedPath = await store.writePlaybackTranscodeCache({
+        buffer: inserted,
+        fileName: "v2-inserted.mp4",
+        maxBytes: inserted.byteLength,
+        tempPrefix: ".playback-cache-test",
+      });
+
+      await expect(fs.stat(oldPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(fs.stat(newPath)).resolves.toMatchObject({ size: sparseSize });
+      await expect(fs.readFile(insertedPath)).resolves.toEqual(inserted);
+    });
+
+    it("prunes only playback entries using the fixed seven-day retention", async () => {
+      const mediaDir = await store.ensureMediaDir();
+      const cacheDir = path.join(mediaDir, store.PLAYBACK_TRANSCODE_SUBDIR);
+      const expiredAge = 7 * 24 * 60 * 60 * 1000 + 1_000;
+      const freshPath = await fileFixture(path.join(cacheDir, "v2-fresh.m4a"), "fresh", 5 * 60_000);
+      const oldPath = await fileFixture(path.join(cacheDir, "v2-expired.m4a"), "old", expiredAge);
+      const transientPath = await fileFixture(
+        path.join(mediaDir, "expired-transient.m4a"),
+        "transient",
+        expiredAge,
       );
-      expect(path.extname(saved.path)).toBe(".xlsx");
+
+      const quotaPath = await fileFixture(
+        path.join(cacheDir, "v2-quota.m4a"),
+        "",
+        24 * 60 * 60_000,
+        512 * 1024 * 1024,
+      );
+      {
+        using observer = observeMainThreadFs();
+        await store.prunePlaybackTranscodeCache();
+        expect(observer.calls()).toEqual({});
+      }
+      await expect(fs.stat(quotaPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+      await expect(fs.stat(freshPath)).resolves.toMatchObject({ size: 5 });
+      await expect(fs.stat(oldPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(fs.stat(transientPath)).resolves.toMatchObject({ size: 9 });
     });
   });
+});
 
-  it("renames media based on detected mime even when extension is wrong", async () => {
-    await withTempStore(async (store, home) => {
-      const pngBytes = await sharp({
-        create: { width: 2, height: 2, channels: 3, background: "#00ff00" },
-      })
-        .png()
-        .toBuffer();
-      const bogusExt = path.join(home, "image-wrong.bin");
-      await fs.writeFile(bogusExt, pngBytes);
+describe("media store filesystem faults", () => {
+  const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+  function freshStore(scope: string) {
+    vi.stubEnv("OPENCLAW_STATE_DIR", tempDirs.make(scope));
+    return importFreshModule<typeof import("./store.js")>(
+      import.meta.url,
+      `./store.js?scope=${scope}`,
+    );
+  }
 
-      const saved = await store.saveMediaSource(bogusExt);
-      expect(saved.contentType).toBe("image/png");
-      expect(path.extname(saved.path)).toBe(".png");
-
-      const buf = await fs.readFile(saved.path);
-      expect(buf.equals(pngBytes)).toBe(true);
-    });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.doUnmock("@openclaw/fs-safe/store");
+    vi.doUnmock("../infra/fs-safe-filesystem-worker.js");
+    vi.unstubAllEnvs();
+    vi.resetModules();
   });
 
-  it("sniffs xlsx mime for zip buffers and renames extension", async () => {
-    await withTempStore(async (store, home) => {
-      const zip = new JSZip();
-      zip.file(
-        "[Content_Types].xml",
-        '<Types><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>',
-      );
-      zip.file("xl/workbook.xml", "<workbook/>");
-      const fakeXlsx = await zip.generateAsync({ type: "nodebuffer" });
-      const bogusExt = path.join(home, "sheet.bin");
-      await fs.writeFile(bogusExt, fakeXlsx);
+  function errnoError(code: string): Error {
+    return Object.assign(new Error(code), { code });
+  }
 
-      const saved = await store.saveMediaSource(bogusExt);
-      expect(saved.contentType).toBe(
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      );
-      expect(path.extname(saved.path)).toBe(".xlsx");
-    });
-  });
+  function pathFault(target: string, code: string, error: Error) {
+    let injected = false;
+    return {
+      assertInjected: () => expect(injected).toBe(true),
+      async run<T>(candidate: unknown, original: () => Promise<T>): Promise<T> {
+        if (candidate === target) {
+          injected = true;
+          if (code !== "ENOENT") {
+            throw error;
+          }
+          await fs.rm(target, { recursive: true, force: true });
+        }
+        return await original();
+      },
+    };
+  }
 
-  it("prefers header mime extension when sniffed mime lacks mapping", async () => {
-    await withTempStore(async (_store, home) => {
-      vi.resetModules();
-      vi.doMock("./mime.js", async () => {
-        const actual = await vi.importActual<typeof import("./mime.js")>("./mime.js");
+  it.each([
+    ["readdir", "EACCES"],
+    ["readdir", "ENOENT"],
+    ["rmdir", "EACCES"],
+    ["rmdir", "ENOENT"],
+  ] as const)(
+    "distinguishes media cleanup %s/%s from missing directories",
+    async (operation, code) => {
+      const store = await freshStore(`cleanup-${operation}-${code}`);
+      const mediaDir = await store.ensureMediaDir();
+      const scopedDir = path.join(mediaDir, "inbound");
+      const liveFile = await fileFixture(path.join(scopedDir, "live.txt"), "live media");
+      const injectedError = errnoError(code);
+      const fault = pathFault(operation === "readdir" ? mediaDir : scopedDir, code, injectedError);
+      if (operation === "readdir") {
+        const original = fs.readdir;
+        vi.spyOn(fs, "readdir").mockImplementation((...args) =>
+          fault.run(args[0], () => original(...args)),
+        );
+      } else {
+        const original = fs.rmdir;
+        vi.spyOn(fs, "rmdir").mockImplementation((...args) =>
+          fault.run(args[0], () => original(...args)),
+        );
+      }
+      const result = store.cleanOldMedia(60_000, { recursive: true, pruneEmptyDirs: true });
+      if (code === "ENOENT") {
+        await expect(result).resolves.toBeUndefined();
+        await expect(fs.stat(liveFile)).rejects.toMatchObject({ code: "ENOENT" });
+      } else {
+        await expect(result).rejects.toBe(injectedError);
+        await expect(fs.readFile(liveFile, "utf8")).resolves.toBe("live media");
+      }
+      fault.assertInjected();
+    },
+  );
+
+  it.each([
+    ["readdir", "EACCES"],
+    ["lstat", "EACCES"],
+    ["lstat", "ENOENT"],
+    ["remove", "EACCES"],
+    ["remove", "ENOENT"],
+  ] as const)("handles playback quota %s/%s at the writer boundary", async (operation, code) => {
+    const injectedError = errnoError(code);
+    const oldName = "v2-quota-old.mp4";
+    const insertedName = "v2-quota-inserted.mp4";
+    let injected = false;
+    if (operation === "remove") {
+      vi.doMock("../infra/fs-safe-filesystem-worker.js", async (importOriginal) => {
+        const actual =
+          await importOriginal<typeof import("../infra/fs-safe-filesystem-worker.js")>();
         return {
           ...actual,
-          detectMime: vi.fn(async () => "audio/opus"),
+          runFsSafeStoreOperation: async (
+            command: Parameters<typeof actual.runFsSafeStoreOperation>[0],
+          ) => {
+            if (
+              command.type === "remove-store-file" &&
+              command.relativePath === `playback-transcode/${oldName}`
+            ) {
+              injected = true;
+              if (code !== "ENOENT") {
+                throw injectedError;
+              }
+              await fs.unlink(path.join(command.rootDir, command.relativePath));
+            }
+            return await actual.runFsSafeStoreOperation(command);
+          },
         };
       });
+    }
+    const store = await freshStore(`playback-quota-${operation}-${code}`);
+    const cacheDir = path.join(await store.ensureMediaDir(), store.PLAYBACK_TRANSCODE_SUBDIR);
+    const oldPath = path.join(cacheDir, oldName);
+    const oldSize = 512 * 1024 * 1024;
+    await fileFixture(oldPath, "", 2_000, oldSize);
+    const fault = pathFault(operation === "readdir" ? cacheDir : oldPath, code, injectedError);
+    if (operation === "readdir") {
+      const original = fs.readdir;
+      vi.spyOn(fs, "readdir").mockImplementation((...args) =>
+        fault.run(args[0], () => original(...args)),
+      );
+    } else if (operation === "lstat") {
+      const original = fs.lstat;
+      vi.spyOn(fs, "lstat").mockImplementation((...args) =>
+        fault.run(args[0], () => original(...args)),
+      );
+    }
+    const result = store.writePlaybackTranscodeCache({
+      buffer: Buffer.from("x"),
+      fileName: insertedName,
+      maxBytes: 1,
+      tempPrefix: ".playback-quota-test",
+    });
+    if (code === "ENOENT") {
+      await expect(result).resolves.toBe(path.join(cacheDir, insertedName));
+      await expect(fs.stat(oldPath)).rejects.toMatchObject({ code: "ENOENT" });
+    } else {
+      await expect(result).rejects.toBe(injectedError);
+      await expect(fs.stat(oldPath)).resolves.toMatchObject({ size: oldSize });
+    }
+    if (operation === "remove") {
+      expect(injected).toBe(true);
+    } else {
+      fault.assertInjected();
+    }
+    await expect(fs.readFile(path.join(cacheDir, insertedName), "utf8")).resolves.toBe("x");
+  });
 
-      try {
-        const storeWithMock = await import("./store.js");
-        const buf = Buffer.from("fake-audio");
-        const saved = await storeWithMock.saveMediaBuffer(buf, "audio/ogg; codecs=opus");
-        expect(path.extname(saved.path)).toBe(".ogg");
-        expect(saved.path.startsWith(home)).toBe(true);
-      } finally {
-        vi.doUnmock("./mime.js");
+  it.each(["ENOENT", "ENOSPC", "not-found", "wrapped-ENOENT", "wrapped-ENOSPC"] as const)(
+    "does not replay failed buffer writes (%s)",
+    async (code) => {
+      const segment = "retry-buffer";
+      const nestedError = code.startsWith("wrapped-") ? errnoError(code.slice(8)) : undefined;
+      const injectedError =
+        code === "not-found" || nestedError
+          ? new FsSafeError(
+              "not-found",
+              "media target not found",
+              nestedError ? { cause: nestedError } : undefined,
+            )
+          : errnoError(code);
+      const attempts: string[] = [];
+      mockFileStore((actual) => ({
+        write: async (...args) => {
+          if (args[0].includes(`${segment}/`)) {
+            attempts.push(args[0]);
+            if (code === "ENOSPC" || attempts.length === 1) {
+              if (code === "ENOENT") {
+                await fs.rm(path.dirname(actual.path(args[0])), { recursive: true, force: true });
+              }
+              throw injectedError;
+            }
+          }
+          return actual.write(...args);
+        },
+      }));
+      const scoped = await freshStore(`buffer-write-${code}`);
+      const result = scoped.saveMediaBuffer(Buffer.from("voice"), "audio/ogg", segment);
+      await expect(result).rejects.toBe(code === "wrapped-ENOSPC" ? nestedError : injectedError);
+      expect(attempts).toHaveLength(1);
+      if (code.endsWith("ENOSPC")) {
+        await expect(result).rejects.toMatchObject({ code: "ENOSPC" });
+        expect(path.basename(attempts[0] ?? "")).toMatch(/^[^/\\]+\.ogg$/);
+        expect(
+          await fs.readdir(path.join(await scoped.ensureMediaDir(), segment)).catch(() => []),
+        ).toStrictEqual([]);
       }
+    },
+  );
+
+  it("closes the source when stream staging fails", async () => {
+    const subdir = "stream-before-open";
+    let sourceClosed = false;
+    const stream = (async function* () {
+      try {
+        yield Buffer.from("media stream staged into a missing directory");
+      } finally {
+        sourceClosed = true;
+      }
+    })();
+    const originalOpen = fs.open.bind(fs);
+    let directoryPruned = false;
+    vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      if (
+        !directoryPruned &&
+        typeof args[0] === "string" &&
+        args[0].includes(`${path.sep}${subdir}${path.sep}`) &&
+        args[1] === "wx"
+      ) {
+        await fs.rmdir(path.dirname(args[0]));
+        directoryPruned = true;
+      }
+      return await originalOpen(...args);
     });
+
+    const store = await freshStore("stream-before-open");
+    await expect(store.saveMediaStream(stream, "text/plain", subdir, 1024)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+
+    expect(directoryPruned).toBe(true);
+    expect(sourceClosed).toBe(true);
   });
 
-  describe("extractOriginalFilename", () => {
-    it("extracts original filename from embedded pattern", async () => {
-      await withTempStore(async (store) => {
-        // Pattern: {original}---{uuid}.{ext}
-        const filename = "report---a1b2c3d4-e5f6-7890-abcd-ef1234567890.pdf";
-        const result = store.extractOriginalFilename(`/path/to/${filename}`);
-        expect(result).toBe("report.pdf");
-      });
-    });
+  it("rejects a source that fails before staging starts reading it", async () => {
+    // Baileys returns a live decrypt stream; a small undecryptable file fails before staging opens.
+    const subdir = "stream-early-error";
+    const stream = new PassThrough();
+    const store = await freshStore(subdir);
+    const saving = store.saveMediaStream(stream, "image/jpeg", subdir, 1024);
+    stream.destroy(new Error("bad decrypt"));
 
-    it("handles uppercase UUID pattern", async () => {
-      await withTempStore(async (store) => {
-        const filename = "Document---A1B2C3D4-E5F6-7890-ABCD-EF1234567890.docx";
-        const result = store.extractOriginalFilename(`/media/inbound/${filename}`);
-        expect(result).toBe("Document.docx");
-      });
-    });
-
-    it("falls back to basename for non-matching patterns", async () => {
-      await withTempStore(async (store) => {
-        // UUID-only filename (legacy format)
-        const uuidOnly = "a1b2c3d4-e5f6-7890-abcd-ef1234567890.pdf";
-        expect(store.extractOriginalFilename(`/path/${uuidOnly}`)).toBe(uuidOnly);
-
-        // Regular filename without embedded pattern
-        expect(store.extractOriginalFilename("/path/to/regular.txt")).toBe("regular.txt");
-
-        // Filename with --- but invalid UUID part
-        expect(store.extractOriginalFilename("/path/to/foo---bar.txt")).toBe("foo---bar.txt");
-      });
-    });
-
-    it("preserves original name with special characters", async () => {
-      await withTempStore(async (store) => {
-        const filename = "报告_2024---a1b2c3d4-e5f6-7890-abcd-ef1234567890.pdf";
-        const result = store.extractOriginalFilename(`/media/${filename}`);
-        expect(result).toBe("报告_2024.pdf");
-      });
-    });
+    await expect(saving).rejects.toThrow("bad decrypt");
+    await expect(fs.readdir(path.join(store.getMediaDir(), subdir))).resolves.toEqual([]);
   });
 
-  describe("saveMediaBuffer with originalFilename", () => {
-    it("embeds original filename in stored path when provided", async () => {
-      await withTempStore(async (store) => {
-        const buf = Buffer.from("test content");
-        const saved = await store.saveMediaBuffer(
-          buf,
-          "text/plain",
-          "inbound",
-          5 * 1024 * 1024,
-          "report.txt",
-        );
-
-        // Should contain the original name and a UUID pattern
-        expect(saved.id).toMatch(/^report---[a-f0-9-]{36}\.txt$/);
-        expect(saved.path).toContain("report---");
-
-        // Should be able to extract original name
-        const extracted = store.extractOriginalFilename(saved.path);
-        expect(extracted).toBe("report.txt");
-      });
+  it("rejects publication failure without replaying a consumed stream", async () => {
+    const subdir = "stream-final-rename";
+    const input = Buffer.from("media stream must not become an empty success");
+    const stream = (async function* () {
+      yield input;
+    })();
+    const injectedError = errnoError("ENOENT");
+    const originalRename = fs.rename.bind(fs);
+    let stagedBytes: Buffer | undefined;
+    vi.spyOn(fs, "rename").mockImplementation(async (source, target) => {
+      if (
+        !stagedBytes &&
+        typeof target === "string" &&
+        target.includes(`${path.sep}${subdir}${path.sep}`) &&
+        path.basename(target).startsWith("publication---")
+      ) {
+        stagedBytes = await fs.readFile(source);
+        throw injectedError;
+      }
+      return await originalRename(source, target);
     });
 
-    it("sanitizes unsafe characters in original filename", async () => {
-      await withTempStore(async (store) => {
-        const buf = Buffer.from("test");
-        // Filename with unsafe chars: < > : " / \ | ? *
-        const saved = await store.saveMediaBuffer(
-          buf,
-          "text/plain",
-          "inbound",
-          5 * 1024 * 1024,
-          "my<file>:test.txt",
-        );
+    const store = await freshStore("stream-final-rename");
+    await expect(
+      store.saveMediaStream(stream, "text/plain", subdir, 1024, "publication.txt"),
+    ).rejects.toBe(injectedError);
 
-        // Unsafe chars should be replaced with underscores
-        expect(saved.id).toMatch(/^my_file_test---[a-f0-9-]{36}\.txt$/);
-      });
-    });
-
-    it("truncates long original filenames", async () => {
-      await withTempStore(async (store) => {
-        const buf = Buffer.from("test");
-        const longName = "a".repeat(100) + ".txt";
-        const saved = await store.saveMediaBuffer(
-          buf,
-          "text/plain",
-          "inbound",
-          5 * 1024 * 1024,
-          longName,
-        );
-
-        // Original name should be truncated to 60 chars
-        const baseName = path.parse(saved.id).name.split("---")[0];
-        expect(baseName.length).toBeLessThanOrEqual(60);
-      });
-    });
-
-    it("falls back to UUID-only when originalFilename not provided", async () => {
-      await withTempStore(async (store) => {
-        const buf = Buffer.from("test");
-        const saved = await store.saveMediaBuffer(buf, "text/plain", "inbound");
-
-        // Should be UUID-only pattern (legacy behavior)
-        expect(saved.id).toMatch(/^[a-f0-9-]{36}\.txt$/);
-        expect(saved.id).not.toContain("---");
-      });
-    });
+    expect(stagedBytes).toEqual(input);
+    await expect(fs.readdir(path.join(store.getMediaDir(), subdir))).resolves.toEqual([]);
   });
 });

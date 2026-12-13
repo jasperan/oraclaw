@@ -1,1259 +1,739 @@
+import "./openclaw-tools.sessions.mocks.test-support.js";
+import "./test-helpers/fast-openclaw-tools-sessions.js";
+// Verifies sessions list/history/send behavior across gateway and channel targets.
 import path from "node:path";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Static } from "typebox";
+import { Value } from "typebox/value";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { AgentParamsSchema } from "../../packages/gateway-protocol/src/schema/agent.js";
+import { runQaGatewayFixture } from "../../test/helpers/qa-gateway-cleanup.js";
+import { configureExecutionDecisionWorkSink } from "../audit/execution-decision-work.js";
+import type { ExecutionDecisionWork } from "../audit/execution-decision-work.types.js";
+import { createExecutionIdentityAdmissionToken } from "../audit/execution-identity-admission.js";
+import type { OpenClawConfig } from "../config/config.js";
 import {
-  addSubagentRunForTests,
-  listSubagentRunsForRequester,
-  resetSubagentRegistryForTests,
-} from "./subagent-registry.js";
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../config/runtime-snapshot.js";
+import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
+import {
+  listSessionParticipantsReadOnly,
+  persistSessionTranscriptTurn,
+  upsertSessionEntryCore,
+} from "../config/sessions/session-accessor.js";
+import {
+  resolveSqliteScope,
+  toDatabaseOptions,
+} from "../config/sessions/session-accessor.sqlite-scope.js";
+import { resetSystemEventsForTest } from "../infra/system-events.js";
+import { createSessionVisibilityChecker } from "../plugin-sdk/session-visibility.js";
+import { withPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
+import {
+  getActiveGatewayRootWorkCount,
+  resetGatewayWorkAdmission,
+} from "../process/gateway-work-admission.js";
+import { parseAgentSessionKey } from "../routing/session-key.js";
+import { runOpenClawAgentWriteAdmission } from "../state/openclaw-agent-write-admission.js";
+import { useSessionStoreTempDirs } from "../test-utils/session-state-cleanup.js";
+import { resetAdjustedParamsByToolCallIdForTests } from "./agent-tools.before-tool-call.state.js";
+import { testing as embeddedRunsTesting } from "./embedded-agent-runner/runs.test-support.js";
+import { registerSessionsSendParticipantTests } from "./openclaw-tools.sessions-participants.test-support.js";
+import { registerSessionsSendResumeTests } from "./openclaw-tools.sessions-resume.test-support.js";
+import { registerSessionsSendRejectedSteeringTests } from "./openclaw-tools.sessions-steering.rejection.cases.js";
+import {
+  activeRun,
+  registerSessionsSendActiveSteeringTests,
+  createSessionsSendTestCaller,
+} from "./openclaw-tools.sessions-steering.test-support.js";
+import {
+  observeSessionSendContinuations,
+  registerSessionsSendTimeoutTests,
+} from "./openclaw-tools.sessions-timeout.test-support.js";
+import {
+  getSessionTool,
+  createSessionsSendGatewayScope,
+  mockAcceptedChildFollowup,
+  installMessagingTestRegistry,
+  TEST_CONFIG,
+  type GatewayCall,
+} from "./openclaw-tools.sessions.test-support.js";
+import { textAssistant } from "./test-helpers/sparse-transcript.test-support.js";
+import { compactToolOutputHint, toolSchemaDeclaration } from "./tool-schema-hints.js";
+import { withGatewayToolCallerIdentity } from "./tools/gateway-caller-context.js";
+import { createSessionsSendTool } from "./tools/sessions-send-tool.js";
 
-const callGatewayMock = vi.fn();
-vi.mock("../gateway/call.js", () => ({
-  callGateway: (opts: unknown) => callGatewayMock(opts),
-}));
+const { callGatewayMock } = await import("./openclaw-tools.sessions.mocks.test-support.js");
 
-vi.mock("../config/config.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../config/config.js")>();
-  return {
-    ...actual,
-    loadConfig: () => ({
-      session: {
-        mainKey: "main",
-        scope: "per-sender",
-        agentToAgent: { maxPingPongTurns: 2 },
-      },
-      tools: {
-        // Keep sessions tools permissive in this suite; dedicated visibility tests cover defaults.
-        sessions: { visibility: "all" },
-      },
-    }),
-    resolveGatewayPort: () => 18789,
-  };
-});
+const sessionDirs = useSessionStoreTempDirs(afterAll, "openclaw-scoped-session-send-");
+const continuations = observeSessionSendContinuations();
+const mainKey = "agent:main:main";
 
-import "./test-helpers/fast-core-tools.js";
-import { createOpenClawTools } from "./openclaw-tools.js";
-
-const waitForCalls = async (getCount: () => number, count: number, timeoutMs = 2000) => {
-  await vi.waitFor(
-    () => {
-      expect(getCount()).toBeGreaterThanOrEqual(count);
-    },
-    { timeout: timeoutMs, interval: 5 },
+async function seedSession(
+  sessionKey: string,
+  sessionId = sessionKey,
+  fields: Parameters<typeof upsertSessionEntryCore>[1] = {},
+  storePath?: string,
+) {
+  await upsertSessionEntryCore(
+    { agentId: parseAgentSessionKey(sessionKey)!.agentId, sessionKey, storePath },
+    { sessionId, updatedAt: 1, ...fields },
   );
-};
+}
 
-let sessionsModule: typeof import("../config/sessions.js");
+async function activeSession(
+  key: string,
+  options: Parameters<typeof activeRun>[1],
+  fields?: Parameters<typeof upsertSessionEntryCore>[1],
+) {
+  await seedSession(key, options.sessionId ?? "caller-active-session", fields, options.storeScope);
+  return activeRun(key, options);
+}
+
+async function writeFinal(sessionKey: string, runId: string, text: string, sessionId: string) {
+  await persistSessionTranscriptTurn(
+    { agentId: parseAgentSessionKey(sessionKey)!.agentId, sessionKey, sessionId },
+    {
+      config: TEST_CONFIG,
+      runId,
+      expectedSessionId: sessionId,
+      touchSessionEntry: false,
+      updateMode: "none",
+      messages: [
+        { message: { ...textAssistant(text), phase: "final_answer", stopReason: "stop" } },
+      ],
+    },
+  );
+}
+
+function cloneTestConfig() {
+  return { ...TEST_CONFIG, session: { ...TEST_CONFIG.session } };
+}
+
+function sessionSender(agentSessionKey: string, agentChannel?: string, config?: OpenClawConfig) {
+  return getSessionTool("sessions_send", { agentSessionKey, agentChannel, config });
+}
+
+function mockGatewayResponses(responses: Record<string, unknown>) {
+  callGatewayMock.mockImplementation(
+    async (request: GatewayCall) => responses[request.method ?? ""] ?? {},
+  );
+}
+
+function gatewayCalls(method: string) {
+  return callGatewayMock.mock.calls
+    .map(([request]) => request)
+    .filter((request) => request.method === method);
+}
+
+async function readHistory(callId: string, messages: unknown[], includeTools?: true) {
+  callGatewayMock.mockImplementation(async (request: GatewayCall) => {
+    const limit = (request.params as { limit?: number } | undefined)?.limit;
+    return request.method === "chat.history"
+      ? { messages: limit ? messages.slice(-limit) : messages }
+      : {};
+  });
+  const result = await getSessionTool("sessions_history").execute(callId, {
+    sessionKey: "main",
+    ...(includeTools ? { includeTools } : {}),
+  });
+  return result.details as { messages?: Array<Record<string, unknown>>; bytes?: number };
+}
+
+function agentParams(call: { params?: unknown }) {
+  return (call.params ?? {}) as Partial<Static<typeof AgentParamsSchema>>;
+}
 
 describe("sessions tools", () => {
-  beforeAll(async () => {
-    sessionsModule = await import("../config/sessions.js");
-  });
-
-  beforeEach(() => {
+  beforeEach(async () => {
+    resetGatewayWorkAdmission();
     callGatewayMock.mockClear();
+    embeddedRunsTesting.resetActiveEmbeddedRuns();
+    installMessagingTestRegistry();
+    setRuntimeConfigSnapshot(TEST_CONFIG);
+    await seedSession(mainKey);
   });
+  afterEach(() =>
+    runQaGatewayFixture(
+      () => continuations.settle(),
+      resetGatewayWorkAdmission,
+      resetSystemEventsForTest,
+      resetAdjustedParamsByToolCallIdForTests,
+      clearRuntimeConfigSnapshot,
+    ),
+  );
+  afterAll(() =>
+    runQaGatewayFixture(
+      () => continuations.settle(),
+      () => continuations.restore(),
+    ),
+  );
 
-  it("uses number (not integer) in tool schemas for Gemini compatibility", () => {
-    const tools = createOpenClawTools();
-    const byName = (name: string) => {
-      const tool = tools.find((candidate) => candidate.name === name);
-      expect(tool).toBeDefined();
-      if (!tool) {
-        throw new Error(`missing ${name} tool`);
-      }
-      return tool;
-    };
+  registerSessionsSendResumeTests({ getSessionTool, callGatewayMock });
 
-    const schemaProp = (toolName: string, prop: string) => {
-      const tool = byName(toolName);
-      const schema = tool.parameters as {
-        anyOf?: unknown;
-        oneOf?: unknown;
-        properties?: Record<string, unknown>;
-      };
-      expect(schema.anyOf).toBeUndefined();
-      expect(schema.oneOf).toBeUndefined();
-
-      const properties = schema.properties ?? {};
-      const value = properties[prop] as { type?: unknown } | undefined;
-      expect(value).toBeDefined();
-      if (!value) {
-        throw new Error(`missing ${toolName} schema prop: ${prop}`);
-      }
-      return value;
-    };
-
-    expect(schemaProp("sessions_history", "limit").type).toBe("number");
-    expect(schemaProp("sessions_list", "limit").type).toBe("number");
-    expect(schemaProp("sessions_list", "activeMinutes").type).toBe("number");
-    expect(schemaProp("sessions_list", "messageLimit").type).toBe("number");
-    expect(schemaProp("sessions_send", "timeoutSeconds").type).toBe("number");
-    expect(schemaProp("sessions_spawn", "thinking").type).toBe("string");
-    expect(schemaProp("sessions_spawn", "runTimeoutSeconds").type).toBe("number");
-    expect(schemaProp("sessions_spawn", "thread").type).toBe("boolean");
-    expect(schemaProp("sessions_spawn", "mode").type).toBe("string");
-    expect(schemaProp("sessions_spawn", "sandbox").type).toBe("string");
-    expect(schemaProp("sessions_spawn", "streamTo").type).toBe("string");
-    expect(schemaProp("sessions_spawn", "runtime").type).toBe("string");
-    expect(schemaProp("sessions_spawn", "cwd").type).toBe("string");
-    expect(schemaProp("subagents", "recentMinutes").type).toBe("number");
-  });
-
-  it("sessions_list filters kinds and includes messages", async () => {
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
-      if (request.method === "sessions.list") {
-        return {
-          path: "/tmp/sessions.json",
-          sessions: [
-            {
-              key: "main",
-              kind: "direct",
-              sessionId: "s-main",
-              updatedAt: 10,
-              lastChannel: "whatsapp",
-            },
-            {
-              key: "discord:group:dev",
-              kind: "group",
-              sessionId: "s-group",
-              updatedAt: 11,
-              channel: "discord",
-              displayName: "discord:g-dev",
-            },
-            {
-              key: "cron:job-1",
-              kind: "direct",
-              sessionId: "s-cron",
-              updatedAt: 9,
-            },
-            { key: "global", kind: "global" },
-            { key: "unknown", kind: "unknown" },
-          ],
-        };
-      }
-      if (request.method === "chat.history") {
-        return {
-          messages: [
-            { role: "toolResult", content: [] },
-            {
-              role: "assistant",
-              content: [{ type: "text", text: "hi" }],
-            },
-          ],
-        };
-      }
-      return {};
+  it("sessions_send steer to idle work and followup each start a separate turn", async () => {
+    const targetKey = "agent:main:cron:followup:run:active";
+    await seedSession(targetKey, "active-target");
+    mockGatewayResponses({
+      agent: { runId: "followup-run", status: "accepted" },
+      "agent.wait": { status: "ok", terminalReply: { disposition: "empty" } },
     });
-
-    const tool = createOpenClawTools().find((candidate) => candidate.name === "sessions_list");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_list tool");
-    }
-
-    const result = await tool.execute("call1", { messageLimit: 1 });
-    const details = result.details as {
-      sessions?: Array<{
-        key?: string;
-        channel?: string;
-        messages?: Array<{ role?: string }>;
-      }>;
-    };
-    expect(details.sessions).toHaveLength(3);
-    const main = details.sessions?.find((s) => s.key === "main");
-    expect(main?.channel).toBe("whatsapp");
-    expect(main?.messages?.length).toBe(1);
-    expect(main?.messages?.[0]?.role).toBe("assistant");
-
-    const cronOnly = await tool.execute("call2", { kinds: ["cron"] });
-    const cronDetails = cronOnly.details as {
-      sessions?: Array<Record<string, unknown>>;
-    };
-    expect(cronDetails.sessions).toHaveLength(1);
-    expect(cronDetails.sessions?.[0]?.kind).toBe("cron");
-  });
-
-  it("sessions_list resolves transcriptPath from agent state dir for multi-store listings", async () => {
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
-      if (request.method === "sessions.list") {
-        return {
-          path: "(multiple)",
-          sessions: [
-            {
-              key: "main",
-              kind: "direct",
-              sessionId: "sess-main",
-              updatedAt: 12,
-            },
-          ],
-        };
-      }
-      return {};
+    const tool = sessionSender(mainKey);
+    const idle = await tool.execute("idle-steer", {
+      sessionKey: targetKey,
+      message: "Adjust this",
+      mode: "steer",
     });
-
-    const tool = createOpenClawTools().find((candidate) => candidate.name === "sessions_list");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_list tool");
-    }
-
-    const result = await tool.execute("call2b", {});
-    const details = result.details as {
-      sessions?: Array<{
-        key?: string;
-        transcriptPath?: string;
-      }>;
-    };
-    const main = details.sessions?.find((session) => session.key === "main");
-    expect(typeof main?.transcriptPath).toBe("string");
-    expect(main?.transcriptPath).not.toContain("(multiple)");
-    expect(main?.transcriptPath).toContain(
-      path.join("agents", "main", "sessions", "sess-main.jsonl"),
+    expect(idle.details).toMatchObject({ status: "accepted", targetDisposition: "queued" });
+    await continuations.settle();
+    expect(gatewayCalls("agent")).toHaveLength(1);
+    callGatewayMock.mockClear();
+    const queueMessage = await activeRun(targetKey, {
+      config: TEST_CONFIG,
+      requesterSessionKey: "agent:main:main",
+      sessionId: "active-target",
+      sourceReplyDeliveryMode: "automatic",
+    });
+    const followup = await withGatewayToolCallerIdentity(
+      createSessionsSendTestCaller("agent:main:main"),
+      () =>
+        tool.execute("followup", {
+          sessionKey: targetKey,
+          message: "Do this next",
+          mode: "followup",
+          timeoutSeconds: 0,
+        }),
     );
+    expect(followup.details).toMatchObject({ status: "accepted", targetDisposition: "queued" });
+    expect(queueMessage).not.toHaveBeenCalled();
+    expect(gatewayCalls("agent")).toHaveLength(1);
   });
 
-  it("sessions_history filters tool messages by default", async () => {
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
-      if (request.method === "chat.history") {
+  it("sessions_send requires canonical message instead of hidden alias text", async () => {
+    await expect(
+      getSessionTool("sessions_send").execute("alias-body", {
+        sessionKey: mainKey,
+        text: "hidden message",
+        timeoutSeconds: 0,
+      }),
+    ).rejects.toThrow("message required");
+    expect(callGatewayMock).not.toHaveBeenCalled();
+  });
+
+  it("sessions_list filters visibility before hydrating mailbox previews and messages", async () => {
+    const session = (key: string, classification: string, extra = {}) => ({
+      key: `agent:main:${key}`,
+      kind: "direct",
+      classification,
+      sessionId: key,
+      updatedAt: 10,
+      ...extra,
+    });
+    const sessions = [
+      session("main", "main", { lastChannel: "whatsapp", lastMessagePreview: "Latest update" }),
+      session("discord:group:dev", "group", {
+        kind: "group",
+        peerKind: "group",
+        channel: "discord",
+        displayName: "discord:g-dev",
+        status: "running",
+        startedAt: 100,
+        runtimeMs: 42,
+        estimatedCostUsd: 0.0042,
+        childSessions: ["agent:main:subagent:worker"],
+        derivedTitle: "Dev room",
+        lastMessagePreview: "Need review",
+      }),
+      session("dashboard:child", "dashboard", { parentSessionKey: mainKey }),
+      session("subagent:worker", "subagent", { spawnedBy: mainKey }),
+      session("cron:job-1", "cron"),
+      { key: "global", kind: "global", classification: "global", agentId: "main" },
+      { key: "unknown", kind: "unknown", classification: "unknown", agentId: "main" },
+      { key: "agent:other:main", agentId: "other", sessionId: "hidden", classification: "main" },
+    ];
+    callGatewayMock.mockImplementation(async (request: GatewayCall) => {
+      if (request.method === "sessions.list") {
+        return { sessions };
+      }
+      if (request.method === "sessions.describe") {
+        const row = sessions.find((entry) => entry.key === request.params?.key);
         return {
-          messages: [
-            { role: "toolResult", content: [] },
-            { role: "assistant", content: [{ type: "text", text: "ok" }] },
-          ],
+          session: row
+            ? { ...row, ...(row.key === mainKey ? { derivedTitle: "Main mailbox" } : {}) }
+            : null,
         };
       }
-      return {};
+      return request.method === "chat.history"
+        ? { messages: [{ role: "toolResult", content: [] }, textAssistant("hi")] }
+        : {};
     });
-
-    const tool = createOpenClawTools().find((candidate) => candidate.name === "sessions_history");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_history tool");
-    }
-
-    const result = await tool.execute("call3", { sessionKey: "main" });
-    const details = result.details as { messages?: Array<{ role?: string }> };
-    expect(details.messages).toHaveLength(1);
-    expect(details.messages?.[0]?.role).toBe("assistant");
-
-    const withTools = await tool.execute("call4", {
-      sessionKey: "main",
-      includeTools: true,
+    const result = await getSessionTool("sessions_list", {
+      agentSessionKey: mainKey,
+      config: {
+        ...TEST_CONFIG,
+        tools: { sessions: { visibility: "agent" }, agentToAgent: { enabled: false } },
+      },
+    }).execute("mailbox", {
+      agentId: "main",
+      label: "mailbox",
+      search: "review",
+      includeDerivedTitles: true,
+      includeLastMessage: true,
+      messageLimit: 1,
     });
-    const withToolsDetails = withTools.details as { messages?: unknown[] };
-    expect(withToolsDetails.messages).toHaveLength(2);
-  });
-
-  it("sessions_history caps oversized payloads and strips heavy fields", async () => {
-    const oversized = Array.from({ length: 80 }, (_, idx) => ({
-      role: "assistant",
-      content: [
+    expect(callGatewayMock).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        method: "sessions.list",
+        params: expect.objectContaining({
+          agentId: "main",
+          label: "mailbox",
+          search: "review",
+          includeDerivedTitles: false,
+          includeLastMessage: false,
+        }),
+      }),
+    );
+    const described = gatewayCalls("sessions.describe").map((request) => request.params.key);
+    expect(described).toContain(mainKey);
+    expect(described).not.toContain("agent:other:main");
+    expect(result.details).toMatchObject({
+      count: 5,
+      sessions: [
         {
-          type: "text",
-          text: `${String(idx)}:${"x".repeat(5000)}`,
+          key: mainKey,
+          agentId: "main",
+          channel: "whatsapp",
+          derivedTitle: "Main mailbox",
+          lastMessagePreview: "Latest update",
+          messages: [{ role: "assistant" }],
         },
         {
-          type: "thinking",
-          thinking: "y".repeat(7000),
-          thinkingSignature: "sig".repeat(4000),
+          key: "agent:main:discord:group:dev",
+          status: "running",
+          childSessions: ["agent:main:subagent:worker"],
+          derivedTitle: "Dev room",
+          lastMessagePreview: "Need review",
         },
+        { key: "agent:main:dashboard:child", parentSessionKey: mainKey },
+        { key: "agent:main:subagent:worker", parentSessionKey: mainKey },
+        { key: "agent:main:cron:job-1", kind: "cron" },
       ],
-      details: {
-        giant: "z".repeat(12000),
-      },
-      usage: {
-        input: 1,
-        output: 1,
-      },
-    }));
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
-      if (request.method === "chat.history") {
-        return { messages: oversized };
-      }
-      return {};
     });
-
-    const tool = createOpenClawTools().find((candidate) => candidate.name === "sessions_history");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_history tool");
-    }
-
-    const result = await tool.execute("call4b", {
-      sessionKey: "main",
-      includeTools: true,
-    });
-    const details = result.details as {
-      messages?: Array<Record<string, unknown>>;
-      truncated?: boolean;
-      droppedMessages?: boolean;
-      contentTruncated?: boolean;
-      contentRedacted?: boolean;
-      bytes?: number;
-    };
-    expect(details.truncated).toBe(true);
-    expect(details.droppedMessages).toBe(true);
-    expect(details.contentTruncated).toBe(true);
-    expect(details.contentRedacted).toBe(false);
-    expect(typeof details.bytes).toBe("number");
-    expect((details.bytes ?? 0) <= 80 * 1024).toBe(true);
-    expect(details.messages && details.messages.length > 0).toBe(true);
-
-    const first = details.messages?.[0] as
-      | {
-          details?: unknown;
-          usage?: unknown;
-          content?: Array<{
-            type?: string;
-            text?: string;
-            thinking?: string;
-            thinkingSignature?: string;
-          }>;
-        }
-      | undefined;
-    expect(first?.details).toBeUndefined();
-    expect(first?.usage).toBeUndefined();
-    const textBlock = first?.content?.find((block) => block.type === "text");
-    expect(typeof textBlock?.text).toBe("string");
-    expect((textBlock?.text ?? "").length <= 4015).toBe(true);
-    const thinkingBlock = first?.content?.find((block) => block.type === "thinking");
-    expect(thinkingBlock?.thinkingSignature).toBeUndefined();
   });
 
-  it("sessions_history enforces a hard byte cap even when a single message is huge", async () => {
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
-      if (request.method === "chat.history") {
-        return {
-          messages: [
-            {
-              role: "assistant",
-              content: [{ type: "text", text: "ok" }],
-              extra: "x".repeat(200_000),
-            },
-          ],
-        };
-      }
-      return {};
-    });
-
-    const tool = createOpenClawTools().find((candidate) => candidate.name === "sessions_history");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_history tool");
-    }
-
-    const result = await tool.execute("call4c", {
-      sessionKey: "main",
-      includeTools: true,
-    });
-    const details = result.details as {
-      messages?: Array<Record<string, unknown>>;
-      truncated?: boolean;
-      droppedMessages?: boolean;
-      contentTruncated?: boolean;
-      contentRedacted?: boolean;
-      bytes?: number;
-    };
-    expect(details.truncated).toBe(true);
-    expect(details.droppedMessages).toBe(true);
-    expect(details.contentTruncated).toBe(false);
-    expect(details.contentRedacted).toBe(false);
-    expect(typeof details.bytes).toBe("number");
-    expect((details.bytes ?? 0) <= 80 * 1024).toBe(true);
-    expect(details.messages).toHaveLength(1);
-    expect(details.messages?.[0]?.content).toContain(
-      "[sessions_history omitted: message too large]",
+  it("sessions_history caps oversized payloads and strips tool-owned heavy fields", async () => {
+    const details = await readHistory(
+      "bounded",
+      Array.from({ length: 80 }, (_, idx) => ({
+        role: "assistant",
+        content: [
+          { type: "text", text: `${idx}:${"x".repeat(5000)}` },
+          { type: "thinking", thinking: "y".repeat(7000) },
+        ],
+        details: { giant: "z".repeat(12000) },
+        usage: { input: 1, output: 1 },
+      })),
+      true,
     );
-  });
-
-  it("sessions_history sets contentRedacted when sensitive data is redacted", async () => {
-    callGatewayMock.mockReset();
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
-      if (request.method === "chat.history") {
-        return {
-          messages: [
-            {
-              role: "assistant",
-              content: [
-                { type: "text", text: "Use sk-1234567890abcdef1234 to authenticate with the API." },
-              ],
-            },
-          ],
-        };
-      }
-      return {};
+    expect(details).toMatchObject({
+      truncated: true,
+      droppedMessages: true,
+      contentTruncated: true,
+      contentRedacted: false,
     });
-
-    const tool = createOpenClawTools().find((candidate) => candidate.name === "sessions_history");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_history tool");
-    }
-
-    const result = await tool.execute("call-redact-1", { sessionKey: "main" });
-    const details = result.details as {
-      messages?: Array<Record<string, unknown>>;
-      truncated?: boolean;
-      contentTruncated?: boolean;
-      contentRedacted?: boolean;
-    };
-    expect(details.contentRedacted).toBe(true);
-    expect(details.contentTruncated).toBe(false);
-    expect(details.truncated).toBe(false);
-    const msg = details.messages?.[0] as { content?: Array<{ type?: string; text?: string }> };
-    const textBlock = msg?.content?.find((b) => b.type === "text");
-    expect(typeof textBlock?.text).toBe("string");
-    expect(textBlock?.text).not.toContain("sk-1234567890abcdef1234");
-  });
-
-  it("sessions_history sets both contentRedacted and contentTruncated independently", async () => {
-    callGatewayMock.mockReset();
-    const longPrefix = "safe text ".repeat(420);
-    const sensitiveText = `${longPrefix} sk-9876543210fedcba9876 end`;
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
-      if (request.method === "chat.history") {
-        return {
-          messages: [
-            {
-              role: "assistant",
-              content: [{ type: "text", text: sensitiveText }],
-            },
-          ],
-        };
-      }
-      return {};
-    });
-
-    const tool = createOpenClawTools().find((candidate) => candidate.name === "sessions_history");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_history tool");
-    }
-
-    const result = await tool.execute("call-redact-2", { sessionKey: "main" });
-    const details = result.details as {
-      truncated?: boolean;
-      contentTruncated?: boolean;
-      contentRedacted?: boolean;
-    };
-    expect(details.contentRedacted).toBe(true);
-    expect(details.contentTruncated).toBe(true);
-    expect(details.truncated).toBe(true);
-  });
-
-  it("sessions_history resolves sessionId inputs", async () => {
-    const sessionId = "sess-group";
-    const targetKey = "agent:main:discord:channel:1457165743010611293";
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as {
-        method?: string;
-        params?: Record<string, unknown>;
-      };
-      if (request.method === "sessions.resolve") {
-        return {
-          key: targetKey,
-        };
-      }
-      if (request.method === "chat.history") {
-        return {
-          messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }],
-        };
-      }
-      return {};
-    });
-
-    const tool = createOpenClawTools().find((candidate) => candidate.name === "sessions_history");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_history tool");
-    }
-
-    const result = await tool.execute("call5", { sessionKey: sessionId });
-    const details = result.details as { messages?: unknown[] };
-    expect(details.messages).toHaveLength(1);
-    const historyCall = callGatewayMock.mock.calls.find(
-      (call) => (call[0] as { method?: string }).method === "chat.history",
-    );
-    expect(historyCall?.[0]).toMatchObject({
-      method: "chat.history",
-      params: { sessionKey: targetKey },
+    expect(details.bytes).toEqual(expect.any(Number));
+    expect(details.bytes).toBeLessThanOrEqual(80 * 1024);
+    expect(details.messages?.length).toBeGreaterThan(0);
+    const first = details.messages?.[0];
+    expect(first).not.toHaveProperty("details");
+    expect(first).not.toHaveProperty("usage");
+    expect(first).toMatchObject({
+      content: [
+        { type: "text", text: expect.stringMatching(/^[\s\S]{1,4015}$/) },
+        { type: "thinking", thinking: expect.stringMatching(/^[\s\S]{1,4015}$/) },
+      ],
     });
   });
 
-  it("sessions_history errors on missing sessionId", async () => {
-    const sessionId = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
-      if (request.method === "sessions.resolve") {
-        throw new Error("No session found");
-      }
-      return {};
+  it("sessions_history does not report truncation when only usage metadata is stripped", async () => {
+    const details = await readHistory("usage-only", [
+      { ...textAssistant("hello"), usage: { output: 1 } },
+    ]);
+    expect(details).toMatchObject({
+      contentTruncated: false,
+      truncated: false,
+      droppedMessages: false,
     });
-
-    const tool = createOpenClawTools().find((candidate) => candidate.name === "sessions_history");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_history tool");
-    }
-
-    const result = await tool.execute("call6", { sessionKey: sessionId });
-    const details = result.details as { status?: string; error?: string };
-    expect(details.status).toBe("error");
-    expect(details.error).toMatch(/Session not found|No session found/);
+    expect(details.messages?.[0]).not.toHaveProperty("usage");
   });
 
-  it("sessions_send supports fire-and-forget and wait", async () => {
-    const calls: Array<{ method?: string; params?: unknown }> = [];
-    let agentCallCount = 0;
-    let _historyCallCount = 0;
-    let sendCallCount = 0;
-    let lastWaitedRunId: string | undefined;
-    const replyByRunId = new Map<string, string>();
-    const requesterKey = "discord:group:req";
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string; params?: unknown };
-      calls.push(request);
+  it("sessions_history preserves credential text while reporting truncation", async () => {
+    const secret = "sk-9876543210fedcba9876";
+    const details = await readHistory("preserved", [
+      textAssistant(`${secret} ${"safe text ".repeat(420)}`),
+    ]);
+    expect(details).toMatchObject({
+      contentRedacted: false,
+      contentTruncated: true,
+      truncated: true,
+    });
+    expect(JSON.stringify(details)).toContain(secret);
+  });
+
+  it("sessions_send does not redeliver a source reply when history lacks its message-tool result", async () => {
+    const sessionKey = "agent:main:discord:group:source";
+    await seedSession(sessionKey, "source-session");
+    const marker = "source reply delivered once";
+    let waitObserved = false;
+    const deliveredMessages: string[] = [];
+    callGatewayMock.mockImplementation(async (request: GatewayCall) => {
       if (request.method === "agent") {
-        agentCallCount += 1;
-        const runId = `run-${agentCallCount}`;
-        const params = request.params as { message?: string; sessionKey?: string } | undefined;
-        const message = params?.message ?? "";
-        let reply = "REPLY_SKIP";
-        if (message === "ping" || message === "wait") {
-          reply = "done";
-        } else if (message === "Agent-to-agent announce step.") {
-          reply = "ANNOUNCE_SKIP";
-        } else if (params?.sessionKey === requesterKey) {
-          reply = "pong";
-        }
-        replyByRunId.set(runId, reply);
-        return {
-          runId,
-          status: "accepted",
-          acceptedAt: 1234 + agentCallCount,
-        };
+        return { runId: "run-source-reply", status: "accepted" };
       }
       if (request.method === "agent.wait") {
-        const params = request.params as { runId?: string } | undefined;
-        lastWaitedRunId = params?.runId;
-        return { runId: params?.runId ?? "run-1", status: "ok" };
-      }
-      if (request.method === "chat.history") {
-        _historyCallCount += 1;
-        const text = (lastWaitedRunId && replyByRunId.get(lastWaitedRunId)) ?? "";
+        waitObserved = true;
+        deliveredMessages.push(marker);
+        await writeFinal(sessionKey, "run-source-reply", marker, "source-session");
         return {
-          messages: [
-            {
-              role: "assistant",
-              content: [
-                {
-                  type: "text",
-                  text,
-                },
-              ],
-              timestamp: 20,
-            },
-          ],
+          runId: "run-source-reply",
+          status: "ok",
+          terminalReply: { disposition: "visible", text: marker },
+          terminalReceipt: {
+            runId: "run-source-reply",
+            sessionId: "source-session",
+            turnId: "source-turn",
+            requested: { provider: "provider", model: "model" },
+            effective: { provider: "provider", model: "model", responseModel: "model" },
+            successfulToolNames: ["message"],
+            sourceReplyDelivered: true,
+            rerouted: false,
+            terminalDisposition: "visible",
+          },
         };
-      }
-      if (request.method === "send") {
-        sendCallCount += 1;
-        return { messageId: "m1" };
-      }
-      return {};
-    });
-
-    const tool = createOpenClawTools({
-      agentSessionKey: requesterKey,
-      agentChannel: "discord",
-    }).find((candidate) => candidate.name === "sessions_send");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_send tool");
-    }
-
-    const fire = await tool.execute("call5", {
-      sessionKey: "main",
-      message: "ping",
-      timeoutSeconds: 0,
-    });
-    expect(fire.details).toMatchObject({
-      status: "accepted",
-      runId: "run-1",
-      delivery: { status: "pending", mode: "announce" },
-    });
-    await waitForCalls(() => calls.filter((call) => call.method === "agent").length, 4);
-    await waitForCalls(() => calls.filter((call) => call.method === "agent.wait").length, 4);
-    await waitForCalls(() => calls.filter((call) => call.method === "chat.history").length, 4);
-
-    const waitPromise = tool.execute("call6", {
-      sessionKey: "main",
-      message: "wait",
-      timeoutSeconds: 1,
-    });
-    const waited = await waitPromise;
-    expect(waited.details).toMatchObject({
-      status: "ok",
-      reply: "done",
-      delivery: { status: "pending", mode: "announce" },
-    });
-    expect(typeof (waited.details as { runId?: string }).runId).toBe("string");
-    await waitForCalls(() => calls.filter((call) => call.method === "agent").length, 8);
-    await waitForCalls(() => calls.filter((call) => call.method === "agent.wait").length, 8);
-    await waitForCalls(() => calls.filter((call) => call.method === "chat.history").length, 8);
-
-    const agentCalls = calls.filter((call) => call.method === "agent");
-    const waitCalls = calls.filter((call) => call.method === "agent.wait");
-    const historyOnlyCalls = calls.filter((call) => call.method === "chat.history");
-    expect(agentCalls).toHaveLength(8);
-    for (const call of agentCalls) {
-      expect(call.params).toMatchObject({
-        lane: "nested",
-        channel: "webchat",
-        inputProvenance: { kind: "inter_session" },
-      });
-    }
-    expect(
-      agentCalls.some(
-        (call) =>
-          typeof (call.params as { extraSystemPrompt?: string })?.extraSystemPrompt === "string" &&
-          (call.params as { extraSystemPrompt?: string })?.extraSystemPrompt?.includes(
-            "Agent-to-agent message context",
-          ),
-      ),
-    ).toBe(true);
-    expect(
-      agentCalls.some(
-        (call) =>
-          typeof (call.params as { extraSystemPrompt?: string })?.extraSystemPrompt === "string" &&
-          (call.params as { extraSystemPrompt?: string })?.extraSystemPrompt?.includes(
-            "Agent-to-agent reply step",
-          ),
-      ),
-    ).toBe(true);
-    expect(
-      agentCalls.some(
-        (call) =>
-          typeof (call.params as { extraSystemPrompt?: string })?.extraSystemPrompt === "string" &&
-          (call.params as { extraSystemPrompt?: string })?.extraSystemPrompt?.includes(
-            "Agent-to-agent announce step",
-          ),
-      ),
-    ).toBe(true);
-    expect(waitCalls).toHaveLength(8);
-    expect(historyOnlyCalls).toHaveLength(8);
-    expect(sendCallCount).toBe(0);
-  });
-
-  it("sessions_send resolves sessionId inputs", async () => {
-    const sessionId = "sess-send";
-    const targetKey = "agent:main:discord:channel:123";
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as {
-        method?: string;
-        params?: Record<string, unknown>;
-      };
-      if (request.method === "sessions.resolve") {
-        return { key: targetKey };
-      }
-      if (request.method === "agent") {
-        return { runId: "run-1", acceptedAt: 123 };
-      }
-      if (request.method === "agent.wait") {
-        return { status: "ok" };
       }
       if (request.method === "chat.history") {
         return { messages: [] };
       }
+      if (request.method === "send") {
+        deliveredMessages.push(String(request.params?.message));
+        return { messageId: "duplicate-reply" };
+      }
       return {};
     });
+    const tool = sessionSender(sessionKey, "discord");
 
-    const tool = createOpenClawTools({
-      agentSessionKey: "main",
-      agentChannel: "discord",
-    }).find((candidate) => candidate.name === "sessions_send");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_send tool");
-    }
-
-    const result = await tool.execute("call7", {
-      sessionKey: sessionId,
-      message: "ping",
+    const result = await tool.execute("call-source-reply", {
+      sessionKey,
+      message: "Reply through the message tool",
       timeoutSeconds: 0,
     });
-    const details = result.details as { status?: string };
-    expect(details.status).toBe("accepted");
-    const agentCall = callGatewayMock.mock.calls.find(
-      (call) => (call[0] as { method?: string }).method === "agent",
-    );
-    expect(agentCall?.[0]).toMatchObject({
-      method: "agent",
-      params: { sessionKey: targetKey },
-    });
+
+    expect(result.details).toMatchObject({ status: "accepted", runId: "run-source-reply" });
+    await continuations.settle();
+    expect(waitObserved).toBe(true);
+    expect(getActiveGatewayRootWorkCount()).toBe(0);
+    expect(deliveredMessages).toEqual([marker]);
+    expect(gatewayCalls("chat.history")).toHaveLength(0);
   });
 
-  it("sessions_send runs ping-pong then announces", async () => {
-    const calls: Array<{ method?: string; params?: unknown }> = [];
-    let agentCallCount = 0;
-    let lastWaitedRunId: string | undefined;
-    const replyByRunId = new Map<string, string>();
-    const requesterKey = "discord:group:req";
-    const targetKey = "discord:group:target";
-    let sendParams: { to?: string; channel?: string; message?: string } = {};
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string; params?: unknown };
-      calls.push(request);
-      if (request.method === "agent") {
-        agentCallCount += 1;
-        const runId = `run-${agentCallCount}`;
-        const params = request.params as
-          | {
-              message?: string;
-              sessionKey?: string;
-              extraSystemPrompt?: string;
-            }
-          | undefined;
-        let reply = "initial";
-        if (params?.extraSystemPrompt?.includes("Agent-to-agent reply step")) {
-          reply = params.sessionKey === requesterKey ? "pong-1" : "pong-2";
-        }
-        if (params?.extraSystemPrompt?.includes("Agent-to-agent announce step")) {
-          reply = "announce now";
-        }
-        replyByRunId.set(runId, reply);
-        return {
-          runId,
-          status: "accepted",
-          acceptedAt: 2000 + agentCallCount,
-        };
-      }
-      if (request.method === "agent.wait") {
-        const params = request.params as { runId?: string } | undefined;
-        lastWaitedRunId = params?.runId;
-        return { runId: params?.runId ?? "run-1", status: "ok" };
-      }
-      if (request.method === "chat.history") {
-        const text = (lastWaitedRunId && replyByRunId.get(lastWaitedRunId)) ?? "";
-        return {
-          messages: [
-            {
-              role: "assistant",
-              content: [{ type: "text", text }],
-              timestamp: 20,
-            },
-          ],
-        };
-      }
-      if (request.method === "send") {
-        const params = request.params as
-          | { to?: string; channel?: string; message?: string }
-          | undefined;
-        sendParams = {
-          to: params?.to,
-          channel: params?.channel,
-          message: params?.message,
-        };
-        return { messageId: "m-announce" };
-      }
-      return {};
+  it("keeps scoped sends from creating post-return work", async () => {
+    const storePath = path.join(sessionDirs.make(), "sessions.json");
+    const requesterSessionKey = "agent:main:clickclack:discussion-proof";
+    const targetSessionKey = mainKey;
+    const expectedSessionId = "scoped-main-incarnation";
+    await seedSession(targetSessionKey, expectedSessionId, {}, storePath);
+    const unregister = createSessionVisibilityChecker.registerScopedAccessProvider((request) =>
+      request.requesterSessionKey === requesterSessionKey &&
+      request.targetSessionKey === targetSessionKey
+        ? { expectedSessionId }
+        : undefined,
+    );
+    mockGatewayResponses({
+      "sessions.resolve": { key: targetSessionKey },
+      agent: { runId: "run-scoped", status: "accepted", acceptedAt: 1 },
     });
+    const decisionWork: ExecutionDecisionWork[] = [];
+    const clearDecisionSink = configureExecutionDecisionWorkSink((work) => {
+      decisionWork.push(work);
+      return true;
+    });
+    try {
+      const tool = getSessionTool("sessions_send", {
+        agentSessionKey: requesterSessionKey,
+        sandboxed: true,
+        config: {
+          session: { store: storePath, mainKey: "main", scope: "per-sender" },
+          tools: { sessions: { visibility: "self" }, agentToAgent: { enabled: false } },
+          agents: { defaults: { sandbox: { sessionToolsVisibility: "spawned" } } },
+        } as OpenClawConfig,
+      });
 
-    const tool = createOpenClawTools({
-      agentSessionKey: requesterKey,
-      agentChannel: "discord",
-    }).find((candidate) => candidate.name === "sessions_send");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing sessions_send tool");
+      const token = createExecutionIdentityAdmissionToken("scoped-session-send", {
+        contextId: "scoped-session-send-context",
+        executionId: "scoped-session-send-execution",
+      });
+      const result = await withGatewayToolCallerIdentity(
+        {
+          agentId: "main",
+          sessionKey: requesterSessionKey,
+          executionIdentityToken: token,
+          receiptAuthority: () => true,
+        },
+        async () =>
+          await tool.execute("scoped-send", {
+            sessionKey: targetSessionKey,
+            message: "Please check the main session",
+            timeoutSeconds: 0,
+          }),
+      );
+
+      expect(result.details).toMatchObject({
+        status: "accepted",
+        targetDisposition: "queued",
+        delivery: { status: "skipped" },
+      });
+      expect(callGatewayMock.mock.calls.map(([call]) => call.method)).toEqual(["agent"]);
+      expect(decisionWork).toHaveLength(1);
+      expect(decisionWork[0]).toMatchObject({
+        receipt: {
+          action: { family: "session", operation: "send" },
+          decision: { outcome: "allowed", reasonCode: "session_send_committed" },
+          enforcement: { coverageState: "attribution-only" },
+        },
+        refs: {
+          target: { namespace: "session", value: `["main","${targetSessionKey}"]` },
+        },
+      });
+    } finally {
+      clearDecisionSink();
+      unregister();
     }
+  });
 
-    const waited = await tool.execute("call7", {
+  registerSessionsSendParticipantTests({ config: TEST_CONFIG, callGatewayMock });
+
+  it("returns an inline ordinary peer reply without starting a detached continuation", async () => {
+    const requesterKey = "agent:main:whatsapp:group:req";
+    const targetKey = "agent:director1:discord:group:target";
+    await seedSession(requesterKey);
+    await seedSession(targetKey);
+    mockGatewayResponses({
+      agent: { runId: "inline-result", status: "accepted" },
+      "agent.wait": { status: "ok", terminalReply: { disposition: "visible", text: "initial" } },
+    });
+    const tool = sessionSender(requesterKey, "whatsapp");
+    const waited = await tool.execute("inline-reply", {
       sessionKey: targetKey,
       message: "ping",
       timeoutSeconds: 1,
     });
+    await continuations.settle();
+    const agentCalls = gatewayCalls("agent");
+    expect(agentCalls).toHaveLength(1);
+    expect(gatewayCalls("send")).toHaveLength(0);
     expect(waited.details).toMatchObject({
       status: "ok",
       reply: "initial",
+      delivery: { status: "skipped" },
     });
-    await vi.waitFor(
-      () => {
-        expect(calls.filter((call) => call.method === "agent")).toHaveLength(4);
+    expect(Value.Check(tool.outputSchema!, waited.details)).toBe(true);
+    expect(compactToolOutputHint(tool.outputSchema)).toBeUndefined();
+    const declaration = toolSchemaDeclaration(tool.outputSchema);
+    for (const contract of [
+      'durability: "process"',
+      "runStarted: false",
+      'status: "queued"',
+      'targetDisposition: "queued" | "steered"',
+      'status: "no_reply"',
+      'status: "timeout"',
+    ]) {
+      expect(declaration).toContain(contract);
+    }
+    const params = agentParams(agentCalls[0]!);
+    expect(params.message).toContain("[Inter-session message");
+    expect(params.message).toContain("isUser=false");
+    expect(params).toMatchObject({
+      lane: expect.stringMatching(/^nested(?::|$)/),
+      channel: "webchat",
+      inputProvenance: {
+        kind: "inter_session",
+        sourceSessionKey: requesterKey,
+        sourceTool: "sessions_send",
       },
-      { timeout: 2_000, interval: 5 },
-    );
-
-    const agentCalls = calls.filter((call) => call.method === "agent");
-    expect(agentCalls).toHaveLength(4);
-    for (const call of agentCalls) {
-      expect(call.params).toMatchObject({
-        lane: "nested",
-        channel: "webchat",
-        inputProvenance: { kind: "inter_session" },
-      });
-    }
-
-    const replySteps = calls.filter(
-      (call) =>
-        call.method === "agent" &&
-        typeof (call.params as { extraSystemPrompt?: string })?.extraSystemPrompt === "string" &&
-        (call.params as { extraSystemPrompt?: string })?.extraSystemPrompt?.includes(
-          "Agent-to-agent reply step",
-        ),
-    );
-    expect(replySteps).toHaveLength(2);
-    expect(sendParams).toMatchObject({
-      to: "channel:target",
-      channel: "discord",
-      message: "announce now",
     });
+    expect(params.inputProvenance?.sourceRole).toBeUndefined();
+    expect(params.extraSystemPrompt).toBeUndefined();
   });
 
-  it("subagents lists active and recent runs", async () => {
-    resetSubagentRegistryForTests();
-    const now = Date.now();
-    addSubagentRunForTests({
-      runId: "run-active",
-      childSessionKey: "agent:main:subagent:active",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "investigate auth",
-      cleanup: "keep",
-      createdAt: now - 2 * 60_000,
-      startedAt: now - 2 * 60_000,
-    });
-    addSubagentRunForTests({
-      runId: "run-recent",
-      childSessionKey: "agent:main:subagent:recent",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "summarize findings",
-      cleanup: "keep",
-      createdAt: now - 15 * 60_000,
-      startedAt: now - 14 * 60_000,
-      endedAt: now - 5 * 60_000,
-      outcome: { status: "ok" },
-    });
-    addSubagentRunForTests({
-      runId: "run-old",
-      childSessionKey: "agent:main:subagent:old",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "old completed run",
-      cleanup: "keep",
-      createdAt: now - 90 * 60_000,
-      startedAt: now - 89 * 60_000,
-      endedAt: now - 80 * 60_000,
-      outcome: { status: "ok" },
-    });
-
-    const tool = createOpenClawTools({
-      agentSessionKey: "agent:main:main",
-    }).find((candidate) => candidate.name === "subagents");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing subagents tool");
-    }
-
-    const result = await tool.execute("call-subagents-list", { action: "list" });
-    const details = result.details as {
-      status?: string;
-      active?: unknown[];
-      recent?: unknown[];
-      text?: string;
-    };
-    expect(details.status).toBe("ok");
-    expect(details.active).toHaveLength(1);
-    expect(details.recent).toHaveLength(1);
-    expect(details.text).toContain("active subagents:");
-    expect(details.text).toContain("recent (last 30m):");
+  registerSessionsSendActiveSteeringTests({
+    mockAcceptedChildFollowup,
+    runChildFollowup: (run) =>
+      withPluginRuntimeGatewayRequestScope(createSessionsSendGatewayScope(), run),
+    getSessionTool,
+    seedSession,
+    callGatewayMock,
+    mockGatewayResponses,
+    settleContinuations: () => continuations.settle(),
+    cloneTestConfig,
+    createSessionsSendTool: (options) =>
+      createSessionsSendTool({ ...options, callGateway: callGatewayMock }),
   });
 
-  it("subagents list keeps ended orchestrators active while descendants are pending", async () => {
-    resetSubagentRegistryForTests();
-    const now = Date.now();
-    addSubagentRunForTests({
-      runId: "run-orchestrator-ended",
-      childSessionKey: "agent:main:subagent:orchestrator-ended",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "orchestrate child workers",
-      cleanup: "keep",
-      createdAt: now - 5 * 60_000,
-      startedAt: now - 5 * 60_000,
-      endedAt: now - 4 * 60_000,
-      outcome: { status: "ok" },
-    });
-    addSubagentRunForTests({
-      runId: "run-orchestrator-child-active",
-      childSessionKey: "agent:main:subagent:orchestrator-ended:subagent:child",
-      requesterSessionKey: "agent:main:subagent:orchestrator-ended",
-      requesterDisplayKey: "subagent:orchestrator-ended",
-      task: "child worker still running",
-      cleanup: "keep",
-      createdAt: now - 60_000,
-      startedAt: now - 60_000,
-    });
+  registerSessionsSendRejectedSteeringTests({
+    getSessionTool,
+    cloneTestConfig,
+    seedSession,
+    callGatewayMock,
+    mockGatewayResponses,
+    settleContinuations: () => continuations.settle(),
+  });
 
-    const tool = createOpenClawTools({
-      agentSessionKey: "agent:main:main",
-    }).find((candidate) => candidate.name === "subagents");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing subagents tool");
-    }
-
-    const result = await tool.execute("call-subagents-list-orchestrator", { action: "list" });
-    const details = result.details as {
-      status?: string;
-      active?: Array<{ runId?: string; status?: string; pendingDescendants?: number }>;
-      recent?: Array<{ runId?: string }>;
-      text?: string;
+  it("sessions_send falls back from stranded cron run key to durable cron parent", async () => {
+    const requesterKey = "agent:main:cron:source-job:run:source-run";
+    const runScopedCallerKey = "agent:leasing-ops:cron:monthly-utility:run:stranded";
+    const durableCronCallerKey = "agent:leasing-ops:cron:monthly-utility";
+    const dir = sessionDirs.make();
+    const parentScope = {
+      agentId: "leasing-ops",
+      sessionKey: durableCronCallerKey,
+      storePath: resolveSessionStorePathCore(undefined, { agentId: "leasing-ops" }),
     };
+    const runScope = {
+      ...parentScope,
+      sessionKey: runScopedCallerKey,
+      storePath: path.join(dir, "agents", "leasing-ops", "sessions", "sessions.json"),
+    };
+    await upsertSessionEntryCore(parentScope, { sessionId: "durable-parent", updatedAt: 1 });
+    await upsertSessionEntryCore(runScope, { sessionId: "caller-active-session", updatedAt: 1 });
+    const config: OpenClawConfig = {
+      ...cloneTestConfig(),
+      session: { store: path.join(dir, "agents", "{agentId}", "sessions", "sessions.json") },
+    };
+    const queueMessage = await activeRun(runScopedCallerKey, {
+      config,
+      streaming: false,
+      requesterSessionKey: requesterKey,
+      storeScope: runScope.storePath,
+    });
+    mockGatewayResponses({
+      agent: { runId: "durable-fallback-run", status: "accepted", acceptedAt: 2000 },
+      "agent.wait": {
+        runId: "durable-fallback-run",
+        status: "ok",
+        terminalReply: { disposition: "empty" },
+      },
+    });
 
-    expect(details.status).toBe("ok");
-    expect(details.active).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          runId: "run-orchestrator-ended",
-          status: "active (waiting on 1 child)",
-          pendingDescendants: 1,
+    const tool = sessionSender(requesterKey, "telegram", config);
+
+    const result = await withGatewayToolCallerIdentity(
+      createSessionsSendTestCaller(requesterKey),
+      () =>
+        tool.execute("call-run-scoped-caller", {
+          sessionKey: runScopedCallerKey,
+          message: "[TASK-COMPLETE] re-portal occupancy ready",
+          timeoutSeconds: 0,
         }),
-      ]),
     );
-    expect(details.recent?.find((entry) => entry.runId === "run-orchestrator-ended")).toBeFalsy();
-    expect(details.text).toContain("active (waiting on 1 child)");
-  });
 
-  it("subagents list usage separates io tokens from prompt/cache", async () => {
-    resetSubagentRegistryForTests();
-    const now = Date.now();
-    addSubagentRunForTests({
-      runId: "run-usage-active",
-      childSessionKey: "agent:main:subagent:usage-active",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "wait and check weather",
-      cleanup: "keep",
-      createdAt: now - 2 * 60_000,
-      startedAt: now - 2 * 60_000,
+    expect(result.details).toMatchObject({
+      status: "accepted",
+      runId: "durable-fallback-run",
+      sessionKey: runScopedCallerKey,
+      delivery: { status: "skipped" },
     });
-
-    const loadSessionStoreSpy = vi
-      .spyOn(sessionsModule, "loadSessionStore")
-      .mockImplementation(() => ({
-        "agent:main:subagent:usage-active": {
-          sessionId: "session-usage-active",
-          updatedAt: now,
-          modelProvider: "anthropic",
-          model: "claude-opus-4-6",
-          inputTokens: 12,
-          outputTokens: 1000,
-          totalTokens: 197000,
-        },
-      }));
-
-    try {
-      const tool = createOpenClawTools({
-        agentSessionKey: "agent:main:main",
-      }).find((candidate) => candidate.name === "subagents");
-      expect(tool).toBeDefined();
-      if (!tool) {
-        throw new Error("missing subagents tool");
-      }
-
-      const result = await tool.execute("call-subagents-list-usage", { action: "list" });
-      const details = result.details as {
-        status?: string;
-        text?: string;
-      };
-      expect(details.status).toBe("ok");
-      expect(details.text).toMatch(/tokens 1(\.0)?k \(in 12 \/ out 1(\.0)?k\)/);
-      expect(details.text).toContain("prompt/cache 197k");
-      expect(details.text).not.toContain("1.0k io");
-    } finally {
-      loadSessionStoreSpy.mockRestore();
-    }
+    expect(queueMessage).not.toHaveBeenCalled();
+    const agentCalls = gatewayCalls("agent");
+    expect(agentCalls).toHaveLength(1);
+    const params = agentParams(agentCalls[0] ?? {});
+    expect(params.sessionKey).toBe(durableCronCallerKey);
+    expect(params.message).toContain("[Inter-session message]");
+    expect(params.message).toContain("[TASK-COMPLETE] re-portal occupancy ready");
+    await continuations.settle();
+    expect(gatewayCalls("agent.wait")).toHaveLength(0);
+    expect(gatewayCalls("chat.history")).toHaveLength(0);
+    expect(gatewayCalls("agent")).toHaveLength(1);
+    await runOpenClawAgentWriteAdmission(
+      toDatabaseOptions(resolveSqliteScope(parentScope)),
+      () => undefined,
+    );
+    expect
+      .soft(listSessionParticipantsReadOnly(parentScope).get(durableCronCallerKey))
+      .toEqual([
+        expect.objectContaining({ identity: { type: "agent", id: "main" }, contributionCount: 1 }),
+      ]);
+    expect
+      .soft(listSessionParticipantsReadOnly(runScope).get(durableCronCallerKey) ?? [])
+      .toEqual([]);
   });
 
-  it("subagents steer sends guidance to a running run", async () => {
-    resetSubagentRegistryForTests();
-    callGatewayMock.mockImplementation(async (opts: unknown) => {
-      const request = opts as { method?: string };
+  it("sessions_send never reroutes an exact-incarnation grant to a Cron parent", async () => {
+    const storePath = path.join(sessionDirs.make(), "sessions.json");
+    const requesterKey = mainKey;
+    const runScopedTargetKey = "agent:leasing-ops:cron:monthly-utility:run:run-exact";
+    const targetSessionId = "exact-cron-run-incarnation";
+    const config: OpenClawConfig = {
+      ...cloneTestConfig(),
+      session: { ...cloneTestConfig().session, store: storePath },
+    };
+    const queueMessage = await activeSession(runScopedTargetKey, {
+      config,
+      requesterSessionKey: requesterKey,
+      sessionId: targetSessionId,
+      streaming: false,
+      storeScope: storePath,
+    });
+    callGatewayMock.mockImplementation(async (request: GatewayCall) => {
+      if (request.method === "sessions.list") {
+        return { path: storePath, sessions: [{ key: runScopedTargetKey, kind: "direct" }] };
+      }
       if (request.method === "agent") {
-        return { runId: "run-steer-1" };
+        throw new Error("exact target must not fall back to the durable Cron session");
       }
       return {};
     });
-    addSubagentRunForTests({
-      runId: "run-steer",
-      childSessionKey: "agent:main:subagent:steer",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "prepare release notes",
-      cleanup: "keep",
-      createdAt: Date.now() - 60_000,
-      startedAt: Date.now() - 60_000,
+    const tool = createSessionsSendTool({
+      agentSessionKey: requesterKey,
+      expectedTargetSessionId: targetSessionId,
+      idempotencyKey: "worker-session-send:exact-cron-operation",
+      config,
+      callGateway: callGatewayMock,
     });
 
-    const loadSessionStoreSpy = vi
-      .spyOn(sessionsModule, "loadSessionStore")
-      .mockImplementation(() => ({
-        "agent:main:subagent:steer": {
-          sessionId: "child-session-steer",
-          updatedAt: Date.now(),
-        },
-      }));
-
-    try {
-      const tool = createOpenClawTools({
-        agentSessionKey: "agent:main:main",
-      }).find((candidate) => candidate.name === "subagents");
-      expect(tool).toBeDefined();
-      if (!tool) {
-        throw new Error("missing subagents tool");
-      }
-
-      const result = await tool.execute("call-subagents-steer", {
-        action: "steer",
-        target: "1",
-        message: "skip changelog and focus on tests",
-      });
-      const details = result.details as { status?: string; runId?: string; text?: string };
-      expect(details.status).toBe("accepted");
-      expect(details.runId).toBe("run-steer-1");
-      expect(details.text).toContain("steered");
-      const steerWaitIndex = callGatewayMock.mock.calls.findIndex(
-        (call) =>
-          (call[0] as { method?: string; params?: { runId?: string } }).method === "agent.wait" &&
-          (call[0] as { method?: string; params?: { runId?: string } }).params?.runId ===
-            "run-steer",
-      );
-      expect(steerWaitIndex).toBeGreaterThanOrEqual(0);
-      const steerRunIndex = callGatewayMock.mock.calls.findIndex(
-        (call) => (call[0] as { method?: string }).method === "agent",
-      );
-      expect(steerRunIndex).toBeGreaterThan(steerWaitIndex);
-      expect(callGatewayMock.mock.calls[steerWaitIndex]?.[0]).toMatchObject({
-        method: "agent.wait",
-        params: { runId: "run-steer", timeoutMs: 5_000 },
-        timeoutMs: 7_000,
-      });
-      expect(callGatewayMock.mock.calls[steerRunIndex]?.[0]).toMatchObject({
-        method: "agent",
-        params: {
-          lane: "subagent",
-          sessionKey: "agent:main:subagent:steer",
-          sessionId: "child-session-steer",
-          timeout: 0,
-        },
-      });
-
-      const trackedRuns = listSubagentRunsForRequester("agent:main:main");
-      expect(trackedRuns).toHaveLength(1);
-      expect(trackedRuns[0].runId).toBe("run-steer-1");
-      expect(trackedRuns[0].endedAt).toBeUndefined();
-    } finally {
-      loadSessionStoreSpy.mockRestore();
-    }
-  });
-
-  it("subagents numeric targets follow active-first list ordering", async () => {
-    resetSubagentRegistryForTests();
-    addSubagentRunForTests({
-      runId: "run-active",
-      childSessionKey: "agent:main:subagent:active",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "active task",
-      cleanup: "keep",
-      createdAt: Date.now() - 120_000,
-      startedAt: Date.now() - 120_000,
-    });
-    addSubagentRunForTests({
-      runId: "run-recent",
-      childSessionKey: "agent:main:subagent:recent",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "recent task",
-      cleanup: "keep",
-      createdAt: Date.now() - 30_000,
-      startedAt: Date.now() - 30_000,
-      endedAt: Date.now() - 10_000,
-      outcome: { status: "ok" },
-    });
-
-    const tool = createOpenClawTools({
-      agentSessionKey: "agent:main:main",
-    }).find((candidate) => candidate.name === "subagents");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing subagents tool");
-    }
-
-    const result = await tool.execute("call-subagents-kill-order", {
-      action: "kill",
-      target: "1",
-    });
-    const details = result.details as { status?: string; runId?: string; text?: string };
-    expect(details.status).toBe("ok");
-    expect(details.runId).toBe("run-active");
-    expect(details.text).toContain("killed");
-  });
-
-  it("subagents numeric targets treat ended orchestrators waiting on children as active", async () => {
-    resetSubagentRegistryForTests();
-    const now = Date.now();
-    addSubagentRunForTests({
-      runId: "run-orchestrator-ended",
-      childSessionKey: "agent:main:subagent:orchestrator-ended",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "orchestrator",
-      cleanup: "keep",
-      createdAt: now - 90_000,
-      startedAt: now - 90_000,
-      endedAt: now - 60_000,
-      outcome: { status: "ok" },
-    });
-    addSubagentRunForTests({
-      runId: "run-leaf-active",
-      childSessionKey: "agent:main:subagent:orchestrator-ended:subagent:leaf",
-      requesterSessionKey: "agent:main:subagent:orchestrator-ended",
-      requesterDisplayKey: "subagent:orchestrator-ended",
-      task: "leaf",
-      cleanup: "keep",
-      createdAt: now - 30_000,
-      startedAt: now - 30_000,
-    });
-    addSubagentRunForTests({
-      runId: "run-running",
-      childSessionKey: "agent:main:subagent:running",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "running",
-      cleanup: "keep",
-      createdAt: now - 20_000,
-      startedAt: now - 20_000,
-    });
-
-    const tool = createOpenClawTools({
-      agentSessionKey: "agent:main:main",
-    }).find((candidate) => candidate.name === "subagents");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing subagents tool");
-    }
-
-    const list = await tool.execute("call-subagents-list-order-waiting", {
-      action: "list",
-    });
-    const listDetails = list.details as {
-      active?: Array<{ runId?: string; status?: string }>;
-    };
-    expect(listDetails.active).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          runId: "run-orchestrator-ended",
-          status: "active (waiting on 1 child)",
+    const result = await withGatewayToolCallerIdentity(
+      createSessionsSendTestCaller(requesterKey),
+      () =>
+        tool.execute("exact-cron-send", {
+          sessionKey: runScopedTargetKey,
+          message: "do not reroute this exact message",
+          timeoutSeconds: 0,
         }),
-      ]),
     );
 
-    const result = await tool.execute("call-subagents-kill-order-waiting", {
-      action: "kill",
-      target: "1",
-    });
-    const details = result.details as { status?: string; runId?: string };
-    expect(details.status).toBe("ok");
-    expect(details.runId).toBe("run-running");
+    expect(result.details).toMatchObject({ status: "error", sessionKey: runScopedTargetKey });
+    expect(queueMessage).not.toHaveBeenCalled();
+    expect(gatewayCalls("agent")).toHaveLength(0);
   });
 
-  it("subagents kill stops a running run", async () => {
-    resetSubagentRegistryForTests();
-    addSubagentRunForTests({
-      runId: "run-kill",
-      childSessionKey: "agent:main:subagent:kill",
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "long running task",
-      cleanup: "keep",
-      createdAt: Date.now() - 60_000,
-      startedAt: Date.now() - 60_000,
+  registerSessionsSendTimeoutTests({ getSessionTool, callGatewayMock });
+
+  it("sessions_history enforces a hard byte cap even when a single message is huge", async () => {
+    const details = await readHistory(
+      "call4c",
+      [{ ...textAssistant("ok"), extra: "x".repeat(200_000) }],
+      true,
+    );
+    expect(details).toMatchObject({
+      truncated: true,
+      droppedMessages: true,
+      contentTruncated: true,
+      contentRedacted: false,
+      bytes: expect.any(Number),
     });
-
-    const tool = createOpenClawTools({
-      agentSessionKey: "agent:main:main",
-    }).find((candidate) => candidate.name === "subagents");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing subagents tool");
-    }
-
-    const result = await tool.execute("call-subagents-kill", {
-      action: "kill",
-      target: "1",
-    });
-    const details = result.details as { status?: string; text?: string };
-    expect(details.status).toBe("ok");
-    expect(details.text).toContain("killed");
-  });
-
-  it("subagents kill-all cascades through ended parents to active descendants", async () => {
-    resetSubagentRegistryForTests();
-    const now = Date.now();
-    const endedParentKey = "agent:main:subagent:parent-ended";
-    const activeChildKey = "agent:main:subagent:parent-ended:subagent:worker";
-    addSubagentRunForTests({
-      runId: "run-parent-ended",
-      childSessionKey: endedParentKey,
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "orchestrator",
-      cleanup: "keep",
-      createdAt: now - 120_000,
-      startedAt: now - 120_000,
-      endedAt: now - 60_000,
-      outcome: { status: "ok" },
-    });
-    addSubagentRunForTests({
-      runId: "run-worker-active",
-      childSessionKey: activeChildKey,
-      requesterSessionKey: endedParentKey,
-      requesterDisplayKey: endedParentKey,
-      task: "leaf worker",
-      cleanup: "keep",
-      createdAt: now - 30_000,
-      startedAt: now - 30_000,
-    });
-
-    const tool = createOpenClawTools({
-      agentSessionKey: "agent:main:main",
-    }).find((candidate) => candidate.name === "subagents");
-    expect(tool).toBeDefined();
-    if (!tool) {
-      throw new Error("missing subagents tool");
-    }
-
-    const result = await tool.execute("call-subagents-kill-all-cascade-ended", {
-      action: "kill",
-      target: "all",
-    });
-    const details = result.details as { status?: string; killed?: number; text?: string };
-    expect(details.status).toBe("ok");
-    expect(details.killed).toBe(1);
-    expect(details.text).toContain("killed 1 subagent");
-
-    const descendants = listSubagentRunsForRequester(endedParentKey);
-    const worker = descendants.find((entry) => entry.runId === "run-worker-active");
-    expect(worker?.endedAt).toBeTypeOf("number");
+    expect(details.bytes ?? 0).toBeLessThanOrEqual(80 * 1024);
+    expect(details.messages).toHaveLength(1);
+    expect(details.messages?.[0]?.content).toContain(
+      "[sessions_history omitted: message too large]",
+    );
   });
 });

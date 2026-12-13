@@ -1,37 +1,145 @@
-import { getStatusSummary } from "../../commands/status.js";
-import { ErrorCodes, errorShape } from "../protocol/index.js";
-import { HEALTH_REFRESH_INTERVAL_MS } from "../server-constants.js";
-import { formatError } from "../server-utils.js";
-import { formatForLog } from "../ws-log.js";
+import { getPreparedModelRuntimeStartupStatus } from "../../agents/prepared-model-runtime.startup-status.js";
+import {
+  getRecordedChildRuntimeViability,
+  prepareChildRuntimeViability,
+  type ChildRuntimeViability,
+} from "../../infra/child-runtime-viability.js";
+import { formatErrorMessage as formatError } from "../../infra/errors.js";
+import { readGatewayMaintenanceWork } from "../../infra/gateway-active-work.js";
+import { getGatewayRecentCrashes } from "../../infra/gateway-crash.js";
+import { prepareStatusSummary } from "../../status/summary.js";
+import type { HealthSummary } from "../health/types.js";
+import { createGatewayServerActiveWorkInspectors } from "../server-active-work.js";
+import type { GatewayShutdownStatus } from "../server-public.js";
+import { shouldScheduleBackgroundHealthRefresh } from "../server/health-refresh-admission.js";
+import { readGatewayProcessVitals, readGatewayWorkerPoolFacts } from "../server/process-vitals.js";
+import { readGatewayResourceDiagnostics } from "../server/resource-diagnostics.js";
+import { getSessionRowProjection } from "../session-row-projection-access.js";
+import { respondUnavailableOnThrow } from "./response.js";
 import type { GatewayRequestHandlers } from "./types.js";
 
 const ADMIN_SCOPE = "operator.admin";
 
+function formatPublishedChildRuntime(viability: ChildRuntimeViability, includeSensitive: boolean) {
+  return includeSensitive ? viability : { execPath: "[redacted]", available: viability.available };
+}
+
+const unpublishedHealth: HealthSummary = {
+  ok: true,
+  ts: 0,
+  durationMs: 0,
+  channels: {},
+  channelOrder: [],
+  channelLabels: {},
+  heartbeatSeconds: 0,
+  agents: [],
+  sessions: { path: "", count: 0, recent: [] },
+};
+
 export const healthHandlers: GatewayRequestHandlers = {
-  health: async ({ respond, context, params }) => {
+  health: async ({ respond, context, params, client, signal }) => {
     const { getHealthCache, refreshHealthSnapshot, logHealth } = context;
-    const wantsProbe = params?.probe === true;
-    const now = Date.now();
-    const cached = getHealthCache();
-    if (!wantsProbe && cached && now - cached.ts < HEALTH_REFRESH_INTERVAL_MS) {
-      respond(true, cached, undefined, { cached: true });
-      void refreshHealthSnapshot({ probe: false }).catch((err) =>
-        logHealth.error(`background health refresh failed: ${formatError(err)}`),
-      );
+    const includeSensitive = client?.connect.scopes?.includes(ADMIN_SCOPE) ?? false;
+    const liveFields = (viability: ChildRuntimeViability) => ({
+      tlsRenewalValidFrom: context.getTlsRenewalValidFrom?.(),
+      coreReady: context.getReadiness?.(viability, { coreOnly: true }).coreReady,
+      modelRuntime: getPreparedModelRuntimeStartupStatus(),
+      childRuntime: formatPublishedChildRuntime(viability, includeSensitive),
+      recentCrashes: getGatewayRecentCrashes(),
+    });
+    const getSessionWarnings = async () => {
+      if (params?.includeSessionMaintenanceWarnings !== true) {
+        return undefined;
+      }
+      const cfg = context.getRuntimeConfig();
+      if (cfg.session?.maintenance?.mode !== "warn") {
+        return undefined;
+      }
+      const { readSessionMaintenanceWarnings } =
+        await import("../../config/sessions/session-maintenance-warnings.js");
+      return readSessionMaintenanceWarnings(cfg, signal);
+    };
+    if (params?.probe === true) {
+      await respondUnavailableOnThrow(respond, async () => {
+        const snap = await refreshHealthSnapshot({ probe: true, includeSensitive });
+        const childRuntime = await prepareChildRuntimeViability();
+        const sessionMaintenanceWarnings = await getSessionWarnings();
+        respond(true, {
+          ...snap,
+          ...liveFields(childRuntime.publish()),
+          ...(sessionMaintenanceWarnings?.length ? { sessionMaintenanceWarnings } : {}),
+        });
+      });
       return;
     }
-    try {
-      const snap = await refreshHealthSnapshot({ probe: wantsProbe });
-      respond(true, snap, undefined);
-    } catch (err) {
-      respond(false, undefined, errorShape(ErrorCodes.UNAVAILABLE, formatForLog(err)));
+    const sessionMaintenanceWarnings = await getSessionWarnings();
+    const snapshot = getHealthCache();
+    const { eventLoop: _sampledEventLoop, ...sample } = snapshot ?? unpublishedHealth;
+    const eventLoop = context.getEventLoopHealth?.();
+    const hotReloadStatus = context.getConfigReloaderHotReloadStatus?.();
+    respond(
+      true,
+      {
+        ...sample,
+        ...(sessionMaintenanceWarnings?.length ? { sessionMaintenanceWarnings } : {}),
+        ...liveFields(getRecordedChildRuntimeViability()),
+        ...(eventLoop ? { eventLoop } : {}),
+        ...(hotReloadStatus ? { configReload: { hotReloadStatus } } : {}),
+      },
+      undefined,
+      snapshot ? { cached: true } : undefined,
+    );
+    if (shouldScheduleBackgroundHealthRefresh(refreshHealthSnapshot, Date.now())) {
+      void refreshHealthSnapshot({ probe: false }).catch((err: unknown) =>
+        logHealth.error(`background health refresh failed: ${formatError(err)}`),
+      );
     }
   },
-  status: async ({ respond, client }) => {
-    const scopes = Array.isArray(client?.connect?.scopes) ? client.connect.scopes : [];
-    const status = await getStatusSummary({
-      includeSensitive: scopes.includes(ADMIN_SCOPE),
+  status: async ({ respond, client, params, context }) => {
+    const scopes = client?.connect.scopes ?? [];
+    const includeSensitive = scopes.includes(ADMIN_SCOPE);
+    const hostDesktopStatus = await context.hostDesktopService?.status();
+    const prepared = await prepareStatusSummary({
+      includeSensitive,
+      includeChannelSummary: params.includeChannelSummary !== false,
+      includeCliProjection: params.includeCliProjection === true,
+      sessionRowProjection: getSessionRowProjection(context),
+      ...(hostDesktopStatus ? { hostDesktopStatus } : {}),
     });
-    respond(true, status, undefined);
+    const workerPools = await readGatewayWorkerPoolFacts();
+    const childRuntime = await prepareChildRuntimeViability();
+    const status = prepared.publish().summary;
+    const shutdownBudget = context.hostLifecycle?.getShutdownBudget?.();
+    const activeWork = shutdownBudget
+      ? readGatewayMaintenanceWork(createGatewayServerActiveWorkInspectors(context))
+      : undefined;
+    const shutdownStatus: GatewayShutdownStatus | undefined =
+      shutdownBudget && activeWork
+        ? {
+            ...shutdownBudget,
+            activeWork: activeWork.counts,
+            writeCustody: activeWork.writeCustody,
+          }
+        : undefined;
+    respond(
+      true,
+      {
+        ...status,
+        tlsRenewalValidFrom: context.getTlsRenewalValidFrom?.(),
+        modelRuntime: getPreparedModelRuntimeStartupStatus(),
+        ...readGatewayProcessVitals(context.getEventLoopHealth),
+        workerPools,
+        resources: readGatewayResourceDiagnostics(),
+        pid: process.pid,
+        shutdownBudget: shutdownStatus,
+        childRuntime: formatPublishedChildRuntime(
+          childRuntime.publish(),
+          client?.connect.scopes?.includes(ADMIN_SCOPE) ?? false,
+        ),
+        recentCrashes: getGatewayRecentCrashes(),
+        pluginReload: context.getPluginReloadStatus?.(),
+      },
+      undefined,
+    );
   },
 };

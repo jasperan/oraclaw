@@ -1,250 +1,135 @@
+import { format } from "node:util";
+import { CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY } from "openclaw/plugin-sdk/approval-handler-adapter-runtime";
+import type { ChannelRuntimeSurface } from "openclaw/plugin-sdk/channel-contract";
+import {
+  resolveChannelStreamingBlockEnabled,
+  waitUntilAbort,
+} from "openclaw/plugin-sdk/channel-outbound";
+import { registerChannelRuntimeContext } from "openclaw/plugin-sdk/channel-runtime-context";
+import {
+  resolvePromptHistoryLimit,
+  resolveOptionalIntegerOption,
+} from "openclaw/plugin-sdk/number-runtime";
+import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime";
 import {
   GROUP_POLICY_BLOCKED_LABEL,
-  mergeAllowlist,
-  resolveRuntimeEnv,
   resolveAllowlistProviderRuntimeGroupPolicy,
   resolveDefaultGroupPolicy,
-  summarizeMapping,
   warnMissingProviderGroupPolicyFallbackOnce,
-  type RuntimeEnv,
-} from "openclaw/plugin-sdk/matrix";
-import { resolveMatrixTargets } from "../../resolve-targets.js";
-import { getMatrixRuntime } from "../../runtime.js";
-import type { CoreConfig, MatrixConfig, MatrixRoomConfig, ReplyToMode } from "../../types.js";
-import { resolveMatrixAccount } from "../accounts.js";
-import { setActiveMatrixClient } from "../active-client.js";
+} from "openclaw/plugin-sdk/runtime-group-policy";
 import {
-  isBunRuntime,
+  resolveThreadBindingIdleTimeoutMsForChannel,
+  resolveThreadBindingMaxAgeMsForChannel,
+} from "openclaw/plugin-sdk/thread-bindings-runtime";
+import { registerMatrixRoomToolPolicyProjection } from "../../channel-policy-state.js";
+import { getMatrixRuntime } from "../../runtime.js";
+import type {
+  CoreConfig,
+  MatrixStreamingConfig,
+  MatrixStreamingMode,
+  ReplyToMode,
+} from "../../types.js";
+import { resolveMatrixAccountConfig } from "../account-config.js";
+import { resolveConfiguredMatrixBotUserIds } from "../accounts.js";
+import {
+  acquireSharedMatrixClient,
+  backfillMatrixAuthDeviceIdAfterStartup,
   resolveMatrixAuth,
-  resolveSharedMatrixClient,
-  stopSharedClientForAccount,
+  resolveMatrixAuthContext,
+  type SharedMatrixClientLease,
 } from "../client.js";
-import { normalizeMatrixUserId } from "./allowlist.js";
+import type { MatrixClient } from "../sdk.js";
+import { isMatrixStartupAbortError } from "../startup-abort.js";
+import {
+  isMatrixDisconnectedSyncState,
+  isMatrixReadySyncState,
+  isMatrixTerminalSyncState,
+  type MatrixSyncState,
+} from "../sync-state.js";
+import { createMatrixThreadBindingManager } from "../thread-bindings.js";
 import { registerMatrixAutoJoin } from "./auto-join.js";
+import { resolveMatrixMonitorConfig } from "./config.js";
 import { createDirectRoomTracker } from "./direct.js";
 import { registerMatrixMonitorEvents } from "./events.js";
 import { createMatrixRoomMessageHandler } from "./handler.js";
+import { createMatrixIngressMonitor } from "./ingress.js";
+import { shouldPromoteRecentInviteRoom } from "./recent-invite.js";
 import { createMatrixRoomInfoResolver } from "./room-info.js";
+import { resolveMatrixRoomConfig } from "./rooms.js";
+import { runMatrixStartupMaintenance } from "./startup.js";
+import { createMatrixMonitorStatusController } from "./status.js";
+import { createMatrixMonitorTaskRunner, getMatrixMonitorTaskSignal } from "./task-runner.js";
 
-export type MonitorMatrixOpts = {
+type MonitorMatrixOpts = {
   runtime?: RuntimeEnv;
+  channelRuntime?: ChannelRuntimeSurface;
   abortSignal?: AbortSignal;
   mediaMaxMb?: number;
   initialSyncLimit?: number;
   replyToMode?: ReplyToMode;
   accountId?: string | null;
+  setStatus?: (next: import("openclaw/plugin-sdk/channel-contract").ChannelAccountSnapshot) => void;
 };
 
+type MatrixStreamingInput = MatrixStreamingConfig | undefined;
+
+function resolveMatrixStreamingMode(streaming: MatrixStreamingInput): MatrixStreamingMode {
+  const mode = streaming?.mode;
+  if (mode === "partial" || mode === "quiet" || mode === "progress") {
+    return mode;
+  }
+  return "off";
+}
+
+function resolveMatrixPreviewToolProgressEnabled(streaming: MatrixStreamingInput): boolean {
+  const mode = resolveMatrixStreamingMode(streaming);
+  if (mode === "off") {
+    return false;
+  }
+  if (mode === "progress") {
+    // Progress drafts are quiet unless the operator opts into the tool log.
+    return streaming?.progress?.toolProgress ?? streaming?.preview?.toolProgress ?? false;
+  }
+  return streaming?.preview?.toolProgress ?? true;
+}
+
+function formatSyncLifecycleError(state: MatrixSyncState, error?: unknown): Error {
+  if (error instanceof Error) {
+    return error;
+  }
+  const message = typeof error === "string" && error.trim() ? error.trim() : undefined;
+  if (state === "STOPPED") {
+    return new Error(message ?? "Matrix sync stopped unexpectedly");
+  }
+  return new Error(message ?? `Matrix sync entered ${state} unexpectedly`);
+}
+
 const DEFAULT_MEDIA_MAX_MB = 20;
-export const DEFAULT_STARTUP_GRACE_MS = 5000;
-
-export function isConfiguredMatrixRoomEntry(entry: string): boolean {
-  return entry.startsWith("!") || (entry.startsWith("#") && entry.includes(":"));
-}
-
-function normalizeMatrixUserEntry(raw: string): string {
-  return raw
-    .replace(/^matrix:/i, "")
-    .replace(/^user:/i, "")
-    .trim();
-}
-
-function normalizeMatrixRoomEntry(raw: string): string {
-  return raw
-    .replace(/^matrix:/i, "")
-    .replace(/^(room|channel):/i, "")
-    .trim();
-}
-
-function isMatrixUserId(value: string): boolean {
-  return value.startsWith("@") && value.includes(":");
-}
-
-async function resolveMatrixUserAllowlist(params: {
-  cfg: CoreConfig;
-  runtime: RuntimeEnv;
-  label: string;
-  list?: Array<string | number>;
-}): Promise<string[]> {
-  let allowList = params.list ?? [];
-  if (allowList.length === 0) {
-    return allowList.map(String);
-  }
-  const entries = allowList
-    .map((entry) => normalizeMatrixUserEntry(String(entry)))
-    .filter((entry) => entry && entry !== "*");
-  if (entries.length === 0) {
-    return allowList.map(String);
-  }
-  const mapping: string[] = [];
-  const unresolved: string[] = [];
-  const additions: string[] = [];
-  const pending: string[] = [];
-  for (const entry of entries) {
-    if (isMatrixUserId(entry)) {
-      additions.push(normalizeMatrixUserId(entry));
-      continue;
-    }
-    pending.push(entry);
-  }
-  if (pending.length > 0) {
-    const resolved = await resolveMatrixTargets({
-      cfg: params.cfg,
-      inputs: pending,
-      kind: "user",
-      runtime: params.runtime,
-    });
-    for (const entry of resolved) {
-      if (entry.resolved && entry.id) {
-        const normalizedId = normalizeMatrixUserId(entry.id);
-        additions.push(normalizedId);
-        mapping.push(`${entry.input}→${normalizedId}`);
-      } else {
-        unresolved.push(entry.input);
-      }
-    }
-  }
-  allowList = mergeAllowlist({ existing: allowList, additions });
-  summarizeMapping(params.label, mapping, unresolved, params.runtime);
-  if (unresolved.length > 0) {
-    params.runtime.log?.(
-      `${params.label} entries must be full Matrix IDs (example: @user:server). Unresolved entries are ignored.`,
-    );
-  }
-  return allowList.map(String);
-}
-
-async function resolveMatrixRoomsConfig(params: {
-  cfg: CoreConfig;
-  runtime: RuntimeEnv;
-  roomsConfig?: Record<string, MatrixRoomConfig>;
-}): Promise<Record<string, MatrixRoomConfig> | undefined> {
-  let roomsConfig = params.roomsConfig;
-  if (!roomsConfig || Object.keys(roomsConfig).length === 0) {
-    return roomsConfig;
-  }
-  const mapping: string[] = [];
-  const unresolved: string[] = [];
-  const nextRooms: Record<string, MatrixRoomConfig> = {};
-  if (roomsConfig["*"]) {
-    nextRooms["*"] = roomsConfig["*"];
-  }
-  const pending: Array<{ input: string; query: string; config: MatrixRoomConfig }> = [];
-  for (const [entry, roomConfig] of Object.entries(roomsConfig)) {
-    if (entry === "*") {
-      continue;
-    }
-    const trimmed = entry.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const cleaned = normalizeMatrixRoomEntry(trimmed);
-    if (isConfiguredMatrixRoomEntry(cleaned)) {
-      if (!nextRooms[cleaned]) {
-        nextRooms[cleaned] = roomConfig;
-      }
-      if (cleaned !== entry) {
-        mapping.push(`${entry}→${cleaned}`);
-      }
-      continue;
-    }
-    pending.push({ input: entry, query: trimmed, config: roomConfig });
-  }
-  if (pending.length > 0) {
-    const resolved = await resolveMatrixTargets({
-      cfg: params.cfg,
-      inputs: pending.map((entry) => entry.query),
-      kind: "group",
-      runtime: params.runtime,
-    });
-    resolved.forEach((entry, index) => {
-      const source = pending[index];
-      if (!source) {
-        return;
-      }
-      if (entry.resolved && entry.id) {
-        if (!nextRooms[entry.id]) {
-          nextRooms[entry.id] = source.config;
-        }
-        mapping.push(`${source.input}→${entry.id}`);
-      } else {
-        unresolved.push(source.input);
-      }
-    });
-  }
-  roomsConfig = nextRooms;
-  summarizeMapping("matrix rooms", mapping, unresolved, params.runtime);
-  if (unresolved.length > 0) {
-    params.runtime.log?.(
-      "matrix rooms must be room IDs or aliases (example: !room:server or #alias:server). Unresolved entries are ignored.",
-    );
-  }
-  if (Object.keys(roomsConfig).length === 0) {
-    return roomsConfig;
-  }
-  const nextRoomsWithUsers = { ...roomsConfig };
-  for (const [roomKey, roomConfig] of Object.entries(roomsConfig)) {
-    const users = roomConfig?.users ?? [];
-    if (users.length === 0) {
-      continue;
-    }
-    const resolvedUsers = await resolveMatrixUserAllowlist({
-      cfg: params.cfg,
-      runtime: params.runtime,
-      label: `matrix room users (${roomKey})`,
-      list: users,
-    });
-    if (resolvedUsers !== users) {
-      nextRoomsWithUsers[roomKey] = { ...roomConfig, users: resolvedUsers };
-    }
-  }
-  return nextRoomsWithUsers;
-}
-
-async function resolveMatrixMonitorConfig(params: {
-  cfg: CoreConfig;
-  runtime: RuntimeEnv;
-  accountConfig: MatrixConfig;
-}): Promise<{
-  allowFrom: string[];
-  groupAllowFrom: string[];
-  roomsConfig?: Record<string, MatrixRoomConfig>;
-}> {
-  const allowFrom = await resolveMatrixUserAllowlist({
-    cfg: params.cfg,
-    runtime: params.runtime,
-    label: "matrix dm allowlist",
-    list: params.accountConfig.dm?.allowFrom ?? [],
-  });
-  const groupAllowFrom = await resolveMatrixUserAllowlist({
-    cfg: params.cfg,
-    runtime: params.runtime,
-    label: "matrix group allowlist",
-    list: params.accountConfig.groupAllowFrom ?? [],
-  });
-  const roomsConfig = await resolveMatrixRoomsConfig({
-    cfg: params.cfg,
-    runtime: params.runtime,
-    roomsConfig: params.accountConfig.groups ?? params.accountConfig.rooms,
-  });
-  return { allowFrom, groupAllowFrom, roomsConfig };
-}
 
 export async function monitorMatrixProvider(opts: MonitorMatrixOpts = {}): Promise<void> {
-  if (isBunRuntime()) {
-    throw new Error("Matrix provider requires Node (bun runtime not supported)");
+  // Fast-cancel callers should not pay the full Matrix startup/import cost.
+  if (opts.abortSignal?.aborted) {
+    return;
   }
   const core = getMatrixRuntime();
-  let cfg = core.config.loadConfig() as CoreConfig;
-  if (cfg.channels?.matrix?.enabled === false) {
+  const accountPolicyCfg = core.config.current() as CoreConfig;
+  let cfg = accountPolicyCfg;
+  if (cfg.channels?.["matrix"]?.enabled === false) {
     return;
   }
 
   const logger = core.logging.getChildLogger({ module: "matrix-auto-reply" });
-  const runtime: RuntimeEnv = resolveRuntimeEnv({
-    runtime: opts.runtime,
-    logger,
-  });
+  const runtime: RuntimeEnv = opts.runtime ?? {
+    log: (...args) => {
+      logger.info(format(...args));
+    },
+    error: (...args) => {
+      logger.error(format(...args));
+    },
+    exit: (code: number): never => {
+      throw new Error(`exit ${code}`);
+    },
+  };
   const logVerboseMessage = (message: string) => {
     if (!core.logging.shouldLogVerbose()) {
       return;
@@ -252,24 +137,51 @@ export async function monitorMatrixProvider(opts: MonitorMatrixOpts = {}): Promi
     logger.debug?.(message);
   };
 
-  // Resolve account-specific config for multi-account support
-  const account = resolveMatrixAccount({ cfg, accountId: opts.accountId });
-  const accountConfig = account.config;
-  const allowlistOnly = accountConfig.allowlistOnly === true;
-  const { allowFrom, groupAllowFrom, roomsConfig } = await resolveMatrixMonitorConfig({
+  const authContext = resolveMatrixAuthContext({
     cfg,
-    runtime,
-    accountConfig,
+    accountId: opts.accountId,
   });
+  const effectiveAccountId = authContext.accountId;
+
+  const accountConfig = resolveMatrixAccountConfig({
+    cfg,
+    accountId: effectiveAccountId,
+  });
+
+  const allowlistOnly = accountConfig.allowlistOnly === true;
+  const accountAllowBots = accountConfig.allowBots;
+  let roomsConfig = accountConfig.groups ?? accountConfig.rooms;
+  let needsRoomAliasesForConfig = false;
+  const initialAllowFrom = (accountConfig.dm?.allowFrom ?? []).map(String);
+  const initialGroupAllowFrom = (accountConfig.groupAllowFrom ?? []).map(String);
+
+  const {
+    allowFrom,
+    allowFromResolvedEntries,
+    groupAllowFrom,
+    groupAllowFromResolvedEntries,
+    roomsConfig: resolvedRoomsConfig,
+  } = await resolveMatrixMonitorConfig({
+    cfg,
+    accountId: effectiveAccountId,
+    allowFrom: initialAllowFrom,
+    groupAllowFrom: initialGroupAllowFrom,
+    roomsConfig,
+    runtime,
+  });
+  roomsConfig = resolvedRoomsConfig;
+  needsRoomAliasesForConfig = Boolean(
+    roomsConfig && Object.keys(roomsConfig).some((key) => key.trim().startsWith("#")),
+  );
 
   cfg = {
     ...cfg,
     channels: {
       ...cfg.channels,
       matrix: {
-        ...cfg.channels?.matrix,
+        ...cfg.channels?.["matrix"],
         dm: {
-          ...cfg.channels?.matrix?.dm,
+          ...cfg.channels?.["matrix"]?.dm,
           allowFrom,
         },
         groupAllowFrom,
@@ -278,137 +190,453 @@ export async function monitorMatrixProvider(opts: MonitorMatrixOpts = {}): Promi
     },
   };
 
-  const auth = await resolveMatrixAuth({ cfg, accountId: opts.accountId });
+  const auth = await resolveMatrixAuth({ cfg, accountId: effectiveAccountId });
+  if (opts.abortSignal?.aborted) {
+    return;
+  }
+  const configuredBotUserIds = await resolveConfiguredMatrixBotUserIds({
+    cfg,
+    accountId: effectiveAccountId,
+    abortSignal: opts.abortSignal,
+  });
+  if (opts.abortSignal?.aborted) {
+    return;
+  }
   const resolvedInitialSyncLimit =
-    typeof opts.initialSyncLimit === "number"
-      ? Math.max(0, Math.floor(opts.initialSyncLimit))
-      : auth.initialSyncLimit;
+    resolveOptionalIntegerOption(opts.initialSyncLimit, { min: 0 }) ?? auth.initialSyncLimit;
   const authWithLimit =
     resolvedInitialSyncLimit === auth.initialSyncLimit
       ? auth
       : { ...auth, initialSyncLimit: resolvedInitialSyncLimit };
-  const client = await resolveSharedMatrixClient({
-    cfg,
-    auth: authWithLimit,
-    startClient: false,
-    accountId: opts.accountId,
+  const statusController = createMatrixMonitorStatusController({
+    accountId: auth.accountId,
+    baseUrl: auth.homeserver,
+    statusSink: opts.setStatus,
   });
-  setActiveMatrixClient(client, opts.accountId);
+  let disposeToolPolicyProjection = () => {};
+  let cleanedUp = false;
+  let cleanupPromise: Promise<void> | null = null;
+  let client: MatrixClient | null = null;
+  let clientLease: SharedMatrixClientLease | null = null;
+  let monitorLifecycleSignal = opts.abortSignal;
+  let threadBindingManager: { accountId: string; stop: () => Promise<void> } | null = null;
+  const monitorTaskRunner = createMatrixMonitorTaskRunner({
+    logger,
+    logVerboseMessage,
+  });
+  let disposeAutoJoin = () => {};
+  let disposeMonitorEvents = () => {};
+  let disposeSyncIngress = () => {};
+  let ingress: ReturnType<typeof createMatrixIngressMonitor> | undefined;
+  let fatalError: Error | null = null;
+  let resolveFatalWait: (() => void) | null = null;
+  let rejectFatalWait: ((error: Error) => void) | null = null;
+  const isStopping = () => cleanedUp || monitorLifecycleSignal?.aborted === true;
+  let monitorSetupClosed = false;
+  const cleanup = (mode: "persist" | "stop" = "persist"): Promise<void> => {
+    if (cleanupPromise) {
+      return cleanupPromise;
+    }
+    cleanedUp = true;
+    disposeToolPolicyProjection();
+    cleanupPromise = (async () => {
+      try {
+        await clientLease?.release({
+          mode,
+        });
+      } finally {
+        statusController.markStopped();
+      }
+    })();
+    return cleanupPromise;
+  };
 
-  const mentionRegexes = core.channel.mentions.buildMentionRegexes(cfg);
   const defaultGroupPolicy = resolveDefaultGroupPolicy(cfg);
   const { groupPolicy: groupPolicyRaw, providerMissingFallbackApplied } =
     resolveAllowlistProviderRuntimeGroupPolicy({
-      providerConfigPresent: cfg.channels?.matrix !== undefined,
+      providerConfigPresent: cfg.channels?.["matrix"] !== undefined,
       groupPolicy: accountConfig.groupPolicy,
       defaultGroupPolicy,
     });
   warnMissingProviderGroupPolicyFallbackOnce({
     providerMissingFallbackApplied,
     providerKey: "matrix",
-    accountId: account.accountId,
+    accountId: effectiveAccountId,
     blockedLabel: GROUP_POLICY_BLOCKED_LABEL.room,
     log: (message) => logVerboseMessage(message),
   });
   const groupPolicy = allowlistOnly && groupPolicyRaw === "open" ? "allowlist" : groupPolicyRaw;
   const replyToMode = opts.replyToMode ?? accountConfig.replyToMode ?? "off";
   const threadReplies = accountConfig.threadReplies ?? "inbound";
+  const dmThreadReplies = accountConfig.dm?.threadReplies;
+  const threadBindingIdleTimeoutMs = resolveThreadBindingIdleTimeoutMsForChannel({
+    cfg,
+    channel: "matrix",
+    accountId: effectiveAccountId,
+  });
+  const threadBindingMaxAgeMs = resolveThreadBindingMaxAgeMsForChannel({
+    cfg,
+    channel: "matrix",
+    accountId: effectiveAccountId,
+  });
   const dmConfig = accountConfig.dm;
   const dmEnabled = dmConfig?.enabled ?? true;
   const dmPolicyRaw = dmConfig?.policy ?? "pairing";
   const dmPolicy = allowlistOnly && dmPolicyRaw !== "disabled" ? "allowlist" : dmPolicyRaw;
-  const textLimit = core.channel.text.resolveTextChunkLimit(cfg, "matrix");
+  const dmSessionScope = dmConfig?.sessionScope ?? "per-user";
+  const historyLimit = resolvePromptHistoryLimit(
+    accountConfig.historyLimit ?? cfg.messages?.groupChat?.historyLimit,
+    0,
+  );
   const mediaMaxMb = opts.mediaMaxMb ?? accountConfig.mediaMaxMb ?? DEFAULT_MEDIA_MAX_MB;
   const mediaMaxBytes = Math.max(1, mediaMaxMb) * 1024 * 1024;
+  const streaming = resolveMatrixStreamingMode(accountConfig.streaming);
+  const previewToolProgressEnabled = resolveMatrixPreviewToolProgressEnabled(
+    accountConfig.streaming,
+  );
+  const blockStreamingEnabled = resolveChannelStreamingBlockEnabled(accountConfig) === true;
   const startupMs = Date.now();
-  const startupGraceMs = DEFAULT_STARTUP_GRACE_MS;
-  const directTracker = createDirectRoomTracker(client, {
-    log: logVerboseMessage,
-    includeMemberCountInLogs: core.logging.shouldLogVerbose(),
-  });
-  registerMatrixAutoJoin({ client, cfg, runtime });
   const warnedEncryptedRooms = new Set<string>();
   const warnedCryptoMissingRooms = new Set<string>();
-
-  const { getRoomInfo, getMemberDisplayName } = createMatrixRoomInfoResolver(client);
-  const handleRoomMessage = createMatrixRoomMessageHandler({
-    client,
-    core,
-    cfg,
-    runtime,
-    logger,
-    logVerboseMessage,
-    allowFrom,
-    roomsConfig,
-    mentionRegexes,
-    groupPolicy,
-    replyToMode,
-    threadReplies,
-    dmEnabled,
-    dmPolicy,
-    textLimit,
-    mediaMaxBytes,
-    startupMs,
-    startupGraceMs,
-    directTracker,
-    getRoomInfo,
-    getMemberDisplayName,
-    accountId: opts.accountId,
-  });
-
-  registerMatrixMonitorEvents({
-    client,
-    auth,
-    logVerboseMessage,
-    warnedEncryptedRooms,
-    warnedCryptoMissingRooms,
-    logger,
-    formatNativeDependencyHint: core.system.formatNativeDependencyHint,
-    onRoomMessage: handleRoomMessage,
-  });
-
-  logVerboseMessage("matrix: starting client");
-  await resolveSharedMatrixClient({
-    cfg,
-    auth: authWithLimit,
-    accountId: opts.accountId,
-  });
-  logVerboseMessage("matrix: client started");
-
-  // @vector-im/matrix-bot-sdk client is already started via resolveSharedMatrixClient
-  logger.info(`matrix: logged in as ${auth.userId}`);
-
-  // If E2EE is enabled, trigger device verification
-  if (auth.encryption && client.crypto) {
-    try {
-      // Request verification from other sessions
-      const verificationRequest = await (
-        client.crypto as { requestOwnUserVerification?: () => Promise<unknown> }
-      ).requestOwnUserVerification?.();
-      if (verificationRequest) {
-        logger.info("matrix: device verification requested - please verify in another client");
-      }
-    } catch (err) {
-      logger.debug?.("Device verification request failed (may already be verified)", {
-        error: String(err),
-      });
-    }
-  }
-
-  await new Promise<void>((resolve) => {
-    const onAbort = () => {
-      try {
-        logVerboseMessage("matrix: stopping client");
-        stopSharedClientForAccount(auth, opts.accountId);
-      } finally {
-        setActiveMatrixClient(null, opts.accountId);
-        resolve();
-      }
-    };
-    if (opts.abortSignal?.aborted) {
-      onAbort();
+  let healthySyncSinceMs: number | undefined;
+  const onSyncState = (state: MatrixSyncState) => {
+    const at = Date.now();
+    if (isMatrixReadySyncState(state)) {
+      healthySyncSinceMs ??= at;
       return;
     }
-    opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
-  });
+    if (isMatrixDisconnectedSyncState(state)) {
+      healthySyncSinceMs = undefined;
+    }
+  };
+  const settleFatal = (error: Error) => {
+    if (fatalError) {
+      return;
+    }
+    fatalError = error;
+    rejectFatalWait?.(error);
+    resolveFatalWait = null;
+    rejectFatalWait = null;
+  };
+
+  const onSyncLifecycleState = (
+    state: MatrixSyncState,
+    _prevState: string | null,
+    error?: unknown,
+  ) => {
+    if (isMatrixTerminalSyncState(state) && !isStopping()) {
+      const fatalErrorLocal = formatSyncLifecycleError(state, error);
+      statusController.noteUnexpectedError(fatalErrorLocal);
+      settleFatal(fatalErrorLocal);
+      return;
+    }
+    // Fatal sync failures are sticky for telemetry; later SDK state churn during
+    // cleanup or reconnect should not overwrite the first recorded error.
+    if (fatalError) {
+      return;
+    }
+    // Operator-initiated shutdown can still emit transient sync states before
+    // the final STOPPED. Ignore that churn so intentional stops do not look
+    // like runtime failures.
+    if (isStopping() && !isMatrixTerminalSyncState(state)) {
+      return;
+    }
+    statusController.noteSyncState(state, error);
+  };
+
+  const onUnexpectedSyncError = (error: Error) => {
+    if (isStopping()) {
+      return;
+    }
+    statusController.noteUnexpectedError(error);
+    settleFatal(error);
+  };
+
+  const monitorRetirement = {
+    closeTaskAdmission: () => {
+      monitorSetupClosed = true;
+      disposeToolPolicyProjection();
+      monitorTaskRunner.close();
+    },
+    detachListeners: () => {
+      disposeAutoJoin();
+      disposeMonitorEvents();
+      disposeSyncIngress();
+      client?.off("sync.state", onSyncState);
+      resolveFatalWait?.();
+      resolveFatalWait = null;
+      rejectFatalWait = null;
+      client?.off("sync.state", onSyncLifecycleState);
+      client?.off("sync.unexpected_error", onUnexpectedSyncError);
+    },
+    waitForTasks: async () => {
+      await ingress?.stop();
+      await monitorTaskRunner.waitForIdle();
+    },
+    cleanup: () => threadBindingManager?.stop(),
+  };
+
+  try {
+    clientLease = await acquireSharedMatrixClient({
+      cfg,
+      auth: authWithLimit,
+      accountId: auth.accountId,
+      abortSignal: opts.abortSignal,
+      role: "monitor",
+    });
+    client = clientLease.client;
+    monitorLifecycleSignal = opts.abortSignal
+      ? AbortSignal.any([opts.abortSignal, clientLease.abortSignal])
+      : clientLease.abortSignal;
+    clientLease.registerMonitorRetirement(monitorRetirement);
+    if (!monitorSetupClosed && !monitorLifecycleSignal.aborted) {
+      disposeToolPolicyProjection = registerMatrixRoomToolPolicyProjection({
+        cfg: accountPolicyCfg,
+        accountId: effectiveAccountId,
+        source: accountConfig,
+        rooms: roomsConfig,
+      });
+    }
+    client.on("sync.state", onSyncLifecycleState);
+    client.on("sync.unexpected_error", onUnexpectedSyncError);
+    client.on("sync.state", onSyncState);
+    const { getRoomInfo, getMemberDisplayName, invalidateMemberDisplayName, invalidateRoomName } =
+      createMatrixRoomInfoResolver(client);
+    const isExplicitlyConfiguredRoom = async (roomId: string): Promise<boolean> => {
+      const roomInfoForConfig = needsRoomAliasesForConfig
+        ? await getRoomInfo(roomId, { includeAliases: true })
+        : undefined;
+      const aliases = roomInfoForConfig
+        ? [roomInfoForConfig.canonicalAlias ?? "", ...roomInfoForConfig.altAliases].filter(Boolean)
+        : [];
+      return (
+        resolveMatrixRoomConfig({
+          rooms: roomsConfig,
+          roomId,
+          aliases,
+        }).matchSource === "direct"
+      );
+    };
+    const canPromoteRecentInvite = async (roomId: string) =>
+      shouldPromoteRecentInviteRoom({
+        roomId,
+        roomInfo: await getRoomInfo(roomId, { includeAliases: true }),
+        rooms: roomsConfig,
+      });
+    const directTracker = createDirectRoomTracker(client, {
+      log: logVerboseMessage,
+      isExplicitlyConfiguredRoom,
+      canPromoteRecentInvite,
+      canPromoteUnmappedStrictRoom:
+        dmSessionScope === "per-room" ? canPromoteRecentInvite : undefined,
+      shouldKeepLocallyPromotedDirectRoom: async (roomId) => {
+        try {
+          const roomInfo = await getRoomInfo(roomId, { includeAliases: true });
+          if (!roomInfo.nameResolved || !roomInfo.aliasesResolved) {
+            return undefined;
+          }
+          return shouldPromoteRecentInviteRoom({
+            roomId,
+            roomInfo,
+            rooms: roomsConfig,
+          });
+        } catch (err) {
+          logVerboseMessage(
+            `matrix: local promotion revalidation failed room=${roomId} (${String(err)})`,
+          );
+          return undefined;
+        }
+      },
+    });
+    disposeAutoJoin = registerMatrixAutoJoin({
+      client,
+      accountConfig,
+      runtime,
+      runDetachedTask: monitorTaskRunner.runDetachedTask,
+    });
+    const handleRoomMessage = createMatrixRoomMessageHandler({
+      client,
+      core,
+      cfg,
+      accountId: effectiveAccountId,
+      accountConfig,
+      runtime,
+      logger,
+      logVerboseMessage,
+      allowFrom,
+      allowFromResolvedEntries,
+      groupAllowFrom,
+      groupAllowFromResolvedEntries,
+      roomsConfig,
+      accountAllowBots,
+      configuredBotUserIds,
+      groupPolicy,
+      replyToMode,
+      threadReplies,
+      dmThreadReplies,
+      dmSessionScope,
+      streaming,
+      previewToolProgressEnabled,
+      blockStreamingEnabled,
+      dmEnabled,
+      dmPolicy,
+      mediaMaxBytes,
+      historyLimit,
+      directTracker,
+      getRoomInfo,
+      getMemberDisplayName,
+      needsRoomAliasesForConfig,
+    });
+    const createdThreadBindingManager = await createMatrixThreadBindingManager({
+      cfg,
+      accountId: effectiveAccountId,
+      auth,
+      client,
+      env: process.env,
+      idleTimeoutMs: threadBindingIdleTimeoutMs,
+      maxAgeMs: threadBindingMaxAgeMs,
+      logVerboseMessage,
+    });
+    if (monitorSetupClosed) {
+      await createdThreadBindingManager.stop();
+      await cleanup("stop");
+      return;
+    }
+    threadBindingManager = createdThreadBindingManager;
+    logVerboseMessage(
+      `matrix: thread bindings ready account=${threadBindingManager.accountId} idleMs=${threadBindingIdleTimeoutMs} maxAgeMs=${threadBindingMaxAgeMs}`,
+    );
+
+    disposeMonitorEvents = registerMatrixMonitorEvents({
+      cfg,
+      client,
+      auth,
+      allowFrom,
+      dmEnabled,
+      dmPolicy,
+      readStoreAllowFrom: async () =>
+        await core.channel.pairing
+          .readAllowFromStore({
+            channel: "matrix",
+            env: process.env,
+            accountId: effectiveAccountId,
+          })
+          .catch(() => []),
+      directTracker,
+      groupPolicy,
+      roomsConfig,
+      needsRoomAliasesForConfig,
+      getRoomInfo,
+      invalidateMemberDisplayName,
+      invalidateRoomName,
+      logVerboseMessage,
+      warnedEncryptedRooms,
+      warnedCryptoMissingRooms,
+      logger,
+      getHealthySyncSinceMs: () => healthySyncSinceMs,
+      formatNativeDependencyHint: core.system.formatNativeDependencyHint,
+      runDetachedTask: monitorTaskRunner.runDetachedTask,
+    });
+
+    ingress = createMatrixIngressMonitor({
+      accountId: effectiveAccountId,
+      client,
+      startupMs,
+      shouldAwaitDecryption: handleRoomMessage.shouldAwaitDecryption,
+      dispatch: (roomId, event, lifecycle) =>
+        monitorTaskRunner.runTask(() => handleRoomMessage(roomId, event, lifecycle)),
+      onError: (error) => logger.warn("matrix ingress failed", { error: String(error) }),
+    });
+    disposeSyncIngress = await client.bindSyncIngress(ingress.admitSync);
+
+    // Register Matrix thread bindings before the client starts syncing so threaded
+    // commands during startup never observe Matrix as "unavailable".
+    logVerboseMessage("matrix: starting client");
+    await clientLease.start(monitorLifecycleSignal);
+    if (monitorSetupClosed) {
+      await cleanup("stop");
+      return;
+    }
+    ingress.start();
+    logVerboseMessage("matrix: client started");
+
+    logger.info(`matrix: logged in as ${auth.userId}`);
+    void monitorTaskRunner.runDetachedTask("deviceId backfill", async () => {
+      const taskSignal = getMatrixMonitorTaskSignal();
+      await backfillMatrixAuthDeviceIdAfterStartup({
+        auth,
+        env: process.env,
+        abortSignal:
+          taskSignal && monitorLifecycleSignal
+            ? AbortSignal.any([taskSignal, monitorLifecycleSignal])
+            : (taskSignal ?? monitorLifecycleSignal),
+      });
+    });
+
+    registerChannelRuntimeContext({
+      channelRuntime: opts.channelRuntime,
+      channelId: "matrix",
+      accountId: effectiveAccountId,
+      capability: CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY,
+      context: {
+        client,
+      },
+      abortSignal: monitorLifecycleSignal,
+    });
+
+    await runMatrixStartupMaintenance({
+      client,
+      auth,
+      accountId: effectiveAccountId,
+      effectiveAccountId,
+      accountConfig,
+      logger,
+      logVerboseMessage,
+      getRuntimeConfig: () => core.config.current() as CoreConfig,
+      replaceConfigFile: async (nextCfg) => {
+        await core.config.replaceConfigFile({
+          nextConfig: nextCfg,
+          afterWrite: { mode: "auto" },
+        });
+      },
+      loadWebMedia: async (url, maxBytes) => await core.media.loadWebMedia(url, maxBytes),
+      env: process.env,
+      abortSignal: monitorLifecycleSignal,
+    });
+    if (monitorSetupClosed) {
+      await cleanup("stop");
+      return;
+    }
+    statusController.markStartupComplete();
+
+    await Promise.race([
+      waitUntilAbort(monitorLifecycleSignal, async () => {
+        try {
+          logVerboseMessage("matrix: stopping client");
+          await cleanup();
+        } catch (err) {
+          logger.warn("matrix: failed during monitor shutdown cleanup", {
+            error: String(err),
+          });
+        }
+      }),
+      new Promise<void>((resolve, reject) => {
+        if (fatalError) {
+          reject(fatalError);
+        } else {
+          resolveFatalWait = resolve;
+          rejectFatalWait = reject;
+        }
+      }),
+    ]);
+    await cleanup();
+  } catch (err) {
+    if (monitorSetupClosed || (monitorLifecycleSignal?.aborted && isMatrixStartupAbortError(err))) {
+      await cleanup("stop");
+      return;
+    }
+    statusController.noteUnexpectedError(err);
+    await cleanup();
+    throw err;
+  }
 }

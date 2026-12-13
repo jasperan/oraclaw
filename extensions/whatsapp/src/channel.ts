@@ -1,473 +1,447 @@
+import { DEFAULT_ACCOUNT_ID } from "openclaw/plugin-sdk/account-id";
+import { buildDmGroupAccountAllowlistAdapter } from "openclaw/plugin-sdk/allowlist-config-edit";
+import { createActionGate, readStringParam } from "openclaw/plugin-sdk/channel-actions";
+import type {
+  ChannelAccountSnapshot,
+  ChannelMessageActionName,
+} from "openclaw/plugin-sdk/channel-contract";
 import {
-  buildAccountScopedDmSecurityPolicy,
-  collectAllowlistProviderGroupPolicyWarnings,
-  collectOpenGroupPolicyRouteAllowlistWarnings,
-} from "openclaw/plugin-sdk/compat";
-import {
-  applyAccountNameToChannelSection,
-  buildChannelConfigSchema,
-  collectWhatsAppStatusIssues,
-  createActionGate,
-  DEFAULT_ACCOUNT_ID,
-  getChatChannelMeta,
-  listWhatsAppAccountIds,
-  listWhatsAppDirectoryGroupsFromConfig,
-  listWhatsAppDirectoryPeersFromConfig,
-  looksLikeWhatsAppTargetId,
-  migrateBaseNameToDefaultAccount,
-  normalizeAccountId,
-  normalizeE164,
-  formatWhatsAppConfigAllowFromEntries,
-  normalizeWhatsAppMessagingTarget,
-  readStringParam,
-  resolveDefaultWhatsAppAccountId,
-  resolveWhatsAppOutboundTarget,
-  resolveWhatsAppAccount,
-  resolveWhatsAppConfigAllowFrom,
-  resolveWhatsAppConfigDefaultTo,
-  resolveWhatsAppGroupRequireMention,
-  resolveWhatsAppGroupIntroHint,
-  resolveWhatsAppGroupToolPolicy,
-  resolveWhatsAppHeartbeatRecipients,
-  resolveWhatsAppMentionStripPatterns,
-  whatsappOnboardingAdapter,
-  WhatsAppConfigSchema,
-  type ChannelMessageActionName,
+  buildChannelOutboundSessionRoute,
+  createChatChannelPlugin,
   type ChannelPlugin,
+} from "openclaw/plugin-sdk/channel-core";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+import {
+  createComputedAccountStatusAdapter,
+  createDefaultChannelRuntimeState,
+} from "openclaw/plugin-sdk/status-helpers";
+import { escapeRegExp } from "openclaw/plugin-sdk/text-utility-runtime";
+import {
+  listWhatsAppAccountIds,
+  resolveWhatsAppAccount,
   type ResolvedWhatsAppAccount,
-} from "openclaw/plugin-sdk/whatsapp";
+} from "./accounts.js";
+import { whatsappApprovalCapability } from "./approval-native.js";
+import { readWebAuthExistsForDecision, WHATSAPP_AUTH_UNSTABLE_CODE } from "./auth-store.js";
+import type { WebChannelStatus } from "./auto-reply/types.js";
+import { whatsappChannelOutbound, whatsappMessageAdapter } from "./channel-outbound.js";
+import { loadWhatsAppChannelRuntime } from "./channel-runtime-loader.js";
+import { whatsappCommandPolicy } from "./command-policy.js";
+import { resolveWhatsAppGroupSessionKey } from "./group-session-key.js";
+import {
+  isWhatsAppGroupJid,
+  isWhatsAppNewsletterJid,
+  looksLikeWhatsAppTargetId,
+  normalizeWhatsAppAllowFromEntry,
+  normalizeWhatsAppAllowFromEntries,
+  normalizeWhatsAppMessagingTarget,
+  normalizeWhatsAppTarget,
+} from "./normalize-target.js";
+import { resolveWhatsAppReactionLevel } from "./reaction-level.js";
 import { getWhatsAppRuntime } from "./runtime.js";
+import { sendTypingWhatsApp } from "./send.js";
+import { createWhatsAppPluginBase } from "./shared.js";
+import { collectWhatsAppStatusIssues } from "./status-issues.js";
 
-const meta = getChatChannelMeta("whatsapp");
+const loadWhatsAppDirectoryConfig = createLazyRuntimeModule(() => import("./directory-config.js"));
+const loadWhatsAppChannelReactAction = createLazyRuntimeModule(
+  () => import("./channel-react-action.js"),
+);
 
-export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> = {
-  id: "whatsapp",
-  meta: {
-    ...meta,
-    showConfigured: false,
-    quickstartAllowFrom: true,
-    forceAccountBinding: true,
-    preferSessionLookupForAnnounceTarget: true,
-  },
-  onboarding: whatsappOnboardingAdapter,
-  agentTools: () => [getWhatsAppRuntime().channel.whatsapp.createLoginTool()],
-  pairing: {
-    idLabel: "whatsappSenderId",
-  },
-  capabilities: {
-    chatTypes: ["direct", "group"],
-    polls: true,
-    reactions: true,
-    media: true,
-  },
-  reload: { configPrefixes: ["web"], noopPrefixes: ["channels.whatsapp"] },
-  gatewayMethods: ["web.login.start", "web.login.wait"],
-  configSchema: buildChannelConfigSchema(WhatsAppConfigSchema),
-  config: {
-    listAccountIds: (cfg) => listWhatsAppAccountIds(cfg),
-    resolveAccount: (cfg, accountId) => resolveWhatsAppAccount({ cfg, accountId }),
-    defaultAccountId: (cfg) => resolveDefaultWhatsAppAccountId(cfg),
-    setAccountEnabled: ({ cfg, accountId, enabled }) => {
-      const accountKey = accountId || DEFAULT_ACCOUNT_ID;
-      const accounts = { ...cfg.channels?.whatsapp?.accounts };
-      const existing = accounts[accountKey] ?? {};
-      return {
-        ...cfg,
-        channels: {
-          ...cfg.channels,
-          whatsapp: {
-            ...cfg.channels?.whatsapp,
-            accounts: {
-              ...accounts,
-              [accountKey]: {
-                ...existing,
-                enabled,
+function resolveEnabledWhatsAppAgentReactions(cfg: OpenClawConfig, accountId?: string) {
+  if (!cfg.channels?.whatsapp) {
+    return undefined;
+  }
+  const gate = createActionGate(cfg.channels.whatsapp.actions);
+  if (!gate("reactions")) {
+    return undefined;
+  }
+  const resolved = resolveWhatsAppReactionLevel({ cfg, accountId });
+  return resolved.agentReactionsEnabled ? resolved : undefined;
+}
+
+function resolveWhatsAppChatJidDeliveryTarget({ args }: { args: Record<string, unknown> }) {
+  // Use the same spelling and precedence rules as both action handlers.
+  const chatJid = readStringParam(args, "chatJid");
+  return chatJid ? normalizeWhatsAppMessagingTarget(chatJid) : undefined;
+}
+
+function projectWhatsAppRuntimeStatus(runtime?: ChannelAccountSnapshot) {
+  return {
+    connected: runtime?.connected ?? false,
+    reconnectAttempts: runtime?.reconnectAttempts,
+    lastConnectedAt: runtime?.lastConnectedAt ?? null,
+    lastDisconnect: runtime?.lastDisconnect ?? null,
+    lastInboundAt: runtime?.lastInboundAt ?? runtime?.lastMessageAt ?? null,
+    lastDirectDispatchAt: runtime?.lastDirectDispatchAt ?? null,
+    lastMessageAt: runtime?.lastMessageAt ?? null,
+    lastEventAt: runtime?.lastEventAt ?? null,
+    busy: runtime?.busy ?? false,
+    lastRunActivityAt: runtime?.lastRunActivityAt ?? null,
+    healthState: runtime?.healthState,
+    ...(runtime?.terminalDisconnect ? { terminalDisconnect: runtime.terminalDisconnect } : {}),
+  };
+}
+
+export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> =
+  createChatChannelPlugin<ResolvedWhatsAppAccount>({
+    pairing: {
+      idLabel: "whatsappSenderId",
+      normalizeAllowEntry: (entry) => normalizeWhatsAppAllowFromEntry(entry) ?? "",
+    },
+    outbound: whatsappChannelOutbound,
+    threading: {
+      scopedAccountReplyToMode: {
+        resolveAccount: (cfg, accountId) => resolveWhatsAppAccount({ cfg, accountId }),
+        resolveReplyToMode: (account) => account.replyToMode,
+      },
+    },
+    base: {
+      ...createWhatsAppPluginBase(),
+      allowlist: buildDmGroupAccountAllowlistAdapter({
+        channelId: "whatsapp",
+        resolveAccount: resolveWhatsAppAccount,
+        normalize: ({ values }) => normalizeWhatsAppAllowFromEntries(values),
+        resolveDmAllowFrom: (account) => account.allowFrom,
+        resolveGroupAllowFrom: (account) => account.groupAllowFrom,
+        resolveDmPolicy: (account) => account.dmPolicy,
+        resolveGroupPolicy: (account) => account.groupPolicy,
+      }),
+      mentions: {
+        stripRegexes: ({ ctx }) => {
+          const selfE164 = (ctx.To ?? "").replace(/^whatsapp:/i, "");
+          if (!selfE164) {
+            return [];
+          }
+          const escaped = escapeRegExp(selfE164);
+          return [new RegExp(escaped, "g"), new RegExp(`@${escaped}`, "g")];
+        },
+      },
+      commands: whatsappCommandPolicy,
+      bindings: {
+        compileConfiguredBinding: ({ conversationId }) => {
+          const normalized = normalizeWhatsAppTarget(conversationId);
+          return normalized ? { conversationId: normalized } : null;
+        },
+        matchInboundConversation: ({ compiledBinding, conversationId }) => {
+          const normalizedConversationId = normalizeWhatsAppTarget(conversationId);
+          if (normalizedConversationId === compiledBinding.conversationId) {
+            return { conversationId: compiledBinding.conversationId, matchPriority: 2 };
+          }
+          return null;
+        },
+      },
+      agentPrompt: {
+        reactionGuidance: ({ cfg, accountId }) => {
+          const level = resolveEnabledWhatsAppAgentReactions(
+            cfg,
+            accountId ?? undefined,
+          )?.agentReactionGuidance;
+          return level ? { level, channelLabel: "WhatsApp" } : undefined;
+        },
+      },
+      messaging: {
+        targetPrefixes: ["whatsapp"],
+        normalizeTarget: normalizeWhatsAppMessagingTarget,
+        resolveOutboundSessionRoute: (params) => {
+          const normalized = normalizeWhatsAppTarget(params.target);
+          if (!normalized) {
+            return null;
+          }
+          const isGroup = normalized.endsWith("@g.us");
+          const isNewsletter = normalized.endsWith("@newsletter");
+          const chatType = isGroup ? "group" : isNewsletter ? "channel" : "direct";
+          const route = buildChannelOutboundSessionRoute({
+            cfg: params.cfg,
+            agentId: params.agentId,
+            channel: "whatsapp",
+            accountId: params.accountId,
+            recipientSessionExact: true,
+            peer: {
+              kind: chatType,
+              id: normalized,
+            },
+            chatType,
+            from: normalized,
+            to: normalized,
+          });
+          return isGroup
+            ? {
+                ...route,
+                sessionKey: resolveWhatsAppGroupSessionKey({
+                  sessionKey: route.sessionKey,
+                  accountId: params.accountId,
+                }),
+              }
+            : route;
+        },
+        inferTargetChatType: ({ to }) => {
+          const normalized = normalizeWhatsAppTarget(to);
+          return !normalized
+            ? undefined
+            : isWhatsAppGroupJid(normalized)
+              ? "group"
+              : isWhatsAppNewsletterJid(normalized)
+                ? "channel"
+                : "direct";
+        },
+        targetResolver: {
+          looksLikeId: looksLikeWhatsAppTargetId,
+          hint: "<E.164|group JID|newsletter JID>",
+        },
+      },
+      message: whatsappMessageAdapter,
+      directory: {
+        self: async ({ cfg, accountId }) => {
+          const account = resolveWhatsAppAccount({ cfg, accountId });
+          const { e164, jid } = (await loadWhatsAppChannelRuntime()).readWebSelfId(account.authDir);
+          const id = e164 ?? jid;
+          if (!id) {
+            return null;
+          }
+          return {
+            kind: "user",
+            id,
+            name: account.name,
+            raw: { e164, jid },
+          };
+        },
+        listPeers: async (params) =>
+          (await loadWhatsAppDirectoryConfig()).listWhatsAppDirectoryPeersFromConfig(params),
+        listGroups: async (params) =>
+          (await loadWhatsAppDirectoryConfig()).listWhatsAppDirectoryGroupsFromConfig(params),
+        listGroupsLive: async (params) =>
+          (await loadWhatsAppDirectoryConfig()).listWhatsAppDirectoryGroupsLive(params),
+      },
+      actions: {
+        messageActionTargetAliases: {
+          react: {
+            aliases: ["chatJid", "messageId"],
+            deliveryTargetAliases: ["chatJid"],
+            resolveDeliveryTarget: resolveWhatsAppChatJidDeliveryTarget,
+          },
+          "upload-file": {
+            aliases: ["chatJid"],
+            deliveryTargetAliases: ["chatJid"],
+            resolveDeliveryTarget: resolveWhatsAppChatJidDeliveryTarget,
+          },
+        },
+        describeMessageTool: ({ cfg, accountId }) => {
+          if (!cfg.channels?.whatsapp) {
+            return null;
+          }
+          const gate = createActionGate(cfg.channels.whatsapp.actions);
+          const actions: ChannelMessageActionName[] = [];
+          const canReact =
+            accountId != null
+              ? Boolean(resolveEnabledWhatsAppAgentReactions(cfg, accountId))
+              : listWhatsAppAccountIds(cfg).some((listedAccountId) => {
+                  const account = resolveWhatsAppAccount({ cfg, accountId: listedAccountId });
+                  return (
+                    account.enabled &&
+                    Boolean(resolveEnabledWhatsAppAgentReactions(cfg, listedAccountId))
+                  );
+                });
+          if (canReact) {
+            actions.push("react");
+          }
+          if (gate("polls")) {
+            actions.push("poll");
+          }
+          actions.push("upload-file");
+          return {
+            actions,
+            // All-configured keeps the flag for WhatsApp sends from bound or scheduled turns.
+            schema: {
+              actions: ["send", "upload-file"],
+              visibility: "all-configured",
+              properties: { gifPlayback: { type: "boolean" } },
+            },
+          };
+        },
+        supportsAction: ({ action }) => action === "react" || action === "upload-file",
+        resolveExecutionMode: ({ action }) =>
+          action === "react" || action === "upload-file" ? "gateway" : "local",
+        handleAction: async (params) =>
+          await (await loadWhatsAppChannelReactAction()).handleWhatsAppMessageAction(params),
+      },
+      approvalCapability: whatsappApprovalCapability,
+      auth: {
+        login: async ({ cfg, accountId, runtime, verbose }) => {
+          const resolvedAccountId =
+            accountId?.trim() ||
+            whatsappPlugin.config.defaultAccountId?.(cfg) ||
+            DEFAULT_ACCOUNT_ID;
+          await (
+            await loadWhatsAppChannelRuntime()
+          ).loginWeb(Boolean(verbose), undefined, runtime, resolvedAccountId);
+        },
+      },
+      heartbeat: {
+        checkReady: async ({ cfg, accountId, deps }) => {
+          if (cfg.channels?.whatsapp?.enabled === false) {
+            return { ok: false as const, reason: "whatsapp-disabled" as const };
+          }
+          const account = resolveWhatsAppAccount({ cfg, accountId: accountId ?? undefined });
+          const authState = await readWebAuthExistsForDecision(account.authDir);
+          if (authState.outcome === "unstable") {
+            return { ok: false as const, reason: WHATSAPP_AUTH_UNSTABLE_CODE };
+          }
+          if (!authState.exists) {
+            return { ok: false as const, reason: "whatsapp-not-linked" as const };
+          }
+          const listenerActive = deps?.hasActiveWebListener
+            ? deps.hasActiveWebListener(account.accountId)
+            : Boolean((await loadWhatsAppChannelRuntime()).getActiveWebListener(account.accountId));
+          if (!listenerActive) {
+            return { ok: false as const, reason: "whatsapp-not-running" as const };
+          }
+          return { ok: true as const, reason: "ok" as const };
+        },
+        sendTyping: async ({ cfg, to, accountId }) => {
+          await sendTypingWhatsApp(to, {
+            cfg,
+            ...(accountId ? { accountId } : {}),
+          });
+        },
+      },
+      status: createComputedAccountStatusAdapter<ResolvedWhatsAppAccount>({
+        defaultRuntime: createDefaultChannelRuntimeState(DEFAULT_ACCOUNT_ID, {
+          connected: false,
+          reconnectAttempts: 0,
+          lastConnectedAt: null,
+          lastDisconnect: null,
+          lastInboundAt: null,
+          lastMessageAt: null,
+          lastEventAt: null,
+          busy: false,
+          lastRunActivityAt: null,
+          healthState: "stopped",
+          lifecycle: "stopped" as const,
+        }),
+        collectStatusIssues: collectWhatsAppStatusIssues,
+        buildChannelSummary: async ({ account, snapshot }) => {
+          const channelRuntime = await loadWhatsAppChannelRuntime();
+          const authDir = account.authDir;
+          const auth = authDir
+            ? await channelRuntime.readWebAuthSnapshot(authDir)
+            : {
+                state: "not-linked" as const,
+                authAgeMs: null,
+                selfId: { e164: null, jid: null, lid: null },
+              };
+          const linked =
+            snapshot.healthState === "logged-out"
+              ? false
+              : typeof snapshot.linked === "boolean"
+                ? snapshot.linked
+                : auth.state === "unstable"
+                  ? undefined
+                  : auth.state === "linked";
+          const statusState =
+            auth.state === "unstable"
+              ? auth.state
+              : linked === true
+                ? "linked"
+                : linked === false
+                  ? "not-linked"
+                  : undefined;
+          return {
+            configured: Boolean(account.authDir),
+            ...(statusState ? { statusState } : {}),
+            ...(typeof linked === "boolean" ? { linked } : {}),
+            authAgeMs: linked ? auth.authAgeMs : null,
+            self: linked ? auth.selfId : { e164: null, jid: null, lid: null },
+            running: snapshot.running ?? false,
+            ...projectWhatsAppRuntimeStatus(snapshot),
+            lastError: snapshot.lastError ?? null,
+            lifecycle: snapshot.lifecycle ?? undefined,
+          };
+        },
+        resolveAccountSnapshot: ({ account, runtime }) => {
+          const locallyRevoked = runtime?.healthState === "logged-out";
+          return {
+            accountId: account.accountId,
+            name: account.name,
+            enabled: account.enabled,
+            configured: Boolean(account.authDir),
+            extra: {
+              ...(locallyRevoked ? { statusState: "not-linked", linked: false } : {}),
+              ...projectWhatsAppRuntimeStatus(runtime),
+              dmPolicy: account.dmPolicy,
+              allowFrom: account.allowFrom,
+            },
+          };
+        },
+        logSelfId: ({ account, runtime, includeChannelPrefix }) => {
+          void loadWhatsAppChannelRuntime().then((runtimeExports) =>
+            runtimeExports.logWebSelfId(account.authDir, runtime, includeChannelPrefix),
+          );
+        },
+      }),
+      gateway: {
+        startAccount: async (ctx) => {
+          const account = ctx.account;
+          const channelRuntime = await loadWhatsAppChannelRuntime();
+          const auth = await channelRuntime.readWebAuthSnapshot(account.authDir);
+          ctx.abortSignal.throwIfAborted();
+          const { e164, jid } = auth.selfId;
+          // A fresh QR link on the owner's own phone admits that number. The write is not awaited:
+          // this start must not wait on a config reload, and the allowlist reloads in place.
+          void channelRuntime
+            .recordQrLinkedOwner({ cfg: ctx.cfg, accountId: account.accountId, e164 })
+            .catch((err: unknown) =>
+              ctx.log?.warn(
+                `[${account.accountId}] could not add the linked number to allowFrom: ${String(err)}`,
+              ),
+            );
+          const identity = e164 ? e164 : jid ? `jid ${jid}` : "unknown";
+          ctx.log?.info(`[${account.accountId}] starting provider (${identity})`);
+          return channelRuntime.monitorWebChannel(
+            getWhatsAppRuntime().logging.shouldLogVerbose(),
+            undefined,
+            true,
+            undefined,
+            ctx.runtime,
+            ctx.abortSignal,
+            {
+              statusSink: (next: WebChannelStatus) => {
+                const hasIdentity = next.running && next.healthState !== "logged-out";
+                const snapshot = {
+                  accountId: ctx.accountId,
+                  ...next,
+                  self: hasIdentity ? auth.selfId : null,
+                  authAgeMs: hasIdentity
+                    ? next.authAgeMs === undefined
+                      ? auth.authAgeMs
+                      : next.authAgeMs
+                    : null,
+                  ...(next.healthState === "logged-out" ? { linked: false } : {}),
+                };
+                ctx.setStatus(snapshot);
               },
+              accountId: account.accountId,
+              channelRuntime: ctx.channelRuntime,
             },
-          },
+          );
         },
-      };
-    },
-    deleteAccount: ({ cfg, accountId }) => {
-      const accountKey = accountId || DEFAULT_ACCOUNT_ID;
-      const accounts = { ...cfg.channels?.whatsapp?.accounts };
-      delete accounts[accountKey];
-      return {
-        ...cfg,
-        channels: {
-          ...cfg.channels,
-          whatsapp: {
-            ...cfg.channels?.whatsapp,
-            accounts: Object.keys(accounts).length ? accounts : undefined,
-          },
+        loginWithQrStart: async (params) =>
+          await (await loadWhatsAppChannelRuntime()).startWebLoginWithQr(params),
+        loginWithQrWait: async ({ accountId, timeoutMs, currentQrDataUrl }) =>
+          await (
+            await loadWhatsAppChannelRuntime()
+          ).waitForWebLogin({ accountId, timeoutMs, currentQrDataUrl }),
+        logoutAccount: async ({ account, runtime }) => {
+          const cleared = await (
+            await loadWhatsAppChannelRuntime()
+          ).logoutWeb({
+            authDir: account.authDir,
+            isLegacyAuthDir: account.isLegacyAuthDir,
+            runtime,
+          });
+          return { cleared, loggedOut: cleared };
         },
-      };
+      },
     },
-    isEnabled: (account, cfg) => account.enabled && cfg.web?.enabled !== false,
-    disabledReason: () => "disabled",
-    isConfigured: async (account) =>
-      await getWhatsAppRuntime().channel.whatsapp.webAuthExists(account.authDir),
-    unconfiguredReason: () => "not linked",
-    describeAccount: (account) => ({
-      accountId: account.accountId,
-      name: account.name,
-      enabled: account.enabled,
-      configured: Boolean(account.authDir),
-      linked: Boolean(account.authDir),
-      dmPolicy: account.dmPolicy,
-      allowFrom: account.allowFrom,
-    }),
-    resolveAllowFrom: ({ cfg, accountId }) => resolveWhatsAppConfigAllowFrom({ cfg, accountId }),
-    formatAllowFrom: ({ allowFrom }) => formatWhatsAppConfigAllowFromEntries(allowFrom),
-    resolveDefaultTo: ({ cfg, accountId }) => resolveWhatsAppConfigDefaultTo({ cfg, accountId }),
-  },
-  security: {
-    resolveDmPolicy: ({ cfg, accountId, account }) => {
-      return buildAccountScopedDmSecurityPolicy({
-        cfg,
-        channelKey: "whatsapp",
-        accountId,
-        fallbackAccountId: account.accountId ?? DEFAULT_ACCOUNT_ID,
-        policy: account.dmPolicy,
-        allowFrom: account.allowFrom ?? [],
-        policyPathSuffix: "dmPolicy",
-        normalizeEntry: (raw) => normalizeE164(raw),
-      });
-    },
-    collectWarnings: ({ account, cfg }) => {
-      const groupAllowlistConfigured =
-        Boolean(account.groups) && Object.keys(account.groups ?? {}).length > 0;
-      return collectAllowlistProviderGroupPolicyWarnings({
-        cfg,
-        providerConfigPresent: cfg.channels?.whatsapp !== undefined,
-        configuredGroupPolicy: account.groupPolicy,
-        collect: (groupPolicy) =>
-          collectOpenGroupPolicyRouteAllowlistWarnings({
-            groupPolicy,
-            routeAllowlistConfigured: groupAllowlistConfigured,
-            restrictSenders: {
-              surface: "WhatsApp groups",
-              openScope: "any member in allowed groups",
-              groupPolicyPath: "channels.whatsapp.groupPolicy",
-              groupAllowFromPath: "channels.whatsapp.groupAllowFrom",
-            },
-            noRouteAllowlist: {
-              surface: "WhatsApp groups",
-              routeAllowlistPath: "channels.whatsapp.groups",
-              routeScope: "group",
-              groupPolicyPath: "channels.whatsapp.groupPolicy",
-              groupAllowFromPath: "channels.whatsapp.groupAllowFrom",
-            },
-          }),
-      });
-    },
-  },
-  setup: {
-    resolveAccountId: ({ accountId }) => normalizeAccountId(accountId),
-    applyAccountName: ({ cfg, accountId, name }) =>
-      applyAccountNameToChannelSection({
-        cfg,
-        channelKey: "whatsapp",
-        accountId,
-        name,
-        alwaysUseAccounts: true,
-      }),
-    applyAccountConfig: ({ cfg, accountId, input }) => {
-      const namedConfig = applyAccountNameToChannelSection({
-        cfg,
-        channelKey: "whatsapp",
-        accountId,
-        name: input.name,
-        alwaysUseAccounts: true,
-      });
-      const next = migrateBaseNameToDefaultAccount({
-        cfg: namedConfig,
-        channelKey: "whatsapp",
-        alwaysUseAccounts: true,
-      });
-      const entry = {
-        ...next.channels?.whatsapp?.accounts?.[accountId],
-        ...(input.authDir ? { authDir: input.authDir } : {}),
-        enabled: true,
-      };
-      return {
-        ...next,
-        channels: {
-          ...next.channels,
-          whatsapp: {
-            ...next.channels?.whatsapp,
-            accounts: {
-              ...next.channels?.whatsapp?.accounts,
-              [accountId]: entry,
-            },
-          },
-        },
-      };
-    },
-  },
-  groups: {
-    resolveRequireMention: resolveWhatsAppGroupRequireMention,
-    resolveToolPolicy: resolveWhatsAppGroupToolPolicy,
-    resolveGroupIntroHint: resolveWhatsAppGroupIntroHint,
-  },
-  mentions: {
-    stripPatterns: ({ ctx }) => resolveWhatsAppMentionStripPatterns(ctx),
-  },
-  commands: {
-    enforceOwnerForCommands: true,
-    skipWhenConfigEmpty: true,
-  },
-  messaging: {
-    normalizeTarget: normalizeWhatsAppMessagingTarget,
-    targetResolver: {
-      looksLikeId: looksLikeWhatsAppTargetId,
-      hint: "<E.164|group JID>",
-    },
-  },
-  directory: {
-    self: async ({ cfg, accountId }) => {
-      const account = resolveWhatsAppAccount({ cfg, accountId });
-      const { e164, jid } = getWhatsAppRuntime().channel.whatsapp.readWebSelfId(account.authDir);
-      const id = e164 ?? jid;
-      if (!id) {
-        return null;
-      }
-      return {
-        kind: "user",
-        id,
-        name: account.name,
-        raw: { e164, jid },
-      };
-    },
-    listPeers: async (params) => listWhatsAppDirectoryPeersFromConfig(params),
-    listGroups: async (params) => listWhatsAppDirectoryGroupsFromConfig(params),
-  },
-  actions: {
-    listActions: ({ cfg }) => {
-      if (!cfg.channels?.whatsapp) {
-        return [];
-      }
-      const gate = createActionGate(cfg.channels.whatsapp.actions);
-      const actions = new Set<ChannelMessageActionName>();
-      if (gate("reactions")) {
-        actions.add("react");
-      }
-      if (gate("polls")) {
-        actions.add("poll");
-      }
-      return Array.from(actions);
-    },
-    supportsAction: ({ action }) => action === "react",
-    handleAction: async ({ action, params, cfg, accountId }) => {
-      if (action !== "react") {
-        throw new Error(`Action ${action} is not supported for provider ${meta.id}.`);
-      }
-      const messageId = readStringParam(params, "messageId", {
-        required: true,
-      });
-      const emoji = readStringParam(params, "emoji", { allowEmpty: true });
-      const remove = typeof params.remove === "boolean" ? params.remove : undefined;
-      return await getWhatsAppRuntime().channel.whatsapp.handleWhatsAppAction(
-        {
-          action: "react",
-          chatJid:
-            readStringParam(params, "chatJid") ?? readStringParam(params, "to", { required: true }),
-          messageId,
-          emoji,
-          remove,
-          participant: readStringParam(params, "participant"),
-          accountId: accountId ?? undefined,
-          fromMe: typeof params.fromMe === "boolean" ? params.fromMe : undefined,
-        },
-        cfg,
-      );
-    },
-  },
-  outbound: {
-    deliveryMode: "gateway",
-    chunker: (text, limit) => getWhatsAppRuntime().channel.text.chunkText(text, limit),
-    chunkerMode: "text",
-    textChunkLimit: 4000,
-    pollMaxOptions: 12,
-    resolveTarget: ({ to, allowFrom, mode }) =>
-      resolveWhatsAppOutboundTarget({ to, allowFrom, mode }),
-    sendText: async ({ cfg, to, text, accountId, deps, gifPlayback }) => {
-      const send = deps?.sendWhatsApp ?? getWhatsAppRuntime().channel.whatsapp.sendMessageWhatsApp;
-      const result = await send(to, text, {
-        verbose: false,
-        cfg,
-        accountId: accountId ?? undefined,
-        gifPlayback,
-      });
-      return { channel: "whatsapp", ...result };
-    },
-    sendMedia: async ({
-      cfg,
-      to,
-      text,
-      mediaUrl,
-      mediaLocalRoots,
-      accountId,
-      deps,
-      gifPlayback,
-    }) => {
-      const send = deps?.sendWhatsApp ?? getWhatsAppRuntime().channel.whatsapp.sendMessageWhatsApp;
-      const result = await send(to, text, {
-        verbose: false,
-        cfg,
-        mediaUrl,
-        mediaLocalRoots,
-        accountId: accountId ?? undefined,
-        gifPlayback,
-      });
-      return { channel: "whatsapp", ...result };
-    },
-    sendPoll: async ({ cfg, to, poll, accountId }) =>
-      await getWhatsAppRuntime().channel.whatsapp.sendPollWhatsApp(to, poll, {
-        verbose: getWhatsAppRuntime().logging.shouldLogVerbose(),
-        accountId: accountId ?? undefined,
-        cfg,
-      }),
-  },
-  auth: {
-    login: async ({ cfg, accountId, runtime, verbose }) => {
-      const resolvedAccountId = accountId?.trim() || resolveDefaultWhatsAppAccountId(cfg);
-      await getWhatsAppRuntime().channel.whatsapp.loginWeb(
-        Boolean(verbose),
-        undefined,
-        runtime,
-        resolvedAccountId,
-      );
-    },
-  },
-  heartbeat: {
-    checkReady: async ({ cfg, accountId, deps }) => {
-      if (cfg.web?.enabled === false) {
-        return { ok: false, reason: "whatsapp-disabled" };
-      }
-      const account = resolveWhatsAppAccount({ cfg, accountId });
-      const authExists = await (
-        deps?.webAuthExists ?? getWhatsAppRuntime().channel.whatsapp.webAuthExists
-      )(account.authDir);
-      if (!authExists) {
-        return { ok: false, reason: "whatsapp-not-linked" };
-      }
-      const listenerActive = deps?.hasActiveWebListener
-        ? deps.hasActiveWebListener()
-        : Boolean(getWhatsAppRuntime().channel.whatsapp.getActiveWebListener());
-      if (!listenerActive) {
-        return { ok: false, reason: "whatsapp-not-running" };
-      }
-      return { ok: true, reason: "ok" };
-    },
-    resolveRecipients: ({ cfg, opts }) => resolveWhatsAppHeartbeatRecipients(cfg, opts),
-  },
-  status: {
-    defaultRuntime: {
-      accountId: DEFAULT_ACCOUNT_ID,
-      running: false,
-      connected: false,
-      reconnectAttempts: 0,
-      lastConnectedAt: null,
-      lastDisconnect: null,
-      lastMessageAt: null,
-      lastEventAt: null,
-      lastError: null,
-    },
-    collectStatusIssues: collectWhatsAppStatusIssues,
-    buildChannelSummary: async ({ account, snapshot }) => {
-      const authDir = account.authDir;
-      const linked =
-        typeof snapshot.linked === "boolean"
-          ? snapshot.linked
-          : authDir
-            ? await getWhatsAppRuntime().channel.whatsapp.webAuthExists(authDir)
-            : false;
-      const authAgeMs =
-        linked && authDir ? getWhatsAppRuntime().channel.whatsapp.getWebAuthAgeMs(authDir) : null;
-      const self =
-        linked && authDir
-          ? getWhatsAppRuntime().channel.whatsapp.readWebSelfId(authDir)
-          : { e164: null, jid: null };
-      return {
-        configured: linked,
-        linked,
-        authAgeMs,
-        self,
-        running: snapshot.running ?? false,
-        connected: snapshot.connected ?? false,
-        lastConnectedAt: snapshot.lastConnectedAt ?? null,
-        lastDisconnect: snapshot.lastDisconnect ?? null,
-        reconnectAttempts: snapshot.reconnectAttempts,
-        lastMessageAt: snapshot.lastMessageAt ?? null,
-        lastEventAt: snapshot.lastEventAt ?? null,
-        lastError: snapshot.lastError ?? null,
-      };
-    },
-    buildAccountSnapshot: async ({ account, runtime }) => {
-      const linked = await getWhatsAppRuntime().channel.whatsapp.webAuthExists(account.authDir);
-      return {
-        accountId: account.accountId,
-        name: account.name,
-        enabled: account.enabled,
-        configured: true,
-        linked,
-        running: runtime?.running ?? false,
-        connected: runtime?.connected ?? false,
-        reconnectAttempts: runtime?.reconnectAttempts,
-        lastConnectedAt: runtime?.lastConnectedAt ?? null,
-        lastDisconnect: runtime?.lastDisconnect ?? null,
-        lastMessageAt: runtime?.lastMessageAt ?? null,
-        lastEventAt: runtime?.lastEventAt ?? null,
-        lastError: runtime?.lastError ?? null,
-        dmPolicy: account.dmPolicy,
-        allowFrom: account.allowFrom,
-      };
-    },
-    resolveAccountState: ({ configured }) => (configured ? "linked" : "not linked"),
-    logSelfId: ({ account, runtime, includeChannelPrefix }) => {
-      getWhatsAppRuntime().channel.whatsapp.logWebSelfId(
-        account.authDir,
-        runtime,
-        includeChannelPrefix,
-      );
-    },
-  },
-  gateway: {
-    startAccount: async (ctx) => {
-      const account = ctx.account;
-      const { e164, jid } = getWhatsAppRuntime().channel.whatsapp.readWebSelfId(account.authDir);
-      const identity = e164 ? e164 : jid ? `jid ${jid}` : "unknown";
-      ctx.log?.info(`[${account.accountId}] starting provider (${identity})`);
-      return getWhatsAppRuntime().channel.whatsapp.monitorWebChannel(
-        getWhatsAppRuntime().logging.shouldLogVerbose(),
-        undefined,
-        true,
-        undefined,
-        ctx.runtime,
-        ctx.abortSignal,
-        {
-          statusSink: (next) => ctx.setStatus({ accountId: ctx.accountId, ...next }),
-          accountId: account.accountId,
-        },
-      );
-    },
-    loginWithQrStart: async ({ accountId, force, timeoutMs, verbose }) =>
-      await getWhatsAppRuntime().channel.whatsapp.startWebLoginWithQr({
-        accountId,
-        force,
-        timeoutMs,
-        verbose,
-      }),
-    loginWithQrWait: async ({ accountId, timeoutMs }) =>
-      await getWhatsAppRuntime().channel.whatsapp.waitForWebLogin({ accountId, timeoutMs }),
-    logoutAccount: async ({ account, runtime }) => {
-      const cleared = await getWhatsAppRuntime().channel.whatsapp.logoutWeb({
-        authDir: account.authDir,
-        isLegacyAuthDir: account.isLegacyAuthDir,
-        runtime,
-      });
-      return { cleared, loggedOut: cleared };
-    },
-  },
-};
+  });

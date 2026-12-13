@@ -1,0 +1,84 @@
+title: Image understanding from attachment
+
+scenario:
+  id: image-understanding-attachment
+  surface: image-understanding
+  runtimePairLane: core
+  coverage:
+    primary:
+      - media.image-summary-image-understanding
+    secondary:
+      - channels.inbound-routing-qa-channel
+  objective: Verify an attached image reaches the agent model and the agent can describe what it sees.
+  successCriteria:
+    - Agent receives at least one image attachment.
+    - The delivered reply identifies red on top and blue on the bottom, in that order.
+  docsRefs:
+    - docs/help/testing.md
+    - docs/tools/index.md
+  codeRefs:
+    - src/gateway/server-methods/agent.ts
+    - extensions/qa-lab/src/suite.ts
+    - extensions/qa-lab/src/providers/mock-openai/server.ts
+  execution:
+    kind: flow
+    summary: Verify an attached image reaches the agent model and the agent can describe what it sees.
+    channel: qa-channel
+    config:
+      prompt: "Image orientation check: list the two colors in the attached image, top first and bottom second. Reply with just two color names separated by a comma."
+      requiredColorGroups:
+        - [red, scarlet, crimson]
+        - [blue, azure, teal, cyan, aqua]
+
+flow:
+  steps:
+    - name: identifies the top and bottom colors of the attachment
+      actions:
+        - call: reset
+        - set: outboundStartIndex
+          value:
+            expr: "state.getSnapshot().messages.filter((message) => message.direction === 'outbound').length"
+        - call: runAgentPrompt
+          args:
+            - ref: env
+            - sessionKey: agent:qa:image-understanding
+              message:
+                expr: config.prompt
+              attachments:
+                - mimeType: image/png
+                  fileName: two-regions.png
+                  content:
+                    expr: imageUnderstandingLargePngBase64
+              timeoutMs:
+                expr: liveTurnTimeoutMs(env, 45000)
+        - call: readSessionTranscriptSummary
+          saveAs: transcript
+          args:
+            - ref: env
+            - agent:qa:image-understanding
+        - call: waitForOutboundMessage
+          saveAs: outbound
+          args:
+            - ref: state
+            - lambda:
+                params: [candidate]
+                expr: "candidate.conversation.id === 'qa-operator' && candidate.text === transcript.finalText"
+            - expr: liveTurnTimeoutMs(env, 45000)
+            - sinceIndex:
+                ref: outboundStartIndex
+        - set: colors
+          value:
+            expr: "normalizeLowercaseStringOrEmpty(outbound.text).replace(/[.!]$/u, '').split(',').map((color) => color.trim())"
+        - assert:
+            expr: "colors.length === 2 && config.requiredColorGroups.every((group, index) => group.includes(colors[index]))"
+            message:
+              expr: "`expected red on top and blue on the bottom, got: ${outbound.text}`"
+        # A plausible mock reply alone does not prove that the request carried an image.
+        - set: imageRequest
+          value:
+            expr: "env.mock ? [...(await fetchJson(`${env.mock.baseUrl}/debug/requests`))].find((request) => String(request.prompt ?? '').includes(config.prompt)) : null"
+        - assert:
+            expr: "!env.mock || (imageRequest && (imageRequest.imageInputCount ?? 0) >= 1)"
+            message:
+              expr: "`expected at least one input image on the image orientation request, got imageInputCount=${String(imageRequest?.imageInputCount ?? 0)}`"
+      detailsExpr: outbound.text

@@ -1,19 +1,64 @@
+// Gateway cron integration tests cover RPC projection, authority, runs, and webhook delivery.
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as setImmediatePromise } from "node:timers/promises";
-import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import type WebSocket from "ws";
+import { createInfoWarnErrorLogger } from "../../test/helpers/mock-logger.js";
+import { createDeferred, withinTest } from "../../test/helpers/promise.js";
+import { createCronTool } from "../agents/tools/cron-tool.js";
+import * as routedReplies from "../auto-reply/reply/route-reply.js";
+import { resetConfigRuntimeState } from "../config/config.js";
+import type * as CronDelivery from "../cron/delivery.js";
+import { readCronRunRecordsForTests } from "../cron/run-history.test-support.js";
+import { loadCronStore } from "../cron/store.js";
+import { resolveCronJobsStorePathFromConfigAsync } from "../cron/store/paths.js";
+import type { CronJobCreate } from "../cron/types.js";
 import type { GuardedFetchOptions } from "../infra/net/fetch-guard.js";
+import { peekSystemEvents } from "../infra/system-events.js";
+import { getGatewayContextResolver } from "../plugins/runtime/gateway-context-binding.js";
+import { withPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
+import { createPluginRuntime } from "../plugins/runtime/index.js";
+import { getActiveGatewayRootWorkCount } from "../process/gateway-work-admission.js";
+import { trackAsyncWork } from "../shared/async-work-scope.js";
+import { openOpenClawStateDatabase } from "../state/openclaw-state-db.js";
+import {
+  createGatewaySchedulerClock,
+  createTestGatewayScheduler,
+} from "../test-utils/gateway-scheduler-clock.js";
+import { getGatewayProcessInstanceId } from "./process-instance.js";
+import type { GatewayCronState } from "./server-cron-contract.js";
+import {
+  cleanupCronTestRun,
+  expectEnqueuedRunPayload,
+  installCronSystemEventConsumer,
+  makeCronJob,
+  runCronJobAndWaitForFailureAlert,
+  runCronJobAndWaitForFinished,
+  waitForCronEvent,
+} from "./server-cron.events.test-support.js";
+import { installCronRepairTurn } from "./server.cron-repair-turn.test-support.js";
+import { registerCronRepairCases } from "./server.cron-repair.cases.js";
+import {
+  expectCronJobIdFromResponse,
+  expectCronRows as rows,
+} from "./server.cron.assertions.test-support.js";
 import {
   connectOk,
   cronIsolatedRun,
   installGatewayTestHooks,
+  prepareGatewayReplyRuntimeForTest,
   rpcReq,
   startServerWithClient,
   testState,
-  waitForSystemEvent,
+  writeSessionStore,
 } from "./test-helpers.js";
+import { gatewayReplyMock } from "./test-helpers.runtime-state.js";
+
+// mock-isolation: Synthetic model only; repair turns keep real session-event admission.
+vi.mock("../agents/embedded-agent-runner/run.js", () => ({ runEmbeddedAgent: vi.fn() }));
 
 const fetchWithSsrFGuardMock = vi.hoisted(() =>
   vi.fn(async (params: GuardedFetchOptions) => ({
@@ -23,34 +68,25 @@ const fetchWithSsrFGuardMock = vi.hoisted(() =>
   })),
 );
 
-vi.mock("../infra/net/fetch-guard.js", () => ({
-  fetchWithSsrFGuard: (...args: unknown[]) =>
-    (
-      fetchWithSsrFGuardMock as unknown as (...innerArgs: unknown[]) => Promise<{
-        response: Response;
-        finalUrl: string;
-        release: () => Promise<void>;
-      }>
-    )(...args),
-}));
+const sendCronAnnouncePayloadStrictMock = vi.hoisted(() =>
+  vi.fn<typeof CronDelivery.sendCronAnnouncePayloadStrict>(async ({ payload }) => ({
+    status: "sent",
+    payloads: Array.isArray(payload) ? payload : [payload],
+  })),
+);
+
+// mock-isolation: Record webhook delivery without issuing real network requests.
+vi.mock("../infra/net/fetch-guard.js", () => ({ fetchWithSsrFGuard: fetchWithSsrFGuardMock }));
+
+vi.mock("../cron/delivery.js", async () => {
+  const actual = await vi.importActual<typeof CronDelivery>("../cron/delivery.js");
+  return { ...actual, sendCronAnnouncePayloadStrict: sendCronAnnouncePayloadStrictMock };
+});
 
 installGatewayTestHooks({ scope: "suite" });
-const CRON_WAIT_INTERVAL_MS = 5;
-const CRON_WAIT_TIMEOUT_MS = 3_000;
-const EMPTY_CRON_STORE_CONTENT = JSON.stringify({ version: 1, jobs: [] });
-let cronSuiteTempRootPromise: Promise<string> | null = null;
+let cronSuiteTempRoot: string;
 let cronSuiteCaseId = 0;
-
-async function getCronSuiteTempRoot(): Promise<string> {
-  if (!cronSuiteTempRootPromise) {
-    cronSuiteTempRootPromise = fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-cron-suite-"));
-  }
-  return await cronSuiteTempRootPromise;
-}
-
-async function yieldToEventLoop() {
-  await setImmediatePromise();
-}
+let caseDir: string;
 
 async function rmTempDir(dir: string) {
   for (let i = 0; i < 100; i += 1) {
@@ -60,7 +96,7 @@ async function rmTempDir(dir: string) {
     } catch (err) {
       const code = (err as { code?: unknown } | null)?.code;
       if (code === "ENOTEMPTY" || code === "EBUSY" || code === "EPERM" || code === "EACCES") {
-        await yieldToEventLoop();
+        await setImmediatePromise();
         continue;
       }
       throw err;
@@ -69,86 +105,152 @@ async function rmTempDir(dir: string) {
   await fs.rm(dir, { recursive: true, force: true });
 }
 
-async function waitForCondition(check: () => boolean | Promise<boolean>, timeoutMs = 2000) {
-  await vi.waitFor(
-    async () => {
-      const ok = await check();
-      if (!ok) {
-        throw new Error("condition not met");
-      }
-    },
-    { timeout: timeoutMs, interval: CRON_WAIT_INTERVAL_MS },
-  );
+let activeCronRun: Parameters<typeof cleanupCronTestRun>[0] | undefined;
+let disposeCronEventConsumer: (() => void) | undefined;
+
+async function startCronClient() {
+  const { server, ws } = await startServerWithClient();
+  Object.assign(expectDefined(activeCronRun, "cron setup"), { server, ws });
+  await connectOk(ws);
+  return {
+    ws,
+    request: (method: string, params: Record<string, unknown>, timeoutMs?: number) =>
+      rpcReq(ws, method, params, timeoutMs),
+    add: (name: string, options: Omit<Parameters<typeof addWebhookCronJob>[0], "ws" | "name">) =>
+      addWebhookCronJob({ ws, name, ...options }),
+    waitForJob: (jobId: string, action = "finished") =>
+      waitForCronEvent(ws, (event) => event?.jobId === jobId && event?.action === action),
+    run: (jobId: string) => runCronJobAndWaitForFinished(ws, jobId),
+  };
 }
 
-async function createCronCasePaths(tempPrefix: string): Promise<{
-  dir: string;
-  storePath: string;
-}> {
-  const suiteRoot = await getCronSuiteTempRoot();
-  const dir = path.join(suiteRoot, `${tempPrefix}${cronSuiteCaseId++}`);
+async function setupCronTestRun() {
+  const prevSkipCron = process.env.OPENCLAW_SKIP_CRON;
+  activeCronRun = { prevSkipCron };
+  process.env.OPENCLAW_SKIP_CRON = "0";
+  const dir = path.join(cronSuiteTempRoot, `case-${cronSuiteCaseId++}`);
   const storePath = path.join(dir, "cron", "jobs.json");
   await fs.mkdir(path.dirname(storePath), { recursive: true });
-  return { dir, storePath };
-}
-
-async function cleanupCronTestRun(params: {
-  ws: { close: () => void };
-  server: { close: () => Promise<void> };
-  prevSkipCron: string | undefined;
-  clearSessionConfig?: boolean;
-}) {
-  params.ws.close();
-  await params.server.close();
-  testState.cronStorePath = undefined;
-  if (params.clearSessionConfig) {
-    testState.sessionConfig = undefined;
-  }
-  testState.cronEnabled = undefined;
-  if (params.prevSkipCron === undefined) {
-    delete process.env.OPENCLAW_SKIP_CRON;
-    return;
-  }
-  process.env.OPENCLAW_SKIP_CRON = params.prevSkipCron;
-}
-
-async function setupCronTestRun(params: {
-  tempPrefix: string;
-  cronEnabled?: boolean;
-  sessionConfig?: { mainKey: string };
-  jobs?: unknown[];
-}): Promise<{ prevSkipCron: string | undefined; dir: string }> {
-  const prevSkipCron = process.env.OPENCLAW_SKIP_CRON;
-  process.env.OPENCLAW_SKIP_CRON = "0";
-  const { dir, storePath } = await createCronCasePaths(params.tempPrefix);
   testState.cronStorePath = storePath;
-  testState.sessionConfig = params.sessionConfig;
-  testState.cronEnabled = params.cronEnabled;
-  await fs.writeFile(
-    testState.cronStorePath,
-    params.jobs ? JSON.stringify({ version: 1, jobs: params.jobs }) : EMPTY_CRON_STORE_CONTENT,
-  );
-  return { prevSkipCron, dir };
+  testState.sessionConfig = undefined;
+  testState.cronEnabled = false;
+  testState.cronTriggersEnabled = undefined;
+  caseDir = dir;
 }
 
-function expectCronJobIdFromResponse(response: { ok?: unknown; payload?: unknown }) {
-  expect(response.ok).toBe(true);
-  const value = (response.payload as { id?: unknown } | null)?.id;
-  const id = typeof value === "string" ? value : "";
-  expect(id.length > 0).toBe(true);
-  return id;
+type DirectCronState = GatewayCronState & {
+  getRuntimeConfig: () => import("../config/types.openclaw.js").OpenClawConfig;
+  request: (method: string, params: Record<string, unknown>) => Promise<DirectCronResponse>;
+  addJob: (name: string, overrides?: Partial<CronJobCreate>) => Promise<DirectCronResponse>;
+};
+
+type CronBroadcast = (event: string, payload: unknown) => void;
+
+type DirectCronResponse = {
+  ok: boolean;
+  payload?: unknown;
+  error?: { code?: string; message?: string; details?: unknown };
+};
+
+async function createDirectCronState(params?: {
+  broadcast?: CronBroadcast;
+}): Promise<DirectCronState> {
+  resetConfigRuntimeState();
+  const [{ getRuntimeConfig }, { buildGatewayCronService }] = await Promise.all([
+    import("../config/config.js"),
+    import("./server-cron.js"),
+  ]);
+  const cfg = getRuntimeConfig();
+  const storePath = await resolveCronJobsStorePathFromConfigAsync(cfg);
+  const cronState: DirectCronState = {
+    ...buildGatewayCronService({
+      scheduler: createTestGatewayScheduler({
+        ...createGatewaySchedulerClock().clock,
+        now: () => Date.now(),
+      }),
+      cfg,
+      storePath,
+      deps: {} as never,
+      broadcast: params?.broadcast ?? vi.fn(),
+    }),
+    getRuntimeConfig,
+    request: (method, requestParams) => directCronReq(cronState, method, requestParams),
+    addJob: (name, overrides) => directCronReq(cronState, "cron.add", makeCronJob(name, overrides)),
+  };
+  expectDefined(activeCronRun, "cron setup").cronState = cronState;
+  return cronState;
 }
 
-async function addMainSystemEventCronJob(params: { ws: WebSocket; name: string; text?: string }) {
-  const response = await rpcReq(params.ws, "cron.add", {
-    name: params.name,
-    enabled: true,
-    schedule: { kind: "every", everyMs: 60_000 },
-    sessionTarget: "main",
-    wakeMode: "next-heartbeat",
-    payload: { kind: "systemEvent", text: params.text ?? "hello" },
-  });
-  return expectCronJobIdFromResponse(response);
+function createCronEventCollector(signal: AbortSignal) {
+  const events: Record<string, unknown>[] = [];
+  const waiters = new Set<(payload: Record<string, unknown>) => void>();
+  return {
+    broadcast: (event: string, payload: unknown) => {
+      if (event !== "cron" || !payload || typeof payload !== "object" || Array.isArray(payload)) {
+        return;
+      }
+      const record = payload as Record<string, unknown>;
+      events.push(record);
+      for (const notify of waiters) {
+        notify(record);
+      }
+    },
+    async wait(check: (payload: Record<string, unknown>) => boolean) {
+      const existing = events.find(check);
+      if (existing) {
+        return existing;
+      }
+      const result = createDeferred<Record<string, unknown>>();
+      const notify = (payload: Record<string, unknown>) => {
+        if (check(payload)) {
+          waiters.delete(notify);
+          result.resolve(payload);
+        }
+      };
+      waiters.add(notify);
+      try {
+        return await withinTest(result.promise, signal);
+      } finally {
+        waiters.delete(notify);
+      }
+    },
+  };
+}
+
+async function directCronReq(
+  cronState: DirectCronState,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<DirectCronResponse> {
+  const { cronHandlers } = await import("./server-methods/cron.js");
+  let result: DirectCronResponse | undefined;
+  const respond = (ok: boolean, payload?: unknown, error?: DirectCronResponse["error"]) => {
+    result = { ok, payload, error };
+  };
+  try {
+    await expectDefined(
+      cronHandlers[method],
+      "cronHandlers[method] test invariant",
+    )({
+      req: {} as never,
+      params,
+      respond,
+      context: {
+        cron: cronState.cron,
+        cronStorePath: cronState.storePath,
+        logGateway: createInfoWarnErrorLogger(),
+        getRuntimeConfig: cronState.getRuntimeConfig,
+      } as never,
+      client: null,
+      isWebchatConnect: () => false,
+    });
+  } catch (err) {
+    respond(false, undefined, {
+      code: "unavailable",
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+  return expectDefined(result, `${method} did not respond`);
 }
 
 async function addWebhookCronJob(params: {
@@ -157,611 +259,966 @@ async function addWebhookCronJob(params: {
   sessionTarget?: "main" | "isolated";
   payloadText?: string;
   delivery: Record<string, unknown>;
+  failureAlert?: Record<string, unknown>;
 }) {
-  const response = await rpcReq(params.ws, "cron.add", {
-    name: params.name,
-    enabled: true,
-    schedule: { kind: "every", everyMs: 60_000 },
-    sessionTarget: params.sessionTarget ?? "main",
-    wakeMode: "next-heartbeat",
-    payload: {
-      kind: params.sessionTarget === "isolated" ? "agentTurn" : "systemEvent",
-      ...(params.sessionTarget === "isolated"
-        ? { message: params.payloadText ?? "test" }
-        : { text: params.payloadText ?? "send webhook" }),
-    },
-    delivery: params.delivery,
+  const { ws, name, sessionTarget = "main", payloadText, delivery, failureAlert } = params;
+  const response = await rpcReq(ws, "cron.add", {
+    ...makeCronJob(name, {
+      sessionTarget,
+      payload:
+        sessionTarget === "isolated"
+          ? { kind: "agentTurn", message: payloadText ?? "test" }
+          : { kind: "systemEvent", text: payloadText ?? "send webhook" },
+    }),
+    delivery,
+    ...(failureAlert ? { failureAlert } : {}),
   });
   return expectCronJobIdFromResponse(response);
 }
 
-async function runCronJobForce(ws: WebSocket, id: string) {
-  const response = await rpcReq(ws, "cron.run", { id, mode: "force" }, 20_000);
-  expect(response.ok).toBe(true);
+function expectWebhook(index: number, url: string, jobId: string, summary: string) {
+  const call = getWebhookCall(index);
+  expect(call).toMatchObject({ url, method: "POST" });
+  expect(call.headers.get("Authorization")).toBe("Bearer cron-webhook-token");
+  expect(call.body).toMatchObject({ action: "finished", jobId, summary });
+  return call;
+}
+
+async function writeCronConfig(config: unknown) {
+  const configPath = process.env.OPENCLAW_CONFIG_PATH;
+  expect(typeof configPath).toBe("string");
+  await fs.mkdir(path.dirname(configPath as string), { recursive: true });
+  await fs.writeFile(configPath as string, JSON.stringify(config, null, 2), "utf-8");
+  resetConfigRuntimeState();
 }
 
 function getWebhookCall(index: number) {
-  const [args] = fetchWithSsrFGuardMock.mock.calls[index] as unknown as [
-    {
-      url?: string;
-      init?: {
-        method?: string;
-        headers?: Record<string, string>;
-        body?: string;
-      };
-    },
-  ];
-  const url = args.url ?? "";
-  const init = args.init ?? {};
-  const body = JSON.parse(init.body ?? "{}") as Record<string, unknown>;
-  return { url, init, body };
+  const [request] = expectDefined(fetchWithSsrFGuardMock.mock.calls[index], "webhook call");
+  const rawBody = request.init?.body;
+  if (typeof rawBody !== "string") {
+    throw new Error("expected a JSON webhook body");
+  }
+  const body = JSON.parse(rawBody) as Record<string, unknown>;
+  return {
+    url: request.url,
+    method: request.init?.method,
+    headers: new Headers(request.init?.headers),
+    body,
+  };
+}
+
+function holdIsolatedRun() {
+  const entered = createDeferred();
+  const result = createDeferred<{ status: "ok"; summary: string }>();
+  cronIsolatedRun.mockImplementationOnce(() => {
+    entered.resolve();
+    return result.promise;
+  });
+  return {
+    entered: entered.promise,
+    finish: (summary: string) => result.resolve({ status: "ok", summary }),
+  };
 }
 
 describe("gateway server cron", () => {
-  afterAll(async () => {
-    if (!cronSuiteTempRootPromise) {
-      return;
-    }
-    await rmTempDir(await cronSuiteTempRootPromise);
-    cronSuiteTempRootPromise = null;
-    cronSuiteCaseId = 0;
+  beforeAll(async () => {
+    cronSuiteTempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-cron-suite-"));
+    await Promise.all([
+      import("../config/config.js"),
+      import("./server-cron.js"),
+      import("./server-methods/cron.js"),
+    ]);
   });
 
-  beforeEach(() => {
+  afterAll(async () => {
+    await rmTempDir(cronSuiteTempRoot);
+  });
+
+  afterEach(async () => {
+    const run = activeCronRun;
+    activeCronRun = undefined;
+    try {
+      if (run) {
+        await cleanupCronTestRun(run);
+      }
+    } finally {
+      disposeCronEventConsumer?.();
+      disposeCronEventConsumer = undefined;
+    }
+    testState.sessionStorePath = undefined;
+    testState.sessionConfig = undefined;
+    resetConfigRuntimeState();
+  });
+
+  beforeEach(async () => {
     // Keep polling helpers deterministic even if other tests left fake timers enabled.
     vi.useRealTimers();
+    sendCronAnnouncePayloadStrictMock.mockClear();
+    await setupCronTestRun();
   });
 
-  test("handles cron CRUD, normalization, and patch semantics", { timeout: 20_000 }, async () => {
-    const { prevSkipCron } = await setupCronTestRun({
-      tempPrefix: "openclaw-gw-cron-",
-      sessionConfig: { mainKey: "primary" },
-      cronEnabled: false,
-    });
-
-    const { server, ws } = await startServerWithClient();
-    await connectOk(ws);
-
-    try {
-      const addRes = await rpcReq(ws, "cron.add", {
-        name: "daily",
-        enabled: true,
-        schedule: { kind: "every", everyMs: 60_000 },
-        sessionTarget: "main",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "systemEvent", text: "hello" },
-        delivery: { mode: "webhook", to: "https://example.invalid/cron-finished" },
+  test("accepts a deferred event for the first main conversation", async () => {
+    testState.cronEnabled = true;
+    testState.sessionStorePath = path.join(caseDir, "sessions.json");
+    const { request } = await startCronClient();
+    await request("cron.add", makeCronJob("First reminder"));
+    const wake = (text: string) => request("wake", { mode: "next-heartbeat", text });
+    expect((await wake("x".repeat(2001))).error?.message).toContain("prompt limit");
+    const savedNotice = openOpenClawStateDatabase().db.prepare(
+      "SELECT 1 FROM plugin_state_entries WHERE plugin_id = 'core:cron-deferred-notices' AND json_extract(value_json, '$.text') = ?",
+    );
+    const writer =
+      await import("../config/sessions/session-accessor.sqlite-replacement-projection.js");
+    const reader = await import("../config/sessions/session-entry-read-runtime.js");
+    using readback = vi.spyOn(reader, "readSessionEntryReadOnlyInWorker");
+    const write = writer.applySessionEntryCreationReplacement;
+    using writes = vi.spyOn(writer, "applySessionEntryCreationReplacement");
+    for (const canRead of [true, false]) {
+      writes.mockImplementationOnce(async () => {
+        expect(savedNotice.get("No destination")).toBeDefined();
+        if (!canRead) {
+          readback.mockRejectedValueOnce(new Error("session readback failed"));
+        }
+        throw new Error("session write refused");
       });
-      expect(addRes.ok).toBe(true);
-      expect(typeof (addRes.payload as { id?: unknown } | null)?.id).toBe("string");
-
-      const listRes = await rpcReq(ws, "cron.list", {
-        includeDisabled: true,
-      });
-      expect(listRes.ok).toBe(true);
-      const jobs = (listRes.payload as { jobs?: unknown } | null)?.jobs;
-      expect(Array.isArray(jobs)).toBe(true);
-      expect((jobs as unknown[]).length).toBe(1);
-      expect(((jobs as Array<{ name?: unknown }>)[0]?.name as string) ?? "").toBe("daily");
-      expect(
-        ((jobs as Array<{ delivery?: { mode?: unknown } }>)[0]?.delivery?.mode as string) ?? "",
-      ).toBe("webhook");
-
-      const routeAtMs = Date.now() - 1;
-      const routeRes = await rpcReq(ws, "cron.add", {
-        name: "route test",
-        enabled: true,
-        schedule: { kind: "at", at: new Date(routeAtMs).toISOString() },
-        sessionTarget: "main",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "systemEvent", text: "cron route check" },
-      });
-      expect(routeRes.ok).toBe(true);
-      const routeJobIdValue = (routeRes.payload as { id?: unknown } | null)?.id;
-      const routeJobId = typeof routeJobIdValue === "string" ? routeJobIdValue : "";
-      expect(routeJobId.length > 0).toBe(true);
-
-      const runRes = await rpcReq(ws, "cron.run", { id: routeJobId, mode: "force" }, 20_000);
-      expect(runRes.ok).toBe(true);
-      const events = await waitForSystemEvent();
-      expect(events.some((event) => event.includes("cron route check"))).toBe(true);
-
-      const wrappedAtMs = Date.now() + 1000;
-      const wrappedRes = await rpcReq(ws, "cron.add", {
-        data: {
-          name: "wrapped",
-          schedule: { at: new Date(wrappedAtMs).toISOString() },
-          payload: { kind: "systemEvent", text: "hello" },
-        },
-      });
-      expect(wrappedRes.ok).toBe(true);
-      const wrappedPayload = wrappedRes.payload as
-        | { schedule?: unknown; sessionTarget?: unknown; wakeMode?: unknown }
-        | undefined;
-      expect(wrappedPayload?.sessionTarget).toBe("main");
-      expect(wrappedPayload?.wakeMode).toBe("now");
-      expect((wrappedPayload?.schedule as { kind?: unknown } | undefined)?.kind).toBe("at");
-
-      const patchJobId = await addMainSystemEventCronJob({ ws, name: "patch test" });
-
-      const atMs = Date.now() + 1_000;
-      const updateRes = await rpcReq(ws, "cron.update", {
-        id: patchJobId,
-        patch: {
-          schedule: { at: new Date(atMs).toISOString() },
-          payload: { kind: "systemEvent", text: "updated" },
-        },
-      });
-      expect(updateRes.ok).toBe(true);
-      const updated = updateRes.payload as
-        | { schedule?: { kind?: unknown }; payload?: { kind?: unknown } }
-        | undefined;
-      expect(updated?.schedule?.kind).toBe("at");
-      expect(updated?.payload?.kind).toBe("systemEvent");
-
-      const mergeRes = await rpcReq(ws, "cron.add", {
-        name: "patch merge",
-        enabled: true,
-        schedule: { kind: "every", everyMs: 60_000 },
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "agentTurn", message: "hello", model: "opus" },
-      });
-      expect(mergeRes.ok).toBe(true);
-      const mergeJobIdValue = (mergeRes.payload as { id?: unknown } | null)?.id;
-      const mergeJobId = typeof mergeJobIdValue === "string" ? mergeJobIdValue : "";
-      expect(mergeJobId.length > 0).toBe(true);
-
-      const noTimeoutRes = await rpcReq(ws, "cron.add", {
-        name: "no-timeout payload",
-        enabled: true,
-        schedule: { kind: "every", everyMs: 60_000 },
-        sessionTarget: "isolated",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "agentTurn", message: "hello", timeoutSeconds: 0 },
-      });
-      expect(noTimeoutRes.ok).toBe(true);
-      const noTimeoutPayload = noTimeoutRes.payload as
-        | {
-            payload?: {
-              kind?: unknown;
-              timeoutSeconds?: unknown;
-            };
-          }
-        | undefined;
-      expect(noTimeoutPayload?.payload?.kind).toBe("agentTurn");
-      expect(noTimeoutPayload?.payload?.timeoutSeconds).toBe(0);
-
-      const mergeUpdateRes = await rpcReq(ws, "cron.update", {
-        id: mergeJobId,
-        patch: {
-          delivery: { mode: "announce", channel: "telegram", to: "19098680" },
-        },
-      });
-      expect(mergeUpdateRes.ok).toBe(true);
-      const merged = mergeUpdateRes.payload as
-        | {
-            payload?: { kind?: unknown; message?: unknown; model?: unknown };
-            delivery?: { mode?: unknown; channel?: unknown; to?: unknown };
-          }
-        | undefined;
-      expect(merged?.payload?.kind).toBe("agentTurn");
-      expect(merged?.payload?.message).toBe("hello");
-      expect(merged?.payload?.model).toBe("opus");
-      expect(merged?.delivery?.mode).toBe("announce");
-      expect(merged?.delivery?.channel).toBe("telegram");
-      expect(merged?.delivery?.to).toBe("19098680");
-
-      const modelOnlyPatchRes = await rpcReq(ws, "cron.update", {
-        id: mergeJobId,
-        patch: {
-          payload: {
-            model: "anthropic/claude-sonnet-4-5",
-          },
-        },
-      });
-      expect(modelOnlyPatchRes.ok).toBe(true);
-      const modelOnlyPatched = modelOnlyPatchRes.payload as
-        | {
-            payload?: {
-              kind?: unknown;
-              message?: unknown;
-              model?: unknown;
-            };
-          }
-        | undefined;
-      expect(modelOnlyPatched?.payload?.kind).toBe("agentTurn");
-      expect(modelOnlyPatched?.payload?.message).toBe("hello");
-      expect(modelOnlyPatched?.payload?.model).toBe("anthropic/claude-sonnet-4-5");
-
-      const legacyDeliveryPatchRes = await rpcReq(ws, "cron.update", {
-        id: mergeJobId,
-        patch: {
-          payload: {
-            kind: "agentTurn",
-            deliver: true,
-            channel: "signal",
-            to: "+15550001111",
-            bestEffortDeliver: true,
-          },
-        },
-      });
-      expect(legacyDeliveryPatchRes.ok).toBe(true);
-      const legacyDeliveryPatched = legacyDeliveryPatchRes.payload as
-        | {
-            payload?: { kind?: unknown; message?: unknown };
-            delivery?: { mode?: unknown; channel?: unknown; to?: unknown; bestEffort?: unknown };
-          }
-        | undefined;
-      expect(legacyDeliveryPatched?.payload?.kind).toBe("agentTurn");
-      expect(legacyDeliveryPatched?.payload?.message).toBe("hello");
-      expect(legacyDeliveryPatched?.delivery?.mode).toBe("announce");
-      expect(legacyDeliveryPatched?.delivery?.channel).toBe("signal");
-      expect(legacyDeliveryPatched?.delivery?.to).toBe("+15550001111");
-      expect(legacyDeliveryPatched?.delivery?.bestEffort).toBe(true);
-
-      const rejectJobId = await addMainSystemEventCronJob({ ws, name: "patch reject" });
-
-      const rejectUpdateRes = await rpcReq(ws, "cron.update", {
-        id: rejectJobId,
-        patch: {
-          payload: { kind: "agentTurn", message: "nope" },
-        },
-      });
-      expect(rejectUpdateRes.ok).toBe(false);
-
-      const jobId = await addMainSystemEventCronJob({ ws, name: "jobId test" });
-
-      const jobIdUpdateRes = await rpcReq(ws, "cron.update", {
-        jobId,
-        patch: {
-          schedule: { at: new Date(Date.now() + 2_000).toISOString() },
-          payload: { kind: "systemEvent", text: "updated" },
-        },
-      });
-      expect(jobIdUpdateRes.ok).toBe(true);
-
-      const disableJobId = await addMainSystemEventCronJob({ ws, name: "disable test" });
-
-      const disableUpdateRes = await rpcReq(ws, "cron.update", {
-        id: disableJobId,
-        patch: { enabled: false },
-      });
-      expect(disableUpdateRes.ok).toBe(true);
-      const disabled = disableUpdateRes.payload as { enabled?: unknown } | undefined;
-      expect(disabled?.enabled).toBe(false);
-    } finally {
-      await cleanupCronTestRun({
-        ws,
-        server,
-        prevSkipCron,
-        clearSessionConfig: true,
-      });
-    }
-  });
-
-  test("writes cron run history and auto-runs due jobs", async () => {
-    const { prevSkipCron, dir } = await setupCronTestRun({
-      tempPrefix: "openclaw-gw-cron-log-",
-    });
-
-    const { server, ws } = await startServerWithClient();
-    await connectOk(ws);
-
-    try {
-      const atMs = Date.now() - 1;
-      const addRes = await rpcReq(ws, "cron.add", {
-        name: "log test",
-        enabled: true,
-        schedule: { kind: "at", at: new Date(atMs).toISOString() },
-        sessionTarget: "main",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "systemEvent", text: "hello" },
-      });
-      expect(addRes.ok).toBe(true);
-      const jobIdValue = (addRes.payload as { id?: unknown } | null)?.id;
-      const jobId = typeof jobIdValue === "string" ? jobIdValue : "";
-      expect(jobId.length > 0).toBe(true);
-
-      const runRes = await rpcReq(ws, "cron.run", { id: jobId, mode: "force" }, 20_000);
-      expect(runRes.ok).toBe(true);
-      const logPath = path.join(dir, "cron", "runs", `${jobId}.jsonl`);
-      let raw = "";
-      await waitForCondition(async () => {
-        raw = await fs.readFile(logPath, "utf-8").catch(() => "");
-        return raw.trim().length > 0;
-      }, CRON_WAIT_TIMEOUT_MS);
-      const line = raw
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean)
-        .at(-1);
-      const last = JSON.parse(line ?? "{}") as {
-        jobId?: unknown;
-        action?: unknown;
-        status?: unknown;
-        summary?: unknown;
-        deliveryStatus?: unknown;
-      };
-      expect(last.action).toBe("finished");
-      expect(last.jobId).toBe(jobId);
-      expect(last.status).toBe("ok");
-      expect(last.summary).toBe("hello");
-      expect(last.deliveryStatus).toBe("not-requested");
-
-      const runsRes = await rpcReq(ws, "cron.runs", { id: jobId, limit: 50 });
-      expect(runsRes.ok).toBe(true);
-      const entries = (runsRes.payload as { entries?: unknown } | null)?.entries;
-      expect(Array.isArray(entries)).toBe(true);
-      expect((entries as Array<{ jobId?: unknown }>).at(-1)?.jobId).toBe(jobId);
-      expect((entries as Array<{ summary?: unknown }>).at(-1)?.summary).toBe("hello");
-      expect((entries as Array<{ deliveryStatus?: unknown }>).at(-1)?.deliveryStatus).toBe(
-        "not-requested",
+      expect((await wake("No destination")).error?.message).toContain(
+        canRead ? "session write refused" : "session readback failed",
       );
-      const allRunsRes = await rpcReq(ws, "cron.runs", {
-        scope: "all",
-        limit: 50,
-        statuses: ["ok"],
-      });
-      expect(allRunsRes.ok).toBe(true);
-      const allEntries = (allRunsRes.payload as { entries?: unknown } | null)?.entries;
-      expect(Array.isArray(allEntries)).toBe(true);
-      expect(
-        (allEntries as Array<{ jobId?: unknown }>).some((entry) => entry.jobId === jobId),
-      ).toBe(true);
-
-      const statusRes = await rpcReq(ws, "cron.status", {});
-      expect(statusRes.ok).toBe(true);
-      const statusPayload = statusRes.payload as
-        | { enabled?: unknown; storePath?: unknown }
-        | undefined;
-      expect(statusPayload?.enabled).toBe(true);
-      const storePath = typeof statusPayload?.storePath === "string" ? statusPayload.storePath : "";
-      expect(storePath).toContain("jobs.json");
-
-      const autoRes = await rpcReq(ws, "cron.add", {
-        name: "auto run test",
-        enabled: true,
-        schedule: { kind: "at", at: new Date(Date.now() + 50).toISOString() },
-        sessionTarget: "main",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "systemEvent", text: "auto" },
-      });
-      expect(autoRes.ok).toBe(true);
-      const autoJobIdValue = (autoRes.payload as { id?: unknown } | null)?.id;
-      const autoJobId = typeof autoJobIdValue === "string" ? autoJobIdValue : "";
-      expect(autoJobId.length > 0).toBe(true);
-
-      await waitForCondition(async () => {
-        const runsRes = await rpcReq(ws, "cron.runs", { id: autoJobId, limit: 10 });
-        const runsPayload = runsRes.payload as { entries?: unknown } | undefined;
-        return Array.isArray(runsPayload?.entries) && runsPayload.entries.length > 0;
-      }, CRON_WAIT_TIMEOUT_MS);
-      const autoEntries = (await rpcReq(ws, "cron.runs", { id: autoJobId, limit: 10 })).payload as
-        | { entries?: Array<{ jobId?: unknown }> }
-        | undefined;
-      expect(Array.isArray(autoEntries?.entries)).toBe(true);
-      const runs = autoEntries?.entries ?? [];
-      expect(runs.at(-1)?.jobId).toBe(autoJobId);
-    } finally {
-      await cleanupCronTestRun({ ws, server, prevSkipCron });
+      expect(Boolean(savedNotice.get("No destination"))).toBe(!canRead);
+      expect(peekSystemEvents("agent:main:main")).not.toContain("No destination");
     }
+    writes.mockImplementationOnce(async (params) => {
+      await write(params);
+      throw new Error("session commit result lost");
+    });
+    expect(
+      (await request("sessions.resolve", { key: "main", allowMissing: true })).payload,
+    ).toEqual({ ok: false });
+    expect((await wake("Deploy finished")).payload).toEqual({ ok: true });
+    expect(writes).toHaveBeenCalledTimes(3);
+    expect(savedNotice.get("No destination")).toBeUndefined();
+    expect(savedNotice.get("Deploy finished")).toBeDefined();
+    expect((await request("sessions.resolve", { key: "main" })).payload).toMatchObject({
+      key: "agent:main:main",
+    });
+  });
+
+  test("saves one job after correcting a rejected schedule in its original plan", async ({
+    onTestFinished,
+  }) => {
+    const { ws } = await startCronClient();
+    vi.stubEnv("OPENCLAW_GATEWAY_URL", ws.url);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const tool = createCronTool({ requireCreationPlan: true });
+    const job = makeCronJob("Planned reminder", {
+      schedule: { kind: "at", at: new Date(Date.now() + 86_400_000).toISOString() },
+    });
+    await tool.execute("plan", { action: "plan", names: [job.name] });
+    const add = (schedule: unknown) =>
+      tool.execute("add", { action: "add", job: { ...job, schedule } });
+    await expect(add({ date: "tomorrow", time: "09:00" })).rejects.toMatchObject({
+      gatewayCode: "INVALID_REQUEST",
+    });
+    await expect(add({ kind: "at", at: "not-a-time" })).rejects.toMatchObject({
+      gatewayCode: "INVALID_REQUEST",
+    });
+    await expect(add({ kind: "cron", expr: "0 0 30 2 *" })).rejects.toThrow(/no upcoming run time/);
+    const saved = await add(job.schedule);
+    expect(saved.details).toMatchObject({ automationCreation: { status: "created" } });
+    await expect(add(job.schedule)).rejects.toThrow(/unused position/);
+    expect(
+      (await loadCronStore(expectDefined(testState.cronStorePath, "cron store"))).jobs,
+    ).toEqual([
+      expect.objectContaining({ name: job.name, schedule: job.schedule, payload: job.payload }),
+    ]);
+  });
+
+  test("broadcasts cron attention state without repeating job definitions", async () => {
+    const { ws, request, run } = await startCronClient();
+    disposeCronEventConsumer = await installCronSystemEventConsumer();
+    const text = "Synthetic scheduled inspection. ".repeat(512).trim();
+    const addedEvent = waitForCronEvent(ws, (event) => event?.action === "added");
+    const response = await request(
+      "cron.add",
+      makeCronJob("compact cron event", { payload: { kind: "systemEvent", text } }),
+    );
+    const jobId = expectCronJobIdFromResponse(response);
+    const added = await addedEvent;
+    expect(added).toMatchObject({
+      action: "added",
+      jobId,
+      job: {
+        id: jobId,
+        name: "compact cron event",
+        enabled: true,
+        updatedAtMs: expect.any(Number),
+        state: { nextRunAtMs: expect.any(Number) },
+      },
+    });
+    expect(added?.job).not.toHaveProperty("payload");
+    expect(added?.job).not.toHaveProperty("schedule");
+    expect(Buffer.byteLength(JSON.stringify(added))).toBeLessThan(1_024);
+    const current = await request("cron.get", { id: jobId });
+    expect(current.payload).toMatchObject({ payload: { kind: "systemEvent", text } });
+
+    const finished = await run(jobId);
+    expect(finished).toMatchObject({
+      jobId,
+      action: "finished",
+      status: "ok",
+      job: { id: jobId, state: { lastRunStatus: "ok", lastRunAtMs: expect.any(Number) } },
+    });
+    expect(finished?.job).not.toHaveProperty("payload");
+    expect(finished?.job).not.toHaveProperty("schedule");
+    expect(finished).not.toHaveProperty("summary");
+    expect(Buffer.byteLength(JSON.stringify(finished))).toBeLessThan(1_024);
+
+    const removedEvent = waitForCronEvent(
+      ws,
+      (event) => event?.action === "removed" && event.jobId === jobId,
+    );
+    expect((await request("cron.remove", { id: jobId })).ok).toBe(true);
+    const removed = await removedEvent;
+    expect(removed?.job).toMatchObject({ id: jobId, name: "compact cron event" });
+    expect(removed?.job).not.toHaveProperty("payload");
+  });
+
+  test("does not persist cron.add when the delivery preview cannot be resolved", async () => {
+    testState.sessionStorePath = path.join(caseDir, "invalid.sqlite");
+    await fs.writeFile(testState.sessionStorePath, "not a SQLite database");
+    const cronState = await createDirectCronState();
+
+    const response = await cronState.request("cron.add", {
+      name: "preview failure",
+      schedule: { kind: "every", everyMs: 60_000 },
+      payload: { kind: "agentTurn", message: "check status" },
+    });
+
+    expect(response.ok).toBe(false);
+    expect(await cronState.cron.list({ includeDisabled: true })).toHaveLength(0);
+  });
+
+  test("atomically rejects stale config revisions without conflicting on runtime state", async () => {
+    const cronState = await createDirectCronState();
+
+    const added = await cronState.addJob("revision protected", {
+      payload: { kind: "systemEvent", text: "original" },
+    });
+    expect(added.ok).toBe(true);
+    const addedJob = added.payload as { id: string };
+    const initial = await cronState.request("cron.get", { id: addedJob.id });
+    const initialJob = initial.payload as {
+      id: string;
+      configRevision: string;
+      updatedAtMs: number;
+    };
+
+    const runtimeOnly = await cronState.request("cron.update", {
+      id: initialJob.id,
+      patch: { state: { lastRunAtMs: 1_700_000_000_000 } },
+    });
+    expect(runtimeOnly.ok).toBe(true);
+    expect(runtimeOnly.payload).toMatchObject({ configRevision: initialJob.configRevision });
+
+    const first = await cronState.request("cron.update", {
+      id: initialJob.id,
+      expectedConfigRevision: initialJob.configRevision,
+      patch: { description: "first writer" },
+    });
+    expect(first.ok).toBe(true);
+    const firstJob = first.payload as { configRevision: string; updatedAtMs: number };
+    expect(firstJob.configRevision).not.toBe(initialJob.configRevision);
+    expect(firstJob.updatedAtMs).toBeGreaterThan(initialJob.updatedAtMs);
+
+    const stale = await cronState.request("cron.update", {
+      id: initialJob.id,
+      expectedConfigRevision: initialJob.configRevision,
+      patch: { description: "stale writer" },
+    });
+    expect(stale.ok).toBe(false);
+    expect(stale.error).toMatchObject({
+      code: "INVALID_REQUEST",
+      details: {
+        code: "CRON_JOB_CHANGED",
+        expectedConfigRevision: initialJob.configRevision,
+        actualConfigRevision: firstJob.configRevision,
+      },
+    });
+
+    const current = await cronState.request("cron.get", { id: initialJob.id });
+    expect(current.payload).toMatchObject({
+      description: "first writer",
+      updatedAtMs: firstJob.updatedAtMs,
+    });
+  });
+
+  test("preserves an explicit main-session owner and rejects invalid chat delivery after default drift", async () => {
+    await writeCronConfig({
+      session: { mainKey: "main" },
+      agents: { entries: { ops: {} } },
+      channels: { telegram: { botToken: "telegram-token" } },
+    });
+
+    const cronState = await createDirectCronState();
+
+    const addRes = await cronState.addJob("main default agent drift", { agentId: "ops" });
+    const jobId = expectCronJobIdFromResponse(addRes);
+
+    await writeCronConfig({
+      session: { mainKey: "main" },
+      agents: { defaults: { systemAgent: { agentId: "main" } }, entries: { main: {}, ops: {} } },
+      channels: { telegram: { botToken: "telegram-token" } },
+    });
+
+    const agentIds = Object.keys(cronState.getRuntimeConfig().agents?.entries ?? {});
+    expect(agentIds).toContain("main");
+    expect(agentIds).toContain("ops");
+    expect(cronState.cron.getDefaultAgentId()).toBe("main");
+
+    const before = await cronState.request("cron.get", { id: jobId });
+    const updateRes = await cronState.request("cron.update", {
+      id: jobId,
+      patch: {
+        name: "must not persist",
+        delivery: { mode: "announce", channel: "telegram", to: "19098680" },
+      },
+    });
+
+    expect(updateRes.ok).toBe(false);
+    expect(updateRes.error?.message).toContain("cron channel delivery config");
+    expect(await cronState.request("cron.get", { id: jobId })).toEqual(before);
+
+    const renamed = await cronState.request("cron.update", {
+      id: jobId,
+      patch: { name: "renamed after default drift" },
+    });
+    expect(renamed.ok).toBe(true);
+    expect(renamed.payload).toMatchObject({ name: "renamed after default drift", agentId: "ops" });
+
+    for (const bindingPatch of [
+      { agentId: "ops" },
+      { sessionTarget: "main" },
+      { payload: { kind: "systemEvent", text: "new work" } },
+    ]) {
+      const retargeted = await cronState.request("cron.update", {
+        id: jobId,
+        patch: { name: "retained explicit owner", ...bindingPatch },
+      });
+      expect(retargeted.ok, retargeted.error?.message).toBe(true);
+      expect(retargeted.payload).toMatchObject({
+        name: "retained explicit owner",
+        agentId: "ops",
+        sessionTarget: "main",
+      });
+      expect(await cronState.request("cron.get", { id: jobId })).toEqual(retargeted);
+    }
+  });
+
+  test("writes cron run history and auto-runs due jobs", async ({ signal }) => {
+    testState.cronEnabled = true;
+    await writeCronConfig({
+      agents: { defaults: { systemAgent: { agentId: "main" } }, entries: { main: {}, writer: {} } },
+    });
+    const events = createCronEventCollector(signal);
+    const cronState = await createDirectCronState({ broadcast: events["broadcast"] });
+
+    disposeCronEventConsumer = await installCronSystemEventConsumer();
+
+    const addRes = await cronState.addJob("log test");
+    const jobId = expectCronJobIdFromResponse(addRes);
+
+    const finishedRun = events.wait(
+      (payload) => payload?.jobId === jobId && payload?.action === "finished",
+    );
+    const runRes = await cronState.request("cron.run", { id: jobId, mode: "force" });
+    expect(runRes.ok).toBe(true);
+    expectEnqueuedRunPayload(runRes.payload);
+    const manualRunId = (runRes.payload as { runId?: unknown } | null)?.runId;
+    expect(typeof manualRunId).toBe("string");
+    const finishedPayload = await finishedRun;
+    expect(finishedPayload).toMatchObject({
+      jobId,
+      action: "finished",
+      status: "ok",
+      deliveryStatus: "not-requested",
+    });
+
+    const runsRes = await cronState.request("cron.runs", { id: jobId, limit: 50 });
+    expect(rows(runsRes).at(-1)).toMatchObject({
+      jobId,
+      jobName: "log test",
+      summary: "hello",
+      deliveryStatus: "not-requested",
+      runId: manualRunId,
+    });
+    const allRunsRes = await cronState.request("cron.runs", {
+      scope: "all",
+      limit: 50,
+      statuses: ["ok"],
+    });
+    expect(rows(allRunsRes)).toContainEqual(expect.objectContaining({ jobId }));
+
+    const writerAddResult = await cronState.cron.add(
+      makeCronJob("writer log test", {
+        agentId: "writer",
+        sessionTarget: "isolated",
+        payload: { kind: "agentTurn", message: "writer hello" },
+      }),
+    );
+    const writerJobId = ("job" in writerAddResult ? writerAddResult.job : writerAddResult).id;
+    const writerFinished = events.wait(
+      (payload) => payload?.jobId === writerJobId && payload?.action === "finished",
+    );
+    const writerRun = await cronState.request("cron.run", { id: writerJobId, mode: "force" });
+    expect(writerRun.ok).toBe(true);
+    await writerFinished;
+
+    const mainRuns = await cronState.request("cron.runs", { scope: "all", agentId: "main" });
+    const writerRuns = await cronState.request("cron.runs", { scope: "all", agentId: "writer" });
+    expect(rows(mainRuns)).not.toContainEqual(expect.objectContaining({ jobId: writerJobId }));
+    expect(rows(writerRuns)).toContainEqual(expect.objectContaining({ jobId: writerJobId }));
+
+    const removeWriter = await cronState.request("cron.remove", { id: writerJobId });
+    expect(removeWriter.ok).toBe(true);
+    expect(readCronRunRecordsForTests(writerJobId)).toEqual([
+      expect.objectContaining({ jobId: writerJobId, agentId: "writer" }),
+    ]);
+    const retainedWriterRuns = await cronState.request("cron.runs", {
+      scope: "all",
+      agentId: "writer",
+    });
+    expect(retainedWriterRuns.payload).toMatchObject({
+      entries: [expect.objectContaining({ jobId: writerJobId })],
+      total: 1,
+    });
+
+    const statusRes = await cronState.request("cron.status", {});
+    expect(statusRes.ok).toBe(true);
+    expect(statusRes.payload).toMatchObject({
+      enabled: true,
+      storePath: expect.stringContaining("openclaw.sqlite"),
+    });
+
+    // Exercise live dispatch; overdue work at startup intentionally waits for recovery pacing.
+    await cronState.cron.start();
+    const autoRes = await cronState.addJob("auto run test", {
+      schedule: { kind: "at", at: new Date(Date.now() - 1).toISOString() },
+      payload: { kind: "systemEvent", text: "auto" },
+    });
+    const autoJobId = expectCronJobIdFromResponse(autoRes);
+
+    const autoFinished = events.wait(
+      (payload) => payload?.jobId === autoJobId && payload?.action === "finished",
+    );
+    await autoFinished;
+    const autoRuns = rows(await cronState.request("cron.runs", { id: autoJobId, limit: 10 }));
+    expect(autoRuns.at(-1)).toMatchObject({ jobId: autoJobId });
   }, 45_000);
 
-  test("posts webhooks for delivery mode and legacy notify fallback only when summary exists", async () => {
-    const legacyNotifyJob = {
-      id: "legacy-notify-job",
-      name: "legacy notify job",
-      enabled: true,
-      notify: true,
-      createdAtMs: Date.now(),
-      updatedAtMs: Date.now(),
-      schedule: { kind: "every", everyMs: 60_000 },
-      sessionTarget: "main",
-      wakeMode: "next-heartbeat",
-      payload: { kind: "systemEvent", text: "legacy webhook" },
-      state: {},
-    };
-    const { prevSkipCron } = await setupCronTestRun({
-      tempPrefix: "openclaw-gw-cron-webhook-",
-      cronEnabled: false,
-      jobs: [legacyNotifyJob],
+  test("bundled plugin runtime runs enabled automations and skips disabled ones", async ({
+    signal,
+  }) => {
+    testState.cronEnabled = true;
+    const events = createCronEventCollector(signal);
+    const cronState = await createDirectCronState({ broadcast: events["broadcast"] });
+    disposeCronEventConsumer = await installCronSystemEventConsumer();
+
+    const addRes = await cronState.addJob("plugin runtime nudge", {
+      schedule: { kind: "cron", expr: "0 3 1 1 *", tz: "America/Los_Angeles" },
+      payload: { kind: "systemEvent", text: "plugin runtime nudge" },
+    });
+    const jobId = expectCronJobIdFromResponse(addRes);
+    const finishedRun = events.wait(
+      (payload) => payload.jobId === jobId && payload.action === "finished",
+    );
+    const runtime = createPluginRuntime();
+    const context = {
+      trackExecution: trackAsyncWork,
+      cron: cronState.cron,
+      cronStorePath: cronState.storePath,
+      logGateway: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      getRuntimeConfig: cronState.getRuntimeConfig,
+    } as never;
+
+    const runThroughPlugin = async (id: string) =>
+      await withPluginRuntimeGatewayRequestScope(
+        {
+          context,
+          client: {
+            connect: { scopes: ["operator.read"] },
+            internal: {
+              agentRuntimeIdentity: {
+                kind: "agentRuntime",
+                agentId: "foreign-agent",
+                sessionKey: "agent:foreign-agent:main",
+                turnSourceAccountId: "default",
+              },
+            },
+          } as never,
+          isWebchatConnect: () => false,
+          pluginId: "workboard",
+          pluginOrigin: "bundled",
+        },
+        async () =>
+          await runtime.gateway.request(
+            "cron.run",
+            { id, mode: "if-enabled" },
+            { scopes: ["operator.admin"] },
+          ),
+      );
+
+    const runRes = await runThroughPlugin(jobId);
+
+    expect(runRes).toMatchObject({ ok: true, enqueued: true });
+    await expect(finishedRun).resolves.toMatchObject({ jobId, action: "finished", status: "ok" });
+    const runsRes = await cronState.request("cron.runs", { id: jobId, limit: 5 });
+    expect(rows(runsRes)).toEqual([expect.objectContaining({ jobId })]);
+
+    const disabledAddRes = await cronState.addJob("disabled plugin runtime nudge", {
+      enabled: false,
+      schedule: { kind: "cron", expr: "0 3 1 1 *", tz: "America/Los_Angeles" },
+      payload: { kind: "systemEvent", text: "disabled plugin runtime nudge" },
+    });
+    const disabledJobId = expectCronJobIdFromResponse(disabledAddRes);
+    await expect(runThroughPlugin(disabledJobId)).resolves.toMatchObject({
+      ok: true,
+      ran: false,
+      reason: "disabled",
+    });
+    const disabledRuns = await cronState.request("cron.runs", { id: disabledJobId, limit: 5 });
+    expect(rows(disabledRuns)).toEqual([]);
+  });
+
+  test("cron.run waitTimeoutMs returns the finished run, or only its runId when the wait ends first", async () => {
+    const held = holdIsolatedRun();
+    const { request, add, waitForJob } = await startCronClient();
+    const jobId = await add("waited job", {
+      sessionTarget: "isolated",
+      payloadText: "report",
+      delivery: { mode: "none" },
     });
 
-    const configPath = process.env.OPENCLAW_CONFIG_PATH;
-    expect(typeof configPath).toBe("string");
-    await fs.mkdir(path.dirname(configPath as string), { recursive: true });
-    await fs.writeFile(
-      configPath as string,
-      JSON.stringify(
-        {
-          cron: {
-            webhook: "https://legacy.example.invalid/cron-finished",
-            webhookToken: "cron-webhook-token",
-          },
-        },
-        null,
-        2,
-      ),
-      "utf-8",
-    );
+    const pending = await request("cron.run", { id: jobId, waitTimeoutMs: 50 }, 5_000);
+    expect(pending.ok).toBe(true);
+    expect(pending.payload).toEqual({
+      ok: true,
+      enqueued: true,
+      runId: expect.any(String),
+      processInstanceId: getGatewayProcessInstanceId(),
+    });
+    await held.entered;
+    const slowFinished = waitForJob(jobId);
+    held.finish("late report");
+    await slowFinished;
+
+    cronIsolatedRun.mockResolvedValueOnce({ status: "ok", summary: "waited report" });
+    const done = await request("cron.run", { id: jobId, waitTimeoutMs: 10_000 }, 15_000);
+    expect(done.ok).toBe(true);
+    const runId = expectEnqueuedRunPayload(done.payload);
+    expect(done.payload).toMatchObject({
+      run: { runId, status: "ok", completionStatus: "succeeded", summary: "waited report" },
+    });
+  });
+
+  test("returns already-running without starting background work", async () => {
+    const held = holdIsolatedRun();
+
+    const { request, add, waitForJob } = await startCronClient();
+
+    // Minimal Gateway startup skips cron recovery; finish it before the timed requests.
+    const { getGatewayLifecycleRuntime } = await import("./server-lifecycle-runtime-context.js");
+    const runtime = expectDefined(getGatewayLifecycleRuntime(), "Gateway runtime");
+    const resolveContext = expectDefined(getGatewayContextResolver(runtime), "Gateway context");
+    await expectDefined(resolveContext(), "Gateway context").cron.start();
+
+    const jobId = await add("busy job", {
+      sessionTarget: "isolated",
+      payloadText: "still busy",
+      delivery: { mode: "none" },
+    });
+    const startedRun = waitForJob(jobId, "started");
+    const firstRunRes = await request("cron.run", { id: jobId, mode: "force" }, 1_000);
+    expect(firstRunRes.ok).toBe(true);
+    expectEnqueuedRunPayload(firstRunRes.payload);
+    await Promise.all([startedRun, held.entered]);
+    expect(cronIsolatedRun).toHaveBeenCalledTimes(1);
+
+    const secondRunRes = await request("cron.run", { id: jobId, mode: "force" }, 1_000);
+    expect(secondRunRes.ok).toBe(true);
+    expect(secondRunRes.payload).toEqual({
+      ok: true,
+      ran: false,
+      reason: "already-running",
+      processInstanceId: getGatewayProcessInstanceId(),
+    });
+    expect(cronIsolatedRun).toHaveBeenCalledTimes(1);
+
+    const finishedRun = waitForJob(jobId);
+    held.finish("busy done");
+    await finishedRun;
+  });
+
+  test("posts authenticated primary and completion webhooks", async () => {
+    await writeCronConfig({
+      cron: { webhookToken: "cron-webhook-token", failureAlert: { after: 1 } },
+    });
 
     fetchWithSsrFGuardMock.mockClear();
 
-    const { server, ws } = await startServerWithClient();
-    await connectOk(ws);
+    const { request, add, run } = await startCronClient();
 
-    try {
-      const invalidWebhookRes = await rpcReq(ws, "cron.add", {
-        name: "invalid webhook",
-        enabled: true,
-        schedule: { kind: "every", everyMs: 60_000 },
-        sessionTarget: "main",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "systemEvent", text: "invalid" },
-        delivery: { mode: "webhook", to: "ftp://example.invalid/cron-finished" },
-      });
-      expect(invalidWebhookRes.ok).toBe(false);
+    disposeCronEventConsumer = await installCronSystemEventConsumer("send webhook");
 
-      const notifyJobId = await addWebhookCronJob({
-        ws,
-        name: "webhook enabled",
-        delivery: { mode: "webhook", to: "https://example.invalid/cron-finished" },
-      });
-      await runCronJobForce(ws, notifyJobId);
+    const notifyJobId = await add("webhook enabled", {
+      delivery: { mode: "webhook", to: "https://example.invalid/cron-finished" },
+    });
+    const notifyFinished = await run(notifyJobId);
+    const notifyCall = expectWebhook(
+      0,
+      "https://example.invalid/cron-finished",
+      notifyJobId,
+      "send webhook",
+    );
+    expect(notifyCall.headers.get("Content-Type")).toBe("application/json");
+    expect(notifyFinished).toMatchObject({
+      status: "ok",
+      delivered: true,
+      deliveryStatus: "delivered",
+    });
 
-      await waitForCondition(
-        () => fetchWithSsrFGuardMock.mock.calls.length === 1,
-        CRON_WAIT_TIMEOUT_MS,
-      );
-      const notifyCall = getWebhookCall(0);
-      expect(notifyCall.url).toBe("https://example.invalid/cron-finished");
-      expect(notifyCall.init.method).toBe("POST");
-      expect(notifyCall.init.headers?.Authorization).toBe("Bearer cron-webhook-token");
-      expect(notifyCall.init.headers?.["Content-Type"]).toBe("application/json");
-      const notifyBody = notifyCall.body;
-      expect(notifyBody.action).toBe("finished");
-      expect(notifyBody.jobId).toBe(notifyJobId);
+    const notifyRuns = await request("cron.runs", { id: notifyJobId, limit: 10 });
+    expect(rows(notifyRuns).at(-1)).toMatchObject({
+      deliveryStatus: "delivered",
+    });
 
-      const legacyRunRes = await rpcReq(
-        ws,
-        "cron.run",
-        { id: "legacy-notify-job", mode: "force" },
-        20_000,
-      );
-      expect(legacyRunRes.ok).toBe(true);
-      await waitForCondition(
-        () => fetchWithSsrFGuardMock.mock.calls.length === 2,
-        CRON_WAIT_TIMEOUT_MS,
-      );
-      const legacyCall = getWebhookCall(1);
-      expect(legacyCall.url).toBe("https://legacy.example.invalid/cron-finished");
-      expect(legacyCall.init.method).toBe("POST");
-      expect(legacyCall.init.headers?.Authorization).toBe("Bearer cron-webhook-token");
-      const legacyBody = legacyCall.body;
-      expect(legacyBody.action).toBe("finished");
-      expect(legacyBody.jobId).toBe("legacy-notify-job");
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(1);
 
-      const silentRes = await rpcReq(ws, "cron.add", {
-        name: "webhook disabled",
-        enabled: true,
-        schedule: { kind: "every", everyMs: 60_000 },
-        sessionTarget: "main",
-        wakeMode: "next-heartbeat",
-        payload: { kind: "systemEvent", text: "do not send" },
-      });
-      expect(silentRes.ok).toBe(true);
-      const silentJobIdValue = (silentRes.payload as { id?: unknown } | null)?.id;
-      const silentJobId = typeof silentJobIdValue === "string" ? silentJobIdValue : "";
-      expect(silentJobId.length > 0).toBe(true);
-
-      const silentRunRes = await rpcReq(ws, "cron.run", { id: silentJobId, mode: "force" }, 20_000);
-      expect(silentRunRes.ok).toBe(true);
-      await yieldToEventLoop();
-      await yieldToEventLoop();
-      expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
-
-      fetchWithSsrFGuardMock.mockClear();
-      cronIsolatedRun.mockResolvedValueOnce({ status: "error", summary: "delivery failed" });
-      const failureDestJobId = await addWebhookCronJob({
-        ws,
-        name: "failure destination webhook",
-        sessionTarget: "isolated",
-        delivery: {
-          mode: "announce",
-          channel: "telegram",
-          to: "19098680",
-          failureDestination: {
-            mode: "webhook",
-            to: "https://example.invalid/failure-destination",
-          },
+    const completionJobId = await add("announce plus completion webhook", {
+      sessionTarget: "isolated",
+      delivery: {
+        mode: "announce",
+        completionDestination: {
+          mode: "webhook",
+          to: "https://example.invalid/completion-destination",
         },
-      });
-      await runCronJobForce(ws, failureDestJobId);
-      await waitForCondition(
-        () => fetchWithSsrFGuardMock.mock.calls.length === 1,
-        CRON_WAIT_TIMEOUT_MS,
-      );
-      const failureDestCall = getWebhookCall(0);
-      expect(failureDestCall.url).toBe("https://example.invalid/failure-destination");
-      const failureDestBody = failureDestCall.body;
-      expect(failureDestBody.message).toBe(
-        'Cron job "failure destination webhook" failed: unknown error',
-      );
-
-      cronIsolatedRun.mockResolvedValueOnce({ status: "ok", summary: "" });
-      const noSummaryJobId = await addWebhookCronJob({
-        ws,
-        name: "webhook no summary",
-        sessionTarget: "isolated",
-        delivery: { mode: "webhook", to: "https://example.invalid/cron-finished" },
-      });
-      await runCronJobForce(ws, noSummaryJobId);
-      await yieldToEventLoop();
-      await yieldToEventLoop();
-      expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(1);
-    } finally {
-      await cleanupCronTestRun({ ws, server, prevSkipCron });
-    }
+      },
+    });
+    await run(completionJobId);
+    expectWebhook(1, "https://example.invalid/completion-destination", completionJobId, "ok");
   }, 60_000);
 
-  test("ignores non-string cron.webhookToken values without crashing webhook delivery", async () => {
-    const { prevSkipCron } = await setupCronTestRun({
-      tempPrefix: "openclaw-gw-cron-webhook-secretinput-",
-      cronEnabled: false,
-    });
-
-    const configPath = process.env.OPENCLAW_CONFIG_PATH;
-    expect(typeof configPath).toBe("string");
-    await fs.mkdir(path.dirname(configPath as string), { recursive: true });
-    await fs.writeFile(
-      configPath as string,
-      JSON.stringify(
-        {
-          cron: {
-            webhookToken: {
-              opaque: true,
-            },
-          },
-        },
-        null,
-        2,
-      ),
-      "utf-8",
-    );
+  test("omits raw summaries from failed cron webhook payloads", async () => {
+    await writeCronConfig({ cron: { webhookToken: "cron-webhook-token" } });
 
     fetchWithSsrFGuardMock.mockClear();
+    const { add, run } = await startCronClient();
 
-    const { server, ws } = await startServerWithClient();
-    await connectOk(ws);
-
-    try {
-      const notifyJobId = await addWebhookCronJob({
-        ws,
-        name: "webhook secretinput object",
-        delivery: { mode: "webhook", to: "https://example.invalid/cron-finished" },
-      });
-      await runCronJobForce(ws, notifyJobId);
-
-      await waitForCondition(
-        () => fetchWithSsrFGuardMock.mock.calls.length === 1,
-        CRON_WAIT_TIMEOUT_MS,
-      );
-      const [notifyArgs] = fetchWithSsrFGuardMock.mock.calls[0] as unknown as [
-        {
-          url?: string;
-          init?: {
-            method?: string;
-            headers?: Record<string, string>;
-          };
-        },
-      ];
-      expect(notifyArgs.url).toBe("https://example.invalid/cron-finished");
-      expect(notifyArgs.init?.method).toBe("POST");
-      expect(notifyArgs.init?.headers?.Authorization).toBeUndefined();
-      expect(notifyArgs.init?.headers?.["Content-Type"]).toBe("application/json");
-    } finally {
-      await cleanupCronTestRun({ ws, server, prevSkipCron });
-    }
+    const rawSummary = [
+      "stdout:",
+      "To sign in, use a web browser to open https://microsoft.com/devicelogin",
+      "and enter the code ABCD-1234 to authenticate.",
+    ].join("\n");
+    cronIsolatedRun.mockResolvedValueOnce({
+      status: "error",
+      error: "command exited with code 7",
+      summary: rawSummary,
+      diagnostics: {
+        summary: rawSummary,
+        entries: [
+          {
+            ts: 123,
+            source: "exec",
+            severity: "error",
+            message: rawSummary,
+          },
+        ],
+      },
+    });
+    const directJobId = await add("failed direct webhook", {
+      sessionTarget: "isolated",
+      delivery: { mode: "webhook", to: "https://example.invalid/failed-direct" },
+    });
+    await run(directJobId);
+    const directCall = getWebhookCall(0);
+    expect(directCall.url).toBe("https://example.invalid/failed-direct");
+    expect(directCall.headers.get("Authorization")).toBe("Bearer cron-webhook-token");
+    expect(directCall.body).toMatchObject({
+      action: "finished",
+      jobId: directJobId,
+      status: "error",
+      error: "command exited with code 7",
+    });
+    expect(directCall.body).not.toHaveProperty("summary");
+    expect(directCall.body).not.toHaveProperty("diagnostics");
+    expect(JSON.stringify(directCall.body)).not.toContain("ABCD-1234");
   }, 45_000);
+
+  test("persists settled failure-alert outcomes for cron get and list", async ({ signal }) => {
+    // Delivery persistence is independent of cold fallback-session creation and runtime preparation.
+    testState.sessionStorePath = path.join(caseDir, "sessions.json");
+    await writeSessionStore({
+      entries: { main: { sessionId: "cron-failure-alert-session", updatedAt: Date.now() } },
+    });
+    const { request, add, ws } = await startCronClient();
+    await prepareGatewayReplyRuntimeForTest({ force: true });
+
+    for (const outcome of ["delivered", "failed", "unreached"] as const) {
+      const error = outcome === "failed" ? "alert transport rejected" : "adapter_returned_no_send";
+      if (outcome === "failed") {
+        fetchWithSsrFGuardMock.mockRejectedValueOnce(new Error(error));
+      } else if (outcome === "unreached") {
+        sendCronAnnouncePayloadStrictMock.mockImplementationOnce(async (params) => {
+          params.onDeliveryState?.("not-delivered");
+          return { status: "suppressed", reason: "adapter_returned_no_send" };
+        });
+      }
+      cronIsolatedRun.mockResolvedValueOnce({ status: "error", error: "job failed" });
+      const jobId = await add(`${outcome} failure alert`, {
+        sessionTarget: "isolated",
+        delivery: { mode: "none" },
+        failureAlert:
+          outcome === "unreached"
+            ? { after: 1, mode: "announce", channel: "telegram", to: "123" }
+            : { after: 1, mode: "webhook", to: `https://example.invalid/${outcome}-failure-alert` },
+      });
+      await runCronJobAndWaitForFailureAlert(ws, jobId, {
+        fallback: outcome !== "delivered",
+        signal,
+      });
+      const expected = {
+        lastFailureNotificationDelivered: outcome === "delivered",
+        lastFailureNotificationDeliveryStatus:
+          outcome === "delivered" ? "delivered" : "not-delivered",
+        ...(outcome === "delivered"
+          ? {}
+          : { lastFailureNotificationDeliveryError: expect.stringContaining(error) }),
+      };
+      const getResult = await request("cron.get", { id: jobId });
+      expect(getResult.payload).toMatchObject(expected);
+      for (const compact of [false, true]) {
+        const listResult = await request("cron.list", {
+          compact,
+          includeDeliveryPreviews: false,
+        });
+        const listed = rows(listResult, "jobs").find((job) => job.id === jobId);
+        expect(listed).toMatchObject(expected);
+      }
+    }
+    await vi.waitFor(() => expect(getActiveGatewayRootWorkCount()).toBe(0));
+  }, 45_000);
+  test("rejects malformed cron payload and trigger scripts before persistence", async () => {
+    testState.cronEnabled = true;
+    const cronState = await createDirectCronState();
+
+    const response = await cronState.addJob("malformed script", {
+      sessionTarget: "isolated",
+      wakeMode: "now",
+      payload: { kind: "script", script: "const x = ;" },
+    });
+
+    expect(response.ok).toBe(false);
+    expect(response.error?.code).toBe("INVALID_REQUEST");
+    expect(response.error?.message).toContain(
+      "cron script payload has a syntax error: Unexpected token (line 1, column 10)",
+    );
+
+    const triggerInput = makeCronJob("condition watcher", {
+      wakeMode: "now",
+      payload: { kind: "systemEvent", text: "changed" },
+    });
+    const invalidTrigger = { script: "const x = ;" };
+    const expectedTriggerError =
+      "cron trigger script has a syntax error: Unexpected token (line 1, column 10)";
+    const invalidCreate = await cronState.request("cron.add", {
+      ...triggerInput,
+      trigger: invalidTrigger,
+    });
+
+    expect(invalidCreate.ok).toBe(false);
+    expect(invalidCreate.error).toMatchObject({
+      code: "INVALID_REQUEST",
+      message: expect.stringContaining(expectedTriggerError),
+    });
+    expect((await loadCronStore(cronState.storePath)).jobs).toEqual([]);
+
+    const validTrigger = { script: "return { fire: true }" };
+    const created = await cronState.request("cron.add", { ...triggerInput, trigger: validTrigger });
+    const jobId = expectCronJobIdFromResponse(created);
+    const invalidUpdate = await cronState.request("cron.update", {
+      id: jobId,
+      patch: { trigger: invalidTrigger },
+    });
+
+    expect(invalidUpdate.ok).toBe(false);
+    expect(invalidUpdate.error).toMatchObject({
+      code: "INVALID_REQUEST",
+      message: expect.stringContaining(expectedTriggerError),
+    });
+    expect((await loadCronStore(cronState.storePath)).jobs).toEqual([
+      expect.objectContaining({ id: jobId, trigger: validTrigger }),
+    ]);
+  });
+
+  registerCronRepairCases(() => caseDir, startCronClient, sendCronAnnouncePayloadStrictMock);
+
+  test("explains how to keep an automation after its destination gains a worktree", async () => {
+    const ownerKey = "agent:main:dashboard:cron-workspace-owner";
+    const targetKey = "agent:main:dashboard:cron-workspace-target";
+    const foreignTarget = `session:${targetKey}`;
+    const ownerTarget = `session:${ownerKey}`;
+    testState.sessionStorePath = path.join(caseDir, "sessions.json");
+    await writeSessionStore({
+      agentId: "main",
+      entries: {
+        [ownerKey]: { sessionId: "workspace-owner", updatedAt: Date.now() },
+        [targetKey]: { sessionId: "workspace-target", updatedAt: Date.now() },
+      },
+    });
+    const { request } = await startCronClient();
+    const job = makeCronJob("workspace target validation", {
+      schedule: { kind: "every", everyMs: 3_600_000 },
+      sessionTarget: foreignTarget,
+      payload: { kind: "agentTurn", message: "Check the dashboard." },
+      delivery: { mode: "none" },
+      owner: { agentId: "main", sessionKey: ownerKey },
+    });
+    const id = expectCronJobIdFromResponse(await request("cron.add", job));
+    await writeSessionStore({
+      agentId: "main",
+      entries: {
+        [targetKey]: {
+          sessionId: "workspace-target",
+          updatedAt: Date.now(),
+          worktree: {
+            id: "workspace-target-tree",
+            branch: "workspace-target-tree",
+            repoRoot: caseDir,
+          },
+        },
+      },
+    });
+    const refused = {
+      ok: false,
+      error: {
+        code: "INVALID_REQUEST",
+        message: expect.stringContaining(
+          "Edit it to run there or choose “Its own session” instead.",
+        ),
+      },
+    };
+    expect(await request("cron.add", job)).toMatchObject(refused);
+    expect(await request("cron.update", { id, patch: { enabled: false } })).toMatchObject({
+      ok: true,
+    });
+    expect(await request("cron.update", { id, patch: { enabled: true } })).toMatchObject(refused);
+    expect(await request("cron.get", { id })).toMatchObject({
+      ok: true,
+      payload: { id, sessionTarget: foreignTarget, enabled: false },
+    });
+    expect(
+      await request("cron.update", { id, patch: { sessionTarget: ownerTarget, enabled: true } }),
+    ).toMatchObject({ ok: true, payload: { id, sessionTarget: ownerTarget, enabled: true } });
+  });
+
+  test.for(["success", "error"] as const)(
+    "sends one owner-topic repair, then one alert when the failure repeats (turn %s)",
+    { timeout: 45_000 },
+    async (outcome, { signal }) => {
+      testState.cronEnabled = true;
+      const group = "-100155462274";
+      const ownerSessionKey = `agent:main:telegram:group:${group}:topic:42`;
+      const hour = new Date().getUTCHours();
+      testState.sessionStorePath = path.join(caseDir, "sessions.json");
+      await writeSessionStore({
+        agentId: "main",
+        entries: {
+          [ownerSessionKey]: {
+            sessionId: "owner-topic-session",
+            updatedAt: Date.now(),
+            chatType: "group",
+            deliveryContext: { channel: "telegram", to: group, threadId: 42 },
+            lastChannel: "telegram",
+            lastTo: group,
+            lastThreadId: 42,
+          },
+        },
+      });
+      const { request, run } = await startCronClient();
+      // The retired heartbeat is an ordinary automation; its window and target must
+      // not constrain an independent repair turn in the owner's conversation.
+      const proactive = await request(
+        "cron.add",
+        makeCronJob("Independent periodic check", {
+          schedule: { kind: "every", everyMs: 3_600_000 },
+          sessionTarget: "isolated",
+          payload: { kind: "agentTurn", message: "Check pending work." },
+          delivery: { mode: "none" },
+          activeHours: {
+            start: `${String((hour + 2) % 24).padStart(2, "0")}:00`,
+            end: `${String((hour + 3) % 24).padStart(2, "0")}:00`,
+            timezone: "UTC",
+          },
+          idleOnly: true,
+        }),
+      );
+      expect(proactive.ok, JSON.stringify(proactive.error ?? null)).toBe(true);
+      await prepareGatewayReplyRuntimeForTest({ force: true });
+      const repairTurnStarted = createDeferred();
+      const finishRepairTurn = createDeferred();
+      // A repair's runtime error stays out of the owner chat; the next alert escalates.
+      const chatDelivery = vi.spyOn(routedReplies, "routePreparedReply");
+      const repairTurn = installCronRepairTurn(async () => {
+        repairTurnStarted.resolve();
+        await finishRepairTurn.promise;
+        return outcome === "error" ? { error: "The model provider timed out." } : "NO_REPLY";
+      });
+      cronIsolatedRun.mockResolvedValue({ status: "error", error: "scripts/sync.md is missing" });
+      const added = await request(
+        "cron.add",
+        makeCronJob("meeting sync", {
+          sessionTarget: "isolated",
+          wakeMode: "now",
+          payload: { kind: "agentTurn", message: "Follow scripts/sync.md." },
+          delivery: { mode: "announce", channel: "telegram", to: group, threadId: 42 },
+          owner: { agentId: "main", sessionKey: ownerSessionKey },
+        }),
+      );
+      expect(added.ok, JSON.stringify(added.error ?? null)).toBe(true);
+      const jobId = expectCronJobIdFromResponse(added);
+
+      try {
+        await run(jobId);
+
+        await withinTest(repairTurnStarted.promise, signal);
+        expect(gatewayReplyMock).toHaveBeenCalledOnce();
+        // The owner topic's own session and route, as a host system turn: no periodic-job session.
+        expect(repairTurn.context()).toMatchObject({
+          SessionKey: ownerSessionKey,
+          InternalTurnSource: "event",
+          InputProvenance: { kind: "internal_system", sourceTool: "cron_failure_repair" },
+          OriginatingChannel: "telegram",
+          OriginatingTo: group,
+          MessageThreadId: 42,
+          BodyForAgent: expect.stringContaining("Automation repair request from the scheduler"),
+        });
+        expect(sendCronAnnouncePayloadStrictMock).not.toHaveBeenCalled();
+
+        // The next failure means the repair did not work: the user hears once, even while the
+        // repair turn still works (accepted edge for jobs that run faster than their repair).
+        await run(jobId);
+        await vi.waitFor(() => expect(sendCronAnnouncePayloadStrictMock).toHaveBeenCalledOnce());
+        expect(cronIsolatedRun).toHaveBeenCalledTimes(2);
+      } finally {
+        finishRepairTurn.resolve();
+      }
+      expect(chatDelivery).not.toHaveBeenCalled();
+      chatDelivery.mockRestore();
+      // Then the same failure stays quiet until its daily reminder.
+      await run(jobId);
+      expect(sendCronAnnouncePayloadStrictMock).toHaveBeenCalledOnce();
+      expect(gatewayReplyMock).toHaveBeenCalledOnce();
+    },
+  );
 });

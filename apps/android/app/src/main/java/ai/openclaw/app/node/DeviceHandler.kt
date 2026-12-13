@@ -1,10 +1,14 @@
 package ai.openclaw.app.node
 
-import android.Manifest
+import ai.openclaw.app.BuildConfig
+import ai.openclaw.app.SensitiveFeatureConfig
+import ai.openclaw.app.gateway.InvokeResult
+import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -14,17 +18,115 @@ import android.os.Environment
 import android.os.PowerManager
 import android.os.StatFs
 import android.os.SystemClock
-import androidx.core.content.ContextCompat
-import ai.openclaw.app.BuildConfig
-import ai.openclaw.app.gateway.GatewaySession
-import java.util.Locale
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import java.util.Locale
+import kotlin.math.roundToInt
 
-class DeviceHandler(
+private const val DEFAULT_DEVICE_APPS_LIMIT = 100
+private const val MAX_DEVICE_APPS_LIMIT = 200
+private const val DEVICE_APPS_SYSTEM_FLAGS =
+  ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+private val NETWORK_TRANSPORTS =
+  listOf(
+    NetworkCapabilities.TRANSPORT_WIFI to "wifi",
+    NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
+    NetworkCapabilities.TRANSPORT_ETHERNET to "wired",
+  )
+
+internal fun isSystemDeviceApp(appInfo: ApplicationInfo): Boolean = (appInfo.flags and DEVICE_APPS_SYSTEM_FLAGS) != 0
+
+@Serializable
+internal data class DeviceAppEntry(
+  val label: String,
+  val packageName: String,
+  val system: Boolean,
+  val enabled: Boolean,
+  val launchable: Boolean,
+)
+
+internal interface DeviceAppSource {
+  fun listApps(includeNonLaunchable: Boolean): List<DeviceAppEntry>
+}
+
+private class AndroidDeviceAppSource(
   private val appContext: Context,
+) : DeviceAppSource {
+  override fun listApps(includeNonLaunchable: Boolean): List<DeviceAppEntry> {
+    val packageManager = appContext.packageManager
+    val launcherIntent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
+    val launchablePackages =
+      packageManager
+        .queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+        .asSequence()
+        .mapNotNull {
+          it.activityInfo
+            ?.packageName
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+        }.toSet()
+
+    val appInfos =
+      if (includeNonLaunchable) {
+        visibleInstalledApplications(packageManager)
+      } else {
+        launchablePackages.mapNotNull { packageName ->
+          runCatching { packageManager.getApplicationInfo(packageName, 0) }.getOrNull()
+        }
+      }
+
+    return appInfos
+      .asSequence()
+      .mapNotNull { appInfo ->
+        appInfo.packageName
+          ?.trim()
+          ?.takeIf(String::isNotEmpty)
+          ?.let { packageName ->
+            val label = packageManager.getApplicationLabel(appInfo).toString().trim()
+            DeviceAppEntry(
+              label = label.ifEmpty { packageName },
+              packageName = packageName,
+              system = isSystemDeviceApp(appInfo),
+              enabled = appInfo.enabled,
+              launchable = packageName in launchablePackages,
+            )
+          }
+      }.distinctBy { it.packageName }
+      .sortedWith(compareBy<DeviceAppEntry> { it.label.lowercase() }.thenBy { it.packageName })
+      .toList()
+  }
+
+  @SuppressLint("QueryPermissionsNeeded")
+  private fun visibleInstalledApplications(packageManager: PackageManager): List<ApplicationInfo> {
+    // Android package visibility intentionally bounds this result to packages the app can see.
+    // OpenClaw should not request QUERY_ALL_PACKAGES for this optional device-context surface.
+    return packageManager.getInstalledApplications(PackageManager.MATCH_ALL)
+  }
+}
+
+class DeviceHandler internal constructor(
+  private val appContext: Context,
+  private val smsEnabled: Boolean = SensitiveFeatureConfig.smsEnabled,
+  private val callLogEnabled: Boolean = SensitiveFeatureConfig.callLogEnabled,
+  private val photosEnabled: Boolean = SensitiveFeatureConfig.photosEnabled,
+  backgroundLocationEnabled: Boolean = SensitiveFeatureConfig.backgroundLocationEnabled,
+  private val appSource: DeviceAppSource = AndroidDeviceAppSource(appContext),
+  private val permissionSnapshot: () -> AndroidPermissionSnapshot = {
+    readAndroidPermissionSnapshot(
+      context = appContext,
+      smsEnabled = smsEnabled,
+      callLogEnabled = callLogEnabled,
+      photosEnabled = photosEnabled,
+      backgroundLocationEnabled = backgroundLocationEnabled,
+    )
+  },
 ) {
   private data class BatterySnapshot(
     val status: Int,
@@ -33,20 +135,43 @@ class DeviceHandler(
     val temperatureC: Double?,
   )
 
-  fun handleDeviceStatus(_paramsJson: String?): GatewaySession.InvokeResult {
-    return GatewaySession.InvokeResult.ok(statusPayloadJson())
-  }
+  fun handleDeviceStatus(_paramsJson: String?): InvokeResult = InvokeResult.ok(statusPayloadJson())
 
-  fun handleDeviceInfo(_paramsJson: String?): GatewaySession.InvokeResult {
-    return GatewaySession.InvokeResult.ok(infoPayloadJson())
-  }
+  fun handleDeviceInfo(_paramsJson: String?): InvokeResult = InvokeResult.ok(infoPayloadJson())
 
-  fun handleDevicePermissions(_paramsJson: String?): GatewaySession.InvokeResult {
-    return GatewaySession.InvokeResult.ok(permissionsPayloadJson())
-  }
+  fun handleDevicePermissions(_paramsJson: String?): InvokeResult = InvokeResult.ok(permissionsPayloadJson())
 
-  fun handleDeviceHealth(_paramsJson: String?): GatewaySession.InvokeResult {
-    return GatewaySession.InvokeResult.ok(healthPayloadJson())
+  fun handleDeviceHealth(_paramsJson: String?): InvokeResult = InvokeResult.ok(healthPayloadJson())
+
+  fun handleDeviceApps(paramsJson: String?): InvokeResult {
+    val params = parseJsonParamsObject(paramsJson)
+    val includeSystem = parseJsonBooleanFlag(params, "includeSystem") ?: false
+    val includeDisabled = parseJsonBooleanFlag(params, "includeDisabled") ?: false
+    val includeNonLaunchable = parseJsonBooleanFlag(params, "includeNonLaunchable") ?: false
+    val query = parseJsonString(params, "query")?.trim()?.takeIf { it.isNotEmpty() }
+    val limit = (parseJsonInt(params, "limit") ?: DEFAULT_DEVICE_APPS_LIMIT).coerceIn(1, MAX_DEVICE_APPS_LIMIT)
+    val matchingApps =
+      appSource
+        .listApps(includeNonLaunchable = includeNonLaunchable)
+        .asSequence()
+        .filter { includeSystem || !it.system }
+        .filter { includeDisabled || it.enabled }
+        .filter { app ->
+          query == null || app.label.contains(query, ignoreCase = true) || app.packageName.contains(query, ignoreCase = true)
+        }.toList()
+    val limitedApps = matchingApps.take(limit)
+
+    return InvokeResult.ok(
+      buildJsonObject {
+        put("count", JsonPrimitive(limitedApps.size))
+        put("totalMatched", JsonPrimitive(matchingApps.size))
+        put("truncated", JsonPrimitive(matchingApps.size > limitedApps.size))
+        put("visibility", JsonPrimitive(if (includeNonLaunchable) "android-visible" else "launcher"))
+        put("includeSystem", JsonPrimitive(includeSystem))
+        put("includeDisabled", JsonPrimitive(includeDisabled))
+        put("apps", Json.encodeToJsonElement(limitedApps))
+      }.toString(),
+    )
   }
 
   private fun statusPayloadJson(): String {
@@ -59,50 +184,33 @@ class DeviceHandler(
     val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
     val activeNetwork = connectivity?.activeNetwork
     val caps = activeNetwork?.let { connectivity.getNetworkCapabilities(it) }
+    // elapsedRealtime is monotonic device uptime, not wall-clock time.
     val uptimeSeconds = SystemClock.elapsedRealtime() / 1_000.0
 
     return buildJsonObject {
-      put(
-        "battery",
-        buildJsonObject {
-          battery.levelFraction?.let { put("level", JsonPrimitive(it)) }
-          put("state", JsonPrimitive(mapBatteryState(battery.status)))
-          put("lowPowerModeEnabled", JsonPrimitive(powerManager?.isPowerSaveMode == true))
-        },
-      )
-      put(
-        "thermal",
-        buildJsonObject {
-          put("state", JsonPrimitive(mapThermalState(powerManager)))
-        },
-      )
-      put(
-        "storage",
-        buildJsonObject {
-          put("totalBytes", JsonPrimitive(totalBytes))
-          put("freeBytes", JsonPrimitive(freeBytes))
-          put("usedBytes", JsonPrimitive(usedBytes))
-        },
-      )
-      put(
-        "network",
-        buildJsonObject {
-          put("status", JsonPrimitive(mapNetworkStatus(caps)))
-          put(
-            "isExpensive",
-            JsonPrimitive(
-              caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)?.not() ?: false,
-            ),
-          )
-          put(
-            "isConstrained",
-            JsonPrimitive(
-              caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)?.not() ?: false,
-            ),
-          )
-          put("interfaces", networkInterfacesJson(caps))
-        },
-      )
+      putJsonObject("battery") {
+        // The shared battery contract uses a 0.0–1.0 fraction; levelPercent mirrors it as 0–100.
+        battery.levelFraction?.let {
+          put("level", it)
+          put("levelPercent", (it * 100.0).roundToInt())
+        }
+        put("state", mapBatteryState(battery.status))
+        put("lowPowerModeEnabled", powerManager?.isPowerSaveMode == true)
+      }
+      putJsonObject("thermal") {
+        put("state", mapThermalState(powerManager))
+      }
+      putJsonObject("storage") {
+        put("totalBytes", totalBytes)
+        put("freeBytes", freeBytes)
+        put("usedBytes", usedBytes)
+      }
+      putJsonObject("network") {
+        put("status", mapNetworkStatus(caps))
+        put("isExpensive", caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)?.not() ?: false)
+        put("isConstrained", caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)?.not() ?: false)
+        put("interfaces", networkInterfacesJson(caps))
+      }
       put("uptimeSeconds", JsonPrimitive(uptimeSeconds))
     }.toString()
   }
@@ -111,116 +219,54 @@ class DeviceHandler(
     val model = Build.MODEL?.trim().orEmpty()
     val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
     val modelIdentifier = Build.DEVICE?.trim().orEmpty()
-    val systemVersion = Build.VERSION.RELEASE?.trim().orEmpty()
+    val systemVersion =
+      Build.VERSION.RELEASE
+        ?.trim()
+        .orEmpty()
     val locale = Locale.getDefault().toLanguageTag().trim()
     val appVersion = BuildConfig.VERSION_NAME.trim()
-    val appBuild = BuildConfig.VERSION_CODE.toString()
 
     return buildJsonObject {
       put("deviceName", JsonPrimitive(model.ifEmpty { "Android" }))
-      put("modelIdentifier", JsonPrimitive(modelIdentifier.ifEmpty { listOf(manufacturer, model).filter { it.isNotEmpty() }.joinToString(" ") }))
+      put(
+        "modelIdentifier",
+        JsonPrimitive(modelIdentifier.ifEmpty { listOf(manufacturer, model).filter { it.isNotEmpty() }.joinToString(" ") }),
+      )
       put("systemName", JsonPrimitive("Android"))
       put("systemVersion", JsonPrimitive(systemVersion.ifEmpty { Build.VERSION.SDK_INT.toString() }))
       put("appVersion", JsonPrimitive(appVersion.ifEmpty { "dev" }))
-      put("appBuild", JsonPrimitive(appBuild.ifEmpty { "0" }))
+      put("appBuild", JsonPrimitive(BuildConfig.VERSION_CODE.toString()))
       put("locale", JsonPrimitive(locale.ifEmpty { Locale.getDefault().toString() }))
     }.toString()
   }
 
   private fun permissionsPayloadJson(): String {
+    val snapshot = permissionSnapshot()
     val canSendSms = appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
-    val notificationAccess = DeviceNotificationListenerService.isAccessEnabled(appContext)
-    val photosGranted =
-      if (Build.VERSION.SDK_INT >= 33) {
-        hasPermission(Manifest.permission.READ_MEDIA_IMAGES)
-      } else {
-        hasPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-      }
-    val motionGranted = hasPermission(Manifest.permission.ACTIVITY_RECOGNITION)
-    val notificationsGranted =
-      if (Build.VERSION.SDK_INT >= 33) {
-        hasPermission(Manifest.permission.POST_NOTIFICATIONS)
-      } else {
-        true
-      }
+    val smsAvailable = smsEnabled && canSendSms
     return buildJsonObject {
-      put(
-        "permissions",
-        buildJsonObject {
-          put(
-            "camera",
-            permissionStateJson(
-              granted = hasPermission(Manifest.permission.CAMERA),
-              promptableWhenDenied = true,
-            ),
-          )
-          put(
-            "microphone",
-            permissionStateJson(
-              granted = hasPermission(Manifest.permission.RECORD_AUDIO),
-              promptableWhenDenied = true,
-            ),
-          )
-          put(
-            "location",
-            permissionStateJson(
-              granted =
-                hasPermission(Manifest.permission.ACCESS_FINE_LOCATION) ||
-                  hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION),
-              promptableWhenDenied = true,
-            ),
-          )
-          put(
-            "sms",
-            permissionStateJson(
-              granted = hasPermission(Manifest.permission.SEND_SMS) && canSendSms,
-              promptableWhenDenied = canSendSms,
-            ),
-          )
-          put(
-            "notificationListener",
-            permissionStateJson(
-              granted = notificationAccess,
-              promptableWhenDenied = true,
-            ),
-          )
-          put(
-            "notifications",
-            permissionStateJson(
-              granted = notificationsGranted,
-              promptableWhenDenied = true,
-            ),
-          )
-          put(
-            "photos",
-            permissionStateJson(
-              granted = photosGranted,
-              promptableWhenDenied = true,
-            ),
-          )
-          put(
-            "contacts",
-            permissionStateJson(
-              granted = hasPermission(Manifest.permission.READ_CONTACTS),
-              promptableWhenDenied = true,
-            ),
-          )
-          put(
-            "calendar",
-            permissionStateJson(
-              granted = hasPermission(Manifest.permission.READ_CALENDAR),
-              promptableWhenDenied = true,
-            ),
-          )
-          put(
-            "motion",
-            permissionStateJson(
-              granted = motionGranted,
-              promptableWhenDenied = true,
-            ),
-          )
-        },
-      )
+      putJsonObject("permissions") {
+        putPermission("camera", snapshot.camera)
+        putPermission("microphone", snapshot.microphone)
+        putPermission("location", snapshot.location)
+        putJsonObject("sms") {
+          // A partial grant is usable, but the other SMS permission can still be requested.
+          val granted = smsAvailable && (snapshot.smsSend || snapshot.smsRead)
+          put("status", if (granted) "granted" else "denied")
+          put("promptable", smsAvailable && (!snapshot.smsSend || !snapshot.smsRead))
+          putJsonObject("capabilities") {
+            putPermission("send", snapshot.smsSend, smsAvailable)
+            putPermission("read", snapshot.smsRead, smsAvailable)
+          }
+        }
+        putPermission("notificationListener", snapshot.notificationListener)
+        putPermission("notifications", snapshot.notifications)
+        putPermission("photos", snapshot.photos, photosEnabled)
+        putPermission("contacts", snapshot.contactsRead && snapshot.contactsWrite)
+        putPermission("calendar", snapshot.calendarRead && snapshot.calendarWrite)
+        putPermission("callLog", snapshot.callLog, callLogEnabled)
+        putPermission("motion", snapshot.motion)
+      }
     }.toString()
   }
 
@@ -232,6 +278,7 @@ class DeviceHandler(
       if (currentNowUa == null || currentNowUa == Long.MIN_VALUE) {
         null
       } else {
+        // BatteryManager reports microamps; expose milliamps in the gateway payload.
         currentNowUa.toDouble() / 1_000.0
       }
 
@@ -246,46 +293,35 @@ class DeviceHandler(
     val memoryPressure = mapMemoryPressure(totalRamBytes, availableRamBytes, lowMemory)
 
     return buildJsonObject {
-      put(
-        "memory",
-        buildJsonObject {
-          put("pressure", JsonPrimitive(memoryPressure))
-          put("totalRamBytes", JsonPrimitive(totalRamBytes))
-          put("availableRamBytes", JsonPrimitive(availableRamBytes))
-          put("usedRamBytes", JsonPrimitive(usedRamBytes))
-          put("thresholdBytes", JsonPrimitive(memoryInfo.threshold.coerceAtLeast(0L)))
-          put("lowMemory", JsonPrimitive(lowMemory))
-        },
-      )
-      put(
-        "battery",
-        buildJsonObject {
-          put("state", JsonPrimitive(mapBatteryState(battery.status)))
-          put("chargingType", JsonPrimitive(mapChargingType(battery.plugged)))
-          battery.temperatureC?.let { put("temperatureC", JsonPrimitive(it)) }
-          currentNowMa?.let { put("currentMa", JsonPrimitive(it)) }
-        },
-      )
-      put(
-        "power",
-        buildJsonObject {
-          put("dozeModeEnabled", JsonPrimitive(powerManager?.isDeviceIdleMode == true))
-          put("lowPowerModeEnabled", JsonPrimitive(powerManager?.isPowerSaveMode == true))
-        },
-      )
-      put(
-        "system",
-        buildJsonObject {
-          Build.VERSION.SECURITY_PATCH
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { put("securityPatchLevel", JsonPrimitive(it)) }
-        },
-      )
+      putJsonObject("memory") {
+        put("pressure", memoryPressure)
+        put("totalRamBytes", totalRamBytes)
+        put("availableRamBytes", availableRamBytes)
+        put("usedRamBytes", usedRamBytes)
+        put("thresholdBytes", memoryInfo.threshold.coerceAtLeast(0L))
+        put("lowMemory", lowMemory)
+      }
+      putJsonObject("battery") {
+        put("state", mapBatteryState(battery.status))
+        put("chargingType", mapChargingType(battery.plugged))
+        battery.temperatureC?.let { put("temperatureC", it) }
+        currentNowMa?.let { put("currentMa", it) }
+      }
+      putJsonObject("power") {
+        put("dozeModeEnabled", powerManager?.isDeviceIdleMode == true)
+        put("lowPowerModeEnabled", powerManager?.isPowerSaveMode == true)
+      }
+      putJsonObject("system") {
+        Build.VERSION.SECURITY_PATCH
+          ?.trim()
+          ?.takeIf { it.isNotEmpty() }
+          ?.let { put("securityPatchLevel", it) }
+      }
     }.toString()
   }
 
   private fun readBatterySnapshot(): BatterySnapshot {
+    // ACTION_BATTERY_CHANGED is sticky; registerReceiver(null, ...) reads the last system snapshot.
     val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     val status =
       intent?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
@@ -312,34 +348,37 @@ class DeviceHandler(
     return rawLevel.toDouble() / rawScale.toDouble()
   }
 
-  private fun mapBatteryState(status: Int): String {
-    return when (status) {
+  private fun mapBatteryState(status: Int): String =
+    when (status) {
       BatteryManager.BATTERY_STATUS_CHARGING -> "charging"
       BatteryManager.BATTERY_STATUS_FULL -> "full"
       BatteryManager.BATTERY_STATUS_DISCHARGING, BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "unplugged"
       else -> "unknown"
     }
-  }
 
-  private fun mapChargingType(plugged: Int): String {
-    return when (plugged) {
+  private fun mapChargingType(plugged: Int): String =
+    when (plugged) {
       BatteryManager.BATTERY_PLUGGED_AC -> "ac"
       BatteryManager.BATTERY_PLUGGED_USB -> "usb"
       BatteryManager.BATTERY_PLUGGED_WIRELESS -> "wireless"
       BatteryManager.BATTERY_PLUGGED_DOCK -> "dock"
       else -> "none"
     }
-  }
 
   private fun mapThermalState(powerManager: PowerManager?): String {
     val thermal = powerManager?.currentThermalStatus ?: return "nominal"
     return when (thermal) {
       PowerManager.THERMAL_STATUS_NONE, PowerManager.THERMAL_STATUS_LIGHT -> "nominal"
+
       PowerManager.THERMAL_STATUS_MODERATE -> "fair"
+
       PowerManager.THERMAL_STATUS_SEVERE -> "serious"
+
       PowerManager.THERMAL_STATUS_CRITICAL,
       PowerManager.THERMAL_STATUS_EMERGENCY,
-      PowerManager.THERMAL_STATUS_SHUTDOWN -> "critical"
+      PowerManager.THERMAL_STATUS_SHUTDOWN,
+      -> "critical"
+
       else -> "nominal"
     }
   }
@@ -348,27 +387,34 @@ class DeviceHandler(
     if (caps == null) return "unsatisfied"
     return when {
       caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> "satisfied"
+
+      // Internet without validation mirrors iOS "requiresConnection" for captive or unproven networks.
       caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> "requiresConnection"
+
       else -> "unsatisfied"
     }
   }
 
-  private fun permissionStateJson(granted: Boolean, promptableWhenDenied: Boolean) =
-    buildJsonObject {
-      put("status", JsonPrimitive(if (granted) "granted" else "denied"))
-      put("promptable", JsonPrimitive(!granted && promptableWhenDenied))
+  private fun JsonObjectBuilder.putPermission(
+    key: String,
+    granted: Boolean,
+    promptableWhenDenied: Boolean = true,
+  ) {
+    putJsonObject(key) {
+      put("status", if (granted) "granted" else "denied")
+      put("promptable", !granted && promptableWhenDenied)
     }
-
-  private fun hasPermission(permission: String): Boolean {
-    return (
-      ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
-      )
   }
 
-  private fun mapMemoryPressure(totalBytes: Long, availableBytes: Long, lowMemory: Boolean): String {
+  private fun mapMemoryPressure(
+    totalBytes: Long,
+    availableBytes: Long,
+    lowMemory: Boolean,
+  ): String {
     if (totalBytes <= 0L) return if (lowMemory) "critical" else "unknown"
     if (lowMemory) return "critical"
     val freeRatio = availableBytes.toDouble() / totalBytes.toDouble()
+    // Thresholds intentionally mirror coarse OS health labels instead of exact memory pressure.
     return when {
       freeRatio <= 0.05 -> "critical"
       freeRatio <= 0.15 -> "high"
@@ -380,19 +426,8 @@ class DeviceHandler(
   private fun networkInterfacesJson(caps: NetworkCapabilities?) =
     buildJsonArray {
       if (caps == null) return@buildJsonArray
-      var hasKnownTransport = false
-      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-        hasKnownTransport = true
-        add(JsonPrimitive("wifi"))
-      }
-      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-        hasKnownTransport = true
-        add(JsonPrimitive("cellular"))
-      }
-      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-        hasKnownTransport = true
-        add(JsonPrimitive("wired"))
-      }
-      if (!hasKnownTransport) add(JsonPrimitive("other"))
+      val interfaces = NETWORK_TRANSPORTS.filter { (transport, _) -> caps.hasTransport(transport) }
+      if (interfaces.isEmpty()) add(JsonPrimitive("other"))
+      interfaces.forEach { (_, name) -> add(JsonPrimitive(name)) }
     }
 }

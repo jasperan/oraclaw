@@ -1,0 +1,639 @@
+import { recordChannelActivity } from "openclaw/plugin-sdk/channel-activity-runtime";
+import {
+  projectChannelCommandText,
+  classifyChannelInboundEvent,
+  recordChannelBotPairLoopAndCheckSuppression,
+  resolveUnmentionedGroupInboundPolicy,
+  toHistoryMediaEntries,
+  toInboundMediaFactsWithMetadata,
+} from "openclaw/plugin-sdk/channel-inbound";
+import { isRecentOutboundMessageIdentity } from "openclaw/plugin-sdk/channel-outbound";
+import { hasControlCommand } from "openclaw/plugin-sdk/command-detection";
+import { isAbortRequestText } from "openclaw/plugin-sdk/command-primitives-runtime";
+import { normalizeCommandBody } from "openclaw/plugin-sdk/command-surface";
+import { mimeTypeFromFilePath } from "openclaw/plugin-sdk/media-mime";
+import { parseDateStringTimestampMs } from "openclaw/plugin-sdk/number-runtime";
+import { createChannelHistoryWindow } from "openclaw/plugin-sdk/reply-history";
+import { getChildLogger, logVerbose } from "openclaw/plugin-sdk/runtime-env";
+import { enqueueRoutedSystemEvent } from "openclaw/plugin-sdk/system-event-runtime";
+import { MessageType } from "../internal/discord.js";
+import { resolveDiscordMentionPolicy } from "./allow-list.js";
+import { discordRouteMentionRegexes, resolveDiscordMessageAddress } from "./message-address.js";
+import { resolveDiscordMessageChannelId } from "./message-channel-info.js";
+import { hasDiscordOtherAddress } from "./message-debounce.js";
+import { resolveDiscordMessageStickers } from "./message-forwarded.js";
+import {
+  prepareDiscordMessageAccess,
+  type PreparedDiscordMessageAccess,
+} from "./message-handler.admission.js";
+import { resolveDiscordDmPreflightAccess } from "./message-handler.dm-preflight.js";
+import type { DiscordHistoryEntry } from "./message-handler.history.js";
+import { hydrateDiscordMessageIfNeeded } from "./message-handler.hydration.js";
+import {
+  isBoundThreadBotSystemMessage,
+  isDiscordThreadChannelMessage,
+  shouldIgnoreBoundThreadWebhookMessage,
+} from "./message-handler.preflight-helpers.js";
+import { buildDiscordPreflightHistoryEntry } from "./message-handler.preflight-history.js";
+import { resolveDiscordPreflightPluralKitInfo } from "./message-handler.preflight-pluralkit.js";
+import {
+  loadPreflightAudioRuntime,
+  loadSystemEventsRuntime,
+} from "./message-handler.preflight-runtime.js";
+import { resolveDiscordMessageLocation } from "./message-handler.preflight-thread.js";
+import type {
+  DiscordMessagePreflightContext,
+  DiscordMessagePreflightParams,
+} from "./message-handler.preflight.types.js";
+import { resolveDiscordPreflightRoute } from "./message-handler.routing-preflight.js";
+import { resolveDiscordMessageBatchMedia, resolveMediaList } from "./message-media.js";
+import {
+  resolveDiscordMessageBatchText,
+  resolveDiscordMessageBatchCommandSource,
+} from "./message-text.js";
+import { resolveDiscordSenderIdentity, resolveDiscordWebhookId } from "./sender-identity.js";
+import {
+  DISCORD_ATTACHMENT_IDLE_TIMEOUT_MS,
+  DISCORD_ATTACHMENT_TOTAL_TIMEOUT_MS,
+} from "./timeouts.js";
+
+const DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS = 4;
+const DISCORD_HISTORY_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+const DISCORD_HISTORY_MEDIA_IDLE_TIMEOUT_MS = 1_000;
+const DISCORD_HISTORY_MEDIA_TOTAL_TIMEOUT_MS = 3_000;
+
+function isDiscordImageAttachmentCandidate(attachment: {
+  content_type?: string | null;
+  filename?: string | null;
+  url?: string | null;
+}) {
+  const contentType = attachment.content_type?.split(";")[0]?.trim().toLowerCase();
+  if (contentType?.startsWith("image/")) {
+    return true;
+  }
+  return Boolean(
+    mimeTypeFromFilePath(attachment.filename)?.startsWith("image/") ||
+    mimeTypeFromFilePath(attachment.url)?.startsWith("image/"),
+  );
+}
+
+async function resolveDiscordHistoryMediaForPendingRecord(params: {
+  preflight: DiscordMessagePreflightParams;
+  message: DiscordMessagePreflightContext["message"];
+}) {
+  const imageAttachments = (params.message.attachments ?? [])
+    .filter(isDiscordImageAttachmentCandidate)
+    .slice(0, DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS);
+  const stickers = resolveDiscordMessageStickers(params.message).slice(
+    0,
+    Math.max(0, DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS - imageAttachments.length),
+  );
+  if (imageAttachments.length === 0 && stickers.length === 0) {
+    return [];
+  }
+  const mediaList = await resolveMediaList(
+    { attachments: imageAttachments, stickers },
+    Math.min(params.preflight.mediaMaxBytes, DISCORD_HISTORY_MEDIA_MAX_BYTES),
+    {
+      fetchImpl: params.preflight.discordRestFetch,
+      ssrfPolicy: params.preflight.cfg.browser?.ssrfPolicy,
+      readIdleTimeoutMs: DISCORD_HISTORY_MEDIA_IDLE_TIMEOUT_MS,
+      totalTimeoutMs: DISCORD_HISTORY_MEDIA_TOTAL_TIMEOUT_MS,
+      abortSignal: params.preflight.abortSignal,
+    },
+  );
+  return (await toInboundMediaFactsWithMetadata(mediaList, { messageId: params.message.id })).map(
+    (media) => Object.assign({}, media, { kind: media.kind ?? "image" }),
+  );
+}
+
+export async function preflightDiscordMessage(
+  params: DiscordMessagePreflightParams,
+): Promise<DiscordMessagePreflightContext | null> {
+  if (params.abortSignal?.aborted || params.isPolicyCurrent?.() === false) {
+    return null;
+  }
+  const logger = getChildLogger({ module: "discord-auto-reply" });
+  let message = params.data.message;
+  const author = params.data.author;
+  if (!author) {
+    return null;
+  }
+  const messageChannelId = resolveDiscordMessageChannelId({
+    message,
+    eventChannelId: params.data.channel_id,
+  });
+  if (!messageChannelId) {
+    logVerbose(`discord: drop message ${message.id} (missing channel id)`);
+    return null;
+  }
+
+  const allowBotsSetting = params.discordConfig?.allowBots ?? true;
+  const allowBotsMode =
+    allowBotsSetting === "mentions" ? "mentions" : allowBotsSetting ? "all" : "off";
+  if (params.botUserId && author.id === params.botUserId) {
+    // Always ignore own messages to prevent self-reply loops
+    return null;
+  }
+
+  const hydratedSources: Awaited<ReturnType<typeof hydrateDiscordMessageIfNeeded>>[] = [];
+  // The admitted event stays last so batch IDs and reply references do not change.
+  for (const source of params.batch ?? [{ message, kind: undefined }]) {
+    hydratedSources.push(
+      source.kind
+        ? source
+        : await hydrateDiscordMessageIfNeeded({
+            client: params.client,
+            message: source.message,
+            messageChannelId,
+          }),
+    );
+    if (params.abortSignal?.aborted || params.isPolicyCurrent?.() === false) {
+      return null;
+    }
+  }
+  const messages = hydratedSources.map((source) => source.message);
+  message = messages.at(-1)!;
+
+  const pluralkitConfig = params.discordConfig?.pluralkit;
+  const webhookId = resolveDiscordWebhookId(message);
+  // Shared turn admission cannot undo pending history recorded by channel preflight.
+  // Consult the same generic registry before mention/history drops can admit an echo.
+  if (
+    isRecentOutboundMessageIdentity({
+      channel: "discord",
+      accountId: params.accountId,
+      conversationId: messageChannelId,
+      messageId: message.id,
+      ...(webhookId ? { sourceId: webhookId } : {}),
+    })
+  ) {
+    logVerbose(`discord: drop recent outbound echo message ${message.id}`);
+    return null;
+  }
+  const location = await resolveDiscordMessageLocation(params, message, messageChannelId);
+  if (!location || params.abortSignal?.aborted || params.isPolicyCurrent?.() === false) {
+    return null;
+  }
+  const {
+    isGuildMessage,
+    channelInfo,
+    isGroupDm,
+    isDirectMessage,
+    channelName,
+    threadChannel,
+    threadParentId,
+    threadParentName,
+    threadParentType,
+  } = location;
+  const messageText = resolveDiscordMessageBatchText(messages, { includeForwarded: true });
+  // Only bot/webhook traffic can be rejected before canonical routing; ordinary
+  // messages should reach the single authoritative binding lookup below.
+  const injectedBoundThreadBinding =
+    !isDirectMessage && !isGroupDm && (webhookId || author.bot)
+      ? params.threadBindings.getByThreadId?.(messageChannelId)
+      : undefined;
+  const ignoreBoundThreadMessage = (
+    threadBinding: Parameters<typeof shouldIgnoreBoundThreadWebhookMessage>[0]["threadBinding"],
+    isBoundThreadSession: () => boolean,
+  ) => {
+    let reason: string;
+    if (
+      shouldIgnoreBoundThreadWebhookMessage({
+        threadId: messageChannelId,
+        webhookId,
+        threadBinding,
+      })
+    ) {
+      reason = "webhook echo";
+    } else if (
+      isBoundThreadBotSystemMessage({
+        isBoundThreadSession: isBoundThreadSession(),
+        isBotAuthor: Boolean(author.bot),
+        text: messageText,
+      })
+    ) {
+      reason = "bot system";
+    } else {
+      return false;
+    }
+    logVerbose(`discord: drop bound-thread ${reason} message ${message.id}`);
+    return true;
+  };
+  if (
+    ignoreBoundThreadMessage(
+      injectedBoundThreadBinding,
+      () =>
+        Boolean(injectedBoundThreadBinding) &&
+        isDiscordThreadChannelMessage({
+          isGuildMessage,
+          channelInfo,
+        }),
+    )
+  ) {
+    return null;
+  }
+  const pluralkitInfo = await resolveDiscordPreflightPluralKitInfo({
+    message,
+    webhookId,
+    config: pluralkitConfig,
+    abortSignal: params.abortSignal,
+  });
+  if (params.abortSignal?.aborted || params.isPolicyCurrent?.() === false) {
+    return null;
+  }
+  const sender = resolveDiscordSenderIdentity({
+    author,
+    member: params.data.member,
+    pluralkitInfo,
+  });
+
+  if (author.bot && allowBotsMode === "off" && !sender.isPluralKit) {
+    logVerbose("discord: drop bot message (allowBots=false)");
+    return null;
+  }
+  const data = message === params.data.message ? params.data : { ...params.data, message };
+
+  let messageAccess: PreparedDiscordMessageAccess | null = null;
+  if (isDirectMessage) {
+    const access = await resolveDiscordDmPreflightAccess({
+      preflight: params,
+      author,
+      sender,
+      conversationId: messageChannelId,
+    });
+    if (params.abortSignal?.aborted || params.isPolicyCurrent?.() === false) {
+      return null;
+    }
+    if (!access) {
+      return null;
+    }
+    messageAccess = access;
+  }
+
+  const botId = params.botUserId;
+  const commandSource = resolveDiscordMessageBatchCommandSource(messages);
+  const baseText = commandSource.text;
+  const commandBody = normalizeCommandBody(projectChannelCommandText(commandSource), {
+    preserveArguments: true,
+  });
+
+  recordChannelActivity({
+    channel: "discord",
+    accountId: params.accountId,
+    direction: "inbound",
+  });
+
+  // Routing inputs are payload-derived, but config must come from the boundary
+  // snapshot already threaded into the monitor path.
+  const memberRoleIds = Array.isArray(params.data.rawMember?.roles)
+    ? params.data.rawMember.roles
+    : [];
+  const routeState = await resolveDiscordPreflightRoute({
+    preflight: params,
+    author,
+    isDirectMessage,
+    isGroupDm,
+    messageChannelId,
+    memberRoleIds,
+    earlyThreadParentId: threadParentId,
+  });
+  if (params.isPolicyCurrent?.() === false) {
+    return null;
+  }
+  const {
+    conversationRuntime,
+    threadBinding,
+    configuredBinding,
+    boundSessionKey,
+    effectiveRoute,
+    baseSessionKey,
+  } = routeState;
+  const isBoundThreadSession = Boolean(threadBinding && threadChannel);
+  if (ignoreBoundThreadMessage(threadBinding, () => isBoundThreadSession)) {
+    return null;
+  }
+  const mentionRegexes = discordRouteMentionRegexes(
+    params,
+    effectiveRoute.agentId,
+    messageChannelId,
+  );
+  const requiresActiveBotMention =
+    author.bot === true && !sender.isPluralKit && allowBotsMode === "mentions";
+  if (
+    isGuildMessage &&
+    (message.type === MessageType.ChatInputCommand ||
+      message.type === MessageType.ContextMenuCommand)
+  ) {
+    logVerbose("discord: drop channel command message");
+    return null;
+  }
+
+  const hasControlCommandInMessage = hasControlCommand(commandBody, params.cfg);
+  messageAccess ??= await prepareDiscordMessageAccess(params, {
+    sender,
+    authorIsBot: author.bot === true,
+    memberRoleIds,
+    messageChannelId,
+    channelName,
+    guild: params.data.guild,
+    guildId: params.data.guild_id ?? undefined,
+    isGuildMessage,
+    isDirectMessage,
+    isGroupDm,
+    threadChannel,
+    threadParentId,
+    threadParentName,
+    hasControlCommand: hasControlCommandInMessage,
+  });
+  if (!messageAccess?.allowed) {
+    return null;
+  }
+  const { threadName, displayChannelSlug, guildSlug, channelConfig, guildInfo, allowTextCommands } =
+    messageAccess;
+  const commandAuthorized = messageAccess.ingress.commandAccess.authorized;
+
+  const historyEntry = buildDiscordPreflightHistoryEntry({
+    isGuildMessage,
+    historyLimit: params.historyLimit,
+    message,
+    messageText,
+    senderLabel: sender.label,
+    sender,
+    memberRoleIds,
+  });
+  const recordPendingHistoryEntry = async () => {
+    if (!historyEntry || params.historyLimit <= 0) {
+      return;
+    }
+    await createChannelHistoryWindow<DiscordHistoryEntry>({
+      historyMap: params.guildHistories,
+    }).recordWithMedia({
+      historyKey: messageChannelId,
+      entry: historyEntry,
+      limit: params.historyLimit,
+      mediaLimit: DISCORD_HISTORY_MEDIA_MAX_ATTACHMENTS,
+      messageId: message.id,
+      shouldRecord: () => !params.abortSignal?.aborted && params.isPolicyCurrent?.() !== false,
+      media: async () =>
+        toHistoryMediaEntries(
+          await resolveDiscordHistoryMediaForPendingRecord({ preflight: params, message }),
+          { messageId: message.id },
+        ),
+    });
+  };
+
+  const mentionPolicy = resolveDiscordMentionPolicy({
+    isGuildMessage,
+    isThread: Boolean(threadChannel),
+    botId,
+    threadOwnerId: threadChannel ? (threadChannel.ownerId ?? channelInfo?.ownerId) : undefined,
+    channelConfig,
+    guildInfo,
+  });
+  const shouldRequireMentionByConfig = mentionPolicy.requireMention;
+  const shouldRequireMention = shouldRequireMentionByConfig && !isBoundThreadSession;
+
+  // Only authorized guild senders should reach the expensive transcription path.
+  const { resolveDiscordPreflightAudioMentionContext } = await loadPreflightAudioRuntime();
+  if (params.isPolicyCurrent?.() === false) {
+    return null;
+  }
+  const { transcript: preflightTranscript } = await resolveDiscordPreflightAudioMentionContext({
+    message: messages.length === 1 ? message : { content: baseText },
+    chatType: isGroupDm ? "group" : isDirectMessage ? "direct" : "channel",
+    sessionKey: boundSessionKey || effectiveRoute.sessionKey,
+    shouldRequireMention: shouldRequireMention || requiresActiveBotMention,
+    mentionRegexes,
+    cfg: params.cfg,
+    abortSignal: params.abortSignal,
+  });
+  if (params.abortSignal?.aborted || params.isPolicyCurrent?.() === false) {
+    return null;
+  }
+
+  const hasAbortRequest = isAbortRequestText(commandBody);
+
+  const {
+    groupThread,
+    hasAnyMention,
+    meetsBotMentionRequirement,
+    wasMentioned,
+    canDetectMention,
+    mentionDecision,
+  } = resolveDiscordMessageAddress({
+    preflight: params,
+    location,
+    author,
+    hydratedSources,
+    route: routeState,
+    senderIsPluralKit: sender.isPluralKit,
+    requiresActiveBotMention,
+    mentionRegexes,
+    transcript: preflightTranscript,
+    mentionPolicy: { ...mentionPolicy, requireMention: shouldRequireMention },
+    allowTextCommands,
+    hasControlCommand: hasControlCommandInMessage,
+    commandAuthorized,
+  });
+  const effectiveWasMentioned = mentionDecision.effectiveWasMentioned;
+  const inboundEventKind = classifyChannelInboundEvent({
+    conversation: { kind: isDirectMessage ? "direct" : isGroupDm ? "group" : "channel" },
+    unmentionedGroupPolicy: resolveUnmentionedGroupInboundPolicy({
+      cfg: params.cfg,
+      agentId: effectiveRoute.agentId,
+    }),
+    wasMentioned: effectiveWasMentioned,
+    hasControlCommand: hasControlCommandInMessage,
+    hasAbortRequest,
+  });
+  if (isGuildMessage && shouldRequireMention && mentionDecision.shouldSkip) {
+    logger.info(
+      {
+        channelId: messageChannelId,
+        reason: "no-mention",
+      },
+      "discord: skipping guild message",
+    );
+    await recordPendingHistoryEntry();
+    return null;
+  }
+
+  if (!meetsBotMentionRequirement) {
+    logVerbose("discord: drop bot message (allowBots=mentions, missing mention)");
+    return null;
+  }
+  if (
+    isGuildMessage &&
+    messageAccess.ignoreOtherMentions &&
+    hasDiscordOtherAddress(message, botId) &&
+    !wasMentioned &&
+    !mentionDecision.implicitMention
+  ) {
+    logVerbose(
+      `discord: drop guild message (addressed to another identity, ignoreOtherMentions=true, botId=${botId})`,
+    );
+    await recordPendingHistoryEntry();
+    return null;
+  }
+
+  const systemGuild = params.data.guild;
+  const systemChannelName = channelName ?? messageChannelId;
+  const systemLocation = isDirectMessage
+    ? "DM"
+    : isGroupDm
+      ? `Group DM #${systemChannelName}`
+      : systemGuild?.name
+        ? `${systemGuild.name} #${systemChannelName}`
+        : `#${systemChannelName}`;
+  const { resolveDiscordSystemEvent } = await loadSystemEventsRuntime();
+  if (params.isPolicyCurrent?.() === false) {
+    return null;
+  }
+  const systemText = resolveDiscordSystemEvent(message, systemLocation);
+  if (systemText) {
+    enqueueRoutedSystemEvent(systemText, effectiveRoute, {
+      contextKey: `discord:system:${messageChannelId}:${message.id}`,
+    });
+    return null;
+  }
+
+  const hasNativeMedia =
+    (message.attachments?.length ?? 0) > 0 || resolveDiscordMessageStickers(message).length > 0;
+  if (!messageText && !hasNativeMedia) {
+    logVerbose(`discord: drop message ${message.id} (empty content)`);
+    return null;
+  }
+  if (configuredBinding) {
+    const ensured = await conversationRuntime.ensureConfiguredBindingRouteReady({
+      cfg: params.cfg,
+      bindingResolution: configuredBinding,
+    });
+    if (params.isPolicyCurrent?.() === false) {
+      return null;
+    }
+    if (!ensured.ok) {
+      logVerbose(
+        `discord: configured ACP binding unavailable for channel ${configuredBinding.record.conversation.conversationId}: ${ensured.error}`,
+      );
+      return null;
+    }
+  }
+
+  if (author.bot && !sender.isPluralKit && params.botUserId) {
+    const botLoopResult = recordChannelBotPairLoopAndCheckSuppression({
+      scopeId: params.accountId,
+      conversationId: messageChannelId,
+      senderId: author.id,
+      receiverId: params.botUserId,
+      config: params.discordConfig?.botLoopProtection,
+      defaultsConfig: params.cfg.channels?.defaults?.botLoopProtection,
+      defaultEnabled: true,
+      nowMs: parseDateStringTimestampMs(message.timestamp),
+    });
+    if (botLoopResult.suppressed) {
+      logVerbose(
+        `discord: bot-to-bot loop detected before media download, suppressing for ${Math.max(0, Math.ceil((botLoopResult.cooldownUntilMs - Date.now()) / 1000))}s`,
+      );
+      return null;
+    }
+  }
+
+  const guildId = isGuildMessage
+    ? (data.guild?.id ?? data.guild_id ?? message.guild_id)
+    : undefined;
+  const conversationAvatar =
+    isDirectMessage || guildId
+      ? params.avatarResolver?.resolve({
+          client: params.client,
+          conversationId: messageChannelId,
+          author,
+          ...(guildId ? { guildId } : {}),
+        })
+      : undefined;
+
+  // Discord CDN attachment URLs expire; download now (receipt time) instead
+  // of after the run queue, which may delay processing past the URL TTL.
+  const mediaResolveOptions = {
+    fetchImpl: params.discordRestFetch,
+    ssrfPolicy: params.cfg.browser?.ssrfPolicy,
+    readIdleTimeoutMs: DISCORD_ATTACHMENT_IDLE_TIMEOUT_MS,
+    totalTimeoutMs: DISCORD_ATTACHMENT_TOTAL_TIMEOUT_MS,
+    abortSignal: params.abortSignal,
+  };
+  const preparedMedia = await resolveDiscordMessageBatchMedia(
+    messages,
+    params.mediaMaxBytes,
+    mediaResolveOptions,
+  );
+  if (params.abortSignal?.aborted) {
+    return null;
+  }
+
+  return {
+    cfg: params.cfg,
+    client: params.client,
+    discordConfig: params.discordConfig,
+    accountId: params.accountId,
+    token: params.token,
+    runtime: params.runtime,
+    buildContext: params.buildContext,
+    botUserId: params.botUserId,
+    abortSignal: params.abortSignal,
+    isPolicyCurrent: params.isPolicyCurrent,
+    guildHistories: params.guildHistories,
+    historyLimit: params.historyLimit,
+    mediaMaxBytes: params.mediaMaxBytes,
+    textLimit: params.textLimit,
+    replyToMode: params.replyToMode,
+    ackReactionScope: params.ackReactionScope,
+    groupPolicy: params.groupPolicy,
+    turnAdoptionLifecycle: params.turnAdoptionLifecycle,
+    threadBindings: params.threadBindings,
+    discordRestFetch: params.discordRestFetch,
+    groupThread,
+    data,
+    message,
+    sourceMessageIds: messages.map((source) => source.id),
+    messageChannelId,
+    author,
+    sender,
+    canonicalMessageId: pluralkitInfo?.original?.trim() || undefined,
+    memberRoleIds,
+    channelInfo,
+    channelName,
+    isGuildMessage,
+    isDirectMessage,
+    isGroupDm,
+    commandAuthorized,
+    resolveChannelIngress: messageAccess.resolveChannelIngress,
+    baseText,
+    commandSource,
+    commandBody,
+    messageText,
+    ...(preflightTranscript !== undefined ? { preflightAudioTranscript: preflightTranscript } : {}),
+    preparedMedia,
+    conversationAvatar,
+    route: effectiveRoute,
+    threadBinding,
+    boundSessionKey: boundSessionKey || undefined,
+    guildInfo,
+    guildSlug,
+    threadChannel,
+    threadParentId,
+    threadParentName,
+    threadParentType,
+    threadName,
+    displayChannelSlug,
+    baseSessionKey,
+    channelConfig,
+    shouldRequireMention,
+    groupRequireMention: shouldRequireMentionByConfig,
+    hasAnyMention,
+    hasControlCommand: hasControlCommandInMessage,
+    shouldBypassMention: mentionDecision.shouldBypassMention,
+    effectiveWasMentioned,
+    inboundEventKind,
+    canDetectMention,
+  };
+}

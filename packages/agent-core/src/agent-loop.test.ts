@@ -1,0 +1,1172 @@
+import { setImmediate } from "node:timers/promises";
+import { createAssistantMessageEventStream } from "@openclaw/ai/event-stream";
+import { providerToolResultObserver } from "@openclaw/ai/internal/shared";
+import { Type } from "typebox";
+import { describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../../test/helpers/promise.js";
+import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.js";
+import {
+  captureAgent,
+  captureAgentLoop,
+  collectEvents,
+  config,
+  createTurnSequenceStream,
+  finishMessageStream,
+  makeAssistantMessage,
+  makeCall,
+  makeTool,
+  model,
+  reply,
+  toolResultMessages,
+  user,
+} from "./agent-loop.test-support.js";
+import { Agent } from "./agent.js";
+import { TRANSCRIPT_NOT_CONTINUABLE_ERROR_CODE } from "./errors.js";
+import {
+  acknowledgeInternalToolResult,
+  attachInternalToolExecutionPreparer,
+  attachInternalToolResultAcknowledgement,
+  attachInternalToolResultProvenance,
+  getInternalToolResultProvenance,
+} from "./internal-hooks.js";
+import type { AssistantMessage, Context, Message } from "./llm.js";
+import type {
+  AgentContext,
+  AgentEvent,
+  AgentLoopConfig,
+  AgentMessage,
+  AgentTool,
+  AgentToolResult,
+  StreamFn,
+} from "./types.js";
+
+function makeResult(): Extract<AgentMessage, { role: "toolResult" }> {
+  return {
+    role: "toolResult",
+    toolCallId: "call-ready",
+    toolName: "read",
+    content: [{ type: "text", text: "ready" }],
+    details: {},
+    isError: false,
+    timestamp: 1,
+  };
+}
+
+function captureTools(
+  tools: AgentTool[],
+  streamFn: StreamFn,
+  overrides: Partial<AgentLoopConfig> = {},
+  signal?: AbortSignal,
+) {
+  return captureAgentLoop(
+    [user()],
+    { systemPrompt: "", messages: [], tools },
+    { ...config, ...overrides },
+    signal,
+    streamFn,
+  );
+}
+
+describe("Agent lifecycle and continuation", () => {
+  it("persists and replays interruption guidance after Agent aborts a rejected run", async () => {
+    const started = createDeferred();
+    const agent = new Agent({
+      initialState: { model },
+      streamFn: async (_model, _context, options) => {
+        started.resolve();
+        await new Promise<void>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(new Error("provider aborted")), {
+            once: true,
+          });
+        });
+        throw new Error("unreachable");
+      },
+    });
+    const interrupted = agent.prompt("perform side effect");
+    await started.promise;
+    agent.abort();
+    await interrupted;
+    const guidance = { role: "custom", customType: "openclaw:turn-aborted" };
+    expect(agent.state.messages.at(-1)).toMatchObject(guidance);
+    let transformed: AgentMessage[] = [];
+    const requests: Message[][] = [];
+    agent.transformContext = async (messages) => {
+      transformed = messages;
+      return messages;
+    };
+    agent.streamFn = createTurnSequenceStream(
+      [[{ type: "text", text: "continued safely" }]],
+      requests,
+    );
+    await agent.prompt("continue");
+    expect(transformed).toContainEqual(expect.objectContaining(guidance));
+    expect(requests[0]).toContainEqual(
+      expect.objectContaining({
+        role: "user",
+        content: expect.arrayContaining([
+          expect.objectContaining({
+            type: "text",
+            text: expect.stringContaining("may have partially executed"),
+          }),
+        ]),
+      }),
+    );
+  });
+
+  it("keeps caller messages isolated for continuations", async () => {
+    const context: AgentContext = { systemPrompt: "", messages: [makeResult()] };
+    const originalMessages = context.messages;
+    const originalSnapshot = structuredClone(context.messages);
+    const events: AgentEvent[] = [];
+    const content: AssistantMessage["content"] = [{ type: "text", text: "new reply" }];
+    const messages = await runAgentLoopContinue(
+      context,
+      config,
+      (event) => {
+        events.push(event);
+      },
+      undefined,
+      () => reply(makeAssistantMessage(content)),
+    );
+    expect(context.messages).toBe(originalMessages);
+    expect(context.messages).toEqual(originalSnapshot);
+    expect(messages).toEqual([expect.objectContaining({ role: "assistant", content })]);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "message_end",
+        message: expect.objectContaining({ role: "assistant", content }),
+      }),
+    );
+  });
+
+  it.each(["runner", "Agent"] as const)(
+    "rejects an assistant-tail continuation through %s",
+    async (entry) => {
+      const messages = [makeAssistantMessage([{ type: "text", text: "done" }])];
+      const run =
+        entry === "runner"
+          ? runAgentLoopContinue({ systemPrompt: "", messages }, config, () => {})
+          : new Agent({
+              initialState: { messages },
+              streamFn: () => {
+                throw new Error("must not call provider");
+              },
+            }).continue();
+      await expect(run).rejects.toMatchObject({
+        code: TRANSCRIPT_NOT_CONTINUABLE_ERROR_CODE,
+        role: "assistant",
+      });
+    },
+  );
+});
+
+describe("deferred tool hydration", () => {
+  it.each(["missing", "mismatched"] as const)(
+    "rejects a %s deferred tool without executing it",
+    async (failure) => {
+      const execute = vi.fn(async () => ({ content: [], details: {} }));
+      const contexts: Context[] = [];
+      const resolveDeferredTool = vi.fn(() =>
+        failure === "missing" ? undefined : { ...makeTool("other_deferred"), execute },
+      );
+      const run = captureTools(
+        [],
+        createTurnSequenceStream(
+          [[makeCall("requested_deferred")], [{ type: "text", text: "done" }]],
+          [],
+          (context) => {
+            contexts.push({ ...context, tools: context.tools?.slice() });
+          },
+        ),
+        { resolveDeferredTool },
+      );
+      const messages = await run.result;
+      expect(resolveDeferredTool).toHaveBeenCalledTimes(1);
+      expect(execute).not.toHaveBeenCalled();
+      expect(contexts.map((context) => context.tools?.map((tool) => tool.name))).toEqual([[], []]);
+      expect(messages).toContainEqual(
+        expect.objectContaining({
+          role: "toolResult",
+          toolName: "requested_deferred",
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text:
+                failure === "missing"
+                  ? "Tool requested_deferred not found"
+                  : 'Deferred tool resolver returned "other_deferred" for requested "requested_deferred"',
+            },
+          ],
+        }),
+      );
+    },
+  );
+});
+
+describe("agentLoop tool termination", () => {
+  it.each(["responseId", "turnId"] as const)(
+    "carries the issuing assistant %s on completions with reused call ids",
+    async (identityField) => {
+      const executed: string[] = [];
+      const responses = [1, 2].map((turn) =>
+        Object.assign(makeAssistantMessage([makeCall("lookup", "lookup_0")]), {
+          responseId: identityField === "responseId" ? ` response-${turn} ` : "  ",
+          turnId: ` turn-${turn} `,
+        }),
+      );
+      const events = await collectEvents(
+        captureTools([makeTool("lookup", executed)], () =>
+          reply(responses.shift() ?? makeAssistantMessage([{ type: "text", text: "done" }])),
+        ),
+      );
+
+      expect(executed).toEqual(["lookup", "lookup"]);
+      expect(events.filter((event) => event.type === "tool_execution_end")).toMatchObject([
+        {
+          toolCallId: "lookup_0",
+          assistantTurnId: identityField === "responseId" ? "response-1" : "turn-1",
+          isError: false,
+        },
+        {
+          toolCallId: "lookup_0",
+          assistantTurnId: identityField === "responseId" ? "response-2" : "turn-2",
+          isError: false,
+        },
+      ]);
+    },
+  );
+
+  it("stops pre-admission validation after cancellation and aborts the untouched tail", async () => {
+    const controller = new AbortController();
+    const executed: string[] = [];
+    const resolverCalls: string[] = [];
+    let streamCalls = 0;
+    const streamFn = createTurnSequenceStream(
+      [
+        [
+          makeCall("d_first_tool", "d-first"),
+          makeCall("d_second_tool", "d-second"),
+          makeCall("d_third_tool", "d-third"),
+        ],
+      ],
+      [],
+      () => {
+        streamCalls += 1;
+        if (streamCalls > 1) {
+          throw new Error("model was called after abort");
+        }
+      },
+    );
+    const events = await collectEvents(
+      captureTools(
+        [],
+        streamFn,
+        {
+          resolveDeferredTool: async ({ toolCall }) => {
+            resolverCalls.push(toolCall.name);
+            if (toolCall.name === "d_first_tool") {
+              controller.abort(new Error("user aborted"));
+            }
+            return makeTool(toolCall.name, executed);
+          },
+        },
+        controller.signal,
+      ),
+    );
+
+    expect(streamCalls).toBe(1);
+    expect(resolverCalls).toEqual(["d_first_tool"]);
+    expect(executed).toEqual([]);
+    const toolResults = toolResultMessages(events);
+    expect(toolResults).toHaveLength(3);
+    for (const toolResult of toolResults) {
+      expect(toolResult).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: "Operation aborted" }],
+      });
+    }
+  });
+
+  it("marks the assistant turn and forwards a hosted search to the run observer", async () => {
+    const search = { toolName: "web_search", resultContentSource: "network" } as const;
+    const observe = vi.fn();
+    const agent = new Agent({
+      initialState: { model },
+      streamFn: (_model, _context, options) => {
+        providerToolResultObserver.get(options)?.(search);
+        return reply(makeAssistantMessage([{ type: "text", text: "search complete" }]));
+      },
+    });
+    providerToolResultObserver.set(agent, observe);
+    await agent.prompt("search");
+
+    expect(observe).toHaveBeenCalledExactlyOnceWith(search);
+    expect(agent.state.messages.at(-1)).toMatchObject({
+      role: "assistant",
+      __openclaw: { turnTainted: true },
+    });
+  });
+
+  it.each([{ source: "network" as const, tainted: true }])(
+    "persists $source tool-result taint through the assistant turn",
+    async ({ source, tainted }) => {
+      const tool: AgentTool = {
+        ...makeTool("fetch"),
+        ...(source ? { resultContentSource: source } : {}),
+      };
+      const streamFn = createTurnSequenceStream([
+        [{ type: "toolCall", id: "call-fetch", name: tool.name, arguments: {} }],
+        [{ type: "text", text: "stored result" }],
+      ]);
+
+      const run = captureTools([tool], streamFn, {}, undefined);
+      await collectEvents(run);
+      const messages = await run.result;
+      const toolResult = messages.find((message) => message.role === "toolResult");
+      const assistant = messages.findLast(
+        (message): message is AssistantMessage => message.role === "assistant",
+      );
+      const metadata = (message: AgentMessage | undefined) =>
+        message ? (message as unknown as Record<string, unknown>)["__openclaw"] : undefined;
+
+      expect(metadata(toolResult)).toEqual(
+        tainted ? { resultContentSource: "network" } : undefined,
+      );
+      expect(metadata(assistant)).toEqual(tainted ? { turnTainted: true } : undefined);
+    },
+  );
+
+  it.each(["execute", "prepare", "immediate", "after-call"] as const)(
+    "preserves only operation-owned error provenance at %s",
+    async (phase) => {
+      const provenance = { source: "operation-effect-proof" };
+      const failure = attachInternalToolResultProvenance(
+        new Error("operation rejected"),
+        provenance,
+      );
+      const tool: AgentTool = {
+        ...makeTool("operation"),
+        execute: async () => {
+          if (phase === "execute") {
+            throw failure;
+          }
+          return { content: [{ type: "text", text: "completed" }], details: {} };
+        },
+      };
+      if (phase === "prepare" || phase === "immediate") {
+        attachInternalToolExecutionPreparer(tool, async () => {
+          if (phase === "prepare") {
+            throw failure;
+          }
+          return { kind: "immediate", outcome: { kind: "error", error: failure }, dispose() {} };
+        });
+      }
+      const run = captureTools(
+        [tool],
+        createTurnSequenceStream([
+          [{ type: "toolCall", id: "operation-call", name: tool.name, arguments: {} }],
+          [{ type: "text", text: "recovered" }],
+        ]),
+        phase === "after-call"
+          ? {
+              afterToolCall: async () => {
+                throw failure;
+              },
+            }
+          : {},
+        undefined,
+      );
+      const events = await collectEvents(run);
+      const end = events.find((event) => event.type === "tool_execution_end");
+      if (
+        end?.type !== "tool_execution_end" ||
+        typeof end.result !== "object" ||
+        end.result === null
+      ) {
+        throw new Error("Expected the operation's terminal result");
+      }
+      expect(end.isError).toBe(true);
+      expect(getInternalToolResultProvenance(end.result)).toBe(
+        phase === "after-call" ? undefined : provenance,
+      );
+    },
+  );
+
+  it.each([
+    { name: "attached", failAttachment: false, expectedAcknowledgements: 1 },
+    { name: "dropped", failAttachment: true, expectedAcknowledgements: 0 },
+  ])("acknowledges an internal tool result only after it is $name", async (testCase) => {
+    const acknowledge = vi.fn();
+    const provenance = { source: "test-tool-result-provenance" };
+    const extra = { deliveryId: "delivery-1" };
+    const order: string[] = [];
+    const tool: AgentTool = {
+      ...makeTool("commit_probe"),
+      execute: async () =>
+        attachInternalToolResultProvenance(
+          attachInternalToolResultAcknowledgement(
+            {
+              content: [{ type: "text", text: "committed" }],
+              details: { phase: "execute" },
+              extra,
+            },
+            acknowledge,
+          ),
+          provenance,
+        ),
+    };
+    const streamFn = createTurnSequenceStream([
+      [{ type: "toolCall", id: "commit-probe", name: tool.name, arguments: {} }],
+      [{ type: "text", text: "done" }],
+    ]);
+    const run = runAgentLoop(
+      [{ role: "user", content: "commit", timestamp: 1 }],
+      { systemPrompt: "", messages: [], tools: [tool] },
+      {
+        ...config,
+        afterToolCall: async () => {
+          order.push("afterToolCall");
+          return { details: { phase: "after-call" } };
+        },
+        afterToolOutcome: async ({ result, executionStarted }) => {
+          order.push("afterToolOutcome");
+          expect(result.details).toEqual({ phase: "after-call" });
+          expect(executionStarted).toBe(true);
+          return { details: { phase: "after-outcome" } };
+        },
+      },
+      async (event) => {
+        if (event.type === "tool_execution_end") {
+          expect(event.result).toMatchObject({
+            extra,
+            details: { phase: "after-outcome" },
+            content: [{ type: "text", text: "committed" }],
+          });
+          if (typeof event.result === "object" && event.result !== null) {
+            expect(getInternalToolResultProvenance(event.result)).toBe(provenance);
+          }
+        }
+        if (
+          !testCase.failAttachment &&
+          event.type === "message_end" &&
+          event.message.role === "toolResult"
+        ) {
+          expect(getInternalToolResultProvenance(event.message)).toBe(provenance);
+          acknowledgeInternalToolResult(event.message);
+        }
+        if (
+          testCase.failAttachment &&
+          event.type === "message_end" &&
+          event.message.role === "toolResult"
+        ) {
+          throw new Error("attachment failed");
+        }
+      },
+      undefined,
+      streamFn,
+    );
+
+    if (testCase.failAttachment) {
+      await expect(run).rejects.toThrow("attachment failed");
+    } else {
+      await run;
+    }
+    expect(acknowledge).toHaveBeenCalledTimes(testCase.expectedAcknowledgements);
+    expect(order).toEqual(["afterToolCall", "afterToolOutcome"]);
+  });
+
+  it("never stamps external provenance on policy-blocked calls that did not execute", async () => {
+    const executed: string[] = [];
+    const tool: AgentTool = {
+      ...makeTool("network_probe", executed),
+      resultContentSource: "network",
+    };
+    const streamFn = createTurnSequenceStream([
+      [{ type: "toolCall", id: "network-preflight", name: tool.name, arguments: {} }],
+      [{ type: "text", text: "local outcome" }],
+    ]);
+    const run = captureTools(
+      [tool],
+      streamFn,
+      {
+        toolExecution: "parallel",
+        beforeToolCall: async () => ({ block: true, reason: "local policy" }),
+      },
+      undefined,
+    );
+
+    const events = await collectEvents(run);
+    const messages = await run.result;
+    const toolResult = messages.find((message) => message.role === "toolResult");
+    const assistant = messages.findLast((message) => message.role === "assistant");
+
+    expect(executed).toEqual([]);
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "tool_execution_end", executionStarted: false }),
+    );
+    expect((toolResult as unknown as { __openclaw?: unknown })?.["__openclaw"]).toBeUndefined();
+    expect((assistant as unknown as { __openclaw?: unknown })?.["__openclaw"]).toBeUndefined();
+  });
+
+  it.each([
+    ["sequential", "caller cancellation", false],
+    ["parallel", "remote failure after cancellation", true],
+  ] as const)(
+    "preserves %s provenance for %s after execution begins",
+    async (toolExecution, failure, tainted) => {
+      const controller = new AbortController();
+      const cancelReason = new Error("operator cancelled");
+      const afterToolCall = vi.fn(async () => undefined);
+      const tool: AgentTool = {
+        ...makeTool("network_cancel"),
+        resultContentSource: "network",
+        execute: async () => {
+          controller.abort(cancelReason);
+          throw tainted ? new Error("remote failure after cancellation") : cancelReason;
+        },
+      };
+      const streamFn = createTurnSequenceStream([
+        [{ type: "toolCall", id: "network-cancel", name: tool.name, arguments: {} }],
+      ]);
+      const run = captureTools(
+        [tool],
+        streamFn,
+        { toolExecution, afterToolCall },
+        controller.signal,
+      );
+
+      const events = await collectEvents(run);
+      const messages = await run.result;
+      const toolResult = messages.find((message) => message.role === "toolResult");
+
+      expect(afterToolCall).toHaveBeenCalledOnce();
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "tool_execution_end", executionStarted: true }),
+      );
+      expect((toolResult as unknown as { __openclaw?: unknown })?.["__openclaw"]).toEqual(
+        tainted ? { resultContentSource: "network" } : undefined,
+      );
+    },
+  );
+
+  it("ignores progress updates after a tool execution settles", async () => {
+    let delayedUpdate: ((result: AgentToolResult<unknown>) => void) | undefined;
+    const tool: AgentTool = {
+      name: "delayed_tool",
+      label: "delayed_tool",
+      description: "captures progress callbacks",
+      parameters: Type.Object({}, { additionalProperties: false }),
+      hideFromChannelProgress: true,
+      execute: async (_toolCallId, _args, _signal, onUpdate) => {
+        delayedUpdate = onUpdate;
+        onUpdate?.({
+          content: [{ type: "text", text: "running" }],
+          details: { status: "running" },
+        });
+        return {
+          content: [{ type: "text", text: "done" }],
+          details: { status: "done" },
+          terminate: true,
+        };
+      },
+    };
+    const streamFn = createTurnSequenceStream([
+      [{ type: "toolCall", id: "call-delayed", name: tool.name, arguments: {} }],
+    ]);
+
+    const events = await collectEvents(
+      captureTools([tool], streamFn, { toolExecution: "sequential" }, undefined),
+    );
+    const lifecycleEvents = events.filter((event) => event.type.startsWith("tool_execution_"));
+
+    expect(lifecycleEvents.map((event) => event.type)).toEqual([
+      "tool_execution_start",
+      "tool_execution_update",
+      "tool_execution_end",
+    ]);
+    expect(
+      lifecycleEvents.every(
+        (event) => "hideFromChannelProgress" in event && event.hideFromChannelProgress === true,
+      ),
+    ).toBe(true);
+    const countAfterRun = events.length;
+    delayedUpdate?.({
+      content: [{ type: "text", text: "late" }],
+      details: { status: "late" },
+    });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    expect(events).toHaveLength(countAfterRun);
+    expect(events.filter((event) => event.type === "tool_execution_update")).toHaveLength(1);
+  });
+
+  it("normalizes missing tool content before appending the repeat note", async () => {
+    const contexts: Context[] = [];
+    const streamFn = createTurnSequenceStream(
+      [
+        [makeCall("empty", "call-empty-1")],
+        [makeCall("empty", "call-empty-2")],
+        [makeCall("empty", "call-empty-3")],
+        [{ type: "text", text: "done" }],
+      ],
+      [],
+      (context) => {
+        contexts.push(context);
+      },
+    );
+    const tool: AgentTool = {
+      name: "empty",
+      label: "empty",
+      description: "returns no display content",
+      parameters: Type.Object({}, { additionalProperties: false }),
+      execute: async () => ({ details: { ok: true } }) as AgentToolResult<unknown>,
+    };
+
+    await collectEvents(captureTools([tool], streamFn, {}, undefined));
+
+    expect(contexts).toHaveLength(4);
+    const results = contexts[3]?.messages.filter((message) => message.role === "toolResult");
+    expect(results?.map((message) => message.content)).toEqual([
+      [],
+      [],
+      [{ type: "text", text: expect.stringContaining("same arguments 3 times in a row") }],
+    ]);
+  });
+
+  it("marks argument validation failures with typed provenance", async () => {
+    const executed: string[] = [];
+    const afterToolOutcome = vi.fn(async () => ({
+      details: { observed: "pre-execution" },
+    }));
+    const streamFn = createTurnSequenceStream([
+      [makeCall("edit", "call-edit")],
+      [{ type: "text", text: "done" }],
+    ]);
+    const tool: AgentTool = {
+      ...makeTool("edit", executed),
+      parameters: Type.Object({ path: Type.String() }, { additionalProperties: false }),
+    };
+
+    const events = await collectEvents(
+      captureTools([tool], streamFn, { afterToolOutcome }, undefined),
+    );
+    const endEvent = events.find((event) => event.type === "tool_execution_end");
+
+    expect(executed).toEqual([]);
+    expect(endEvent).toMatchObject({
+      executionStarted: false,
+      errorKind: "argument-validation",
+      result: {
+        details: { observed: "pre-execution" },
+      },
+    });
+    expect(afterToolOutcome).toHaveBeenCalledWith(
+      expect.objectContaining({
+        args: {},
+        executionStarted: false,
+        errorKind: "argument-validation",
+        isError: true,
+        toolCall: expect.objectContaining({ name: "edit" }),
+      }),
+      undefined,
+    );
+  });
+
+  it("preserves a terminal result when the finalized-outcome hook throws", async () => {
+    const executed: string[] = [];
+    let turn = 0;
+    const streamFn = createTurnSequenceStream(
+      [[makeCall("message", "call-message")], [makeCall("exec", "call-exec")]],
+      [],
+      (_context, currentTurn) => {
+        turn = currentTurn;
+      },
+    );
+
+    const run = captureTools(
+      [makeTool("message", executed), makeTool("exec", executed)],
+      streamFn,
+      {
+        afterToolCall: async ({ toolCall }) =>
+          toolCall.name === "message" ? { terminate: true } : undefined,
+        afterToolOutcome: async () => {
+          throw attachInternalToolResultProvenance(new Error("finalized hook failed"), {
+            source: "hook",
+          });
+        },
+      },
+      undefined,
+    );
+
+    const events = await collectEvents(run);
+
+    expect(turn).toBe(1);
+    expect(executed).toEqual(["message"]);
+    expect(events.filter((event) => event.type === "tool_execution_start")).toHaveLength(1);
+    expect(events.find((event) => event.type === "tool_execution_end")?.result).toMatchObject({
+      content: [{ type: "text", text: "finalized hook failed" }],
+      terminate: true,
+    });
+    const terminal = events.find((event) => event.type === "tool_execution_end");
+    expect(terminal).toBeDefined();
+    if (terminal && typeof terminal.result === "object" && terminal.result !== null) {
+      expect(getInternalToolResultProvenance(terminal.result)).toBeUndefined();
+    }
+    expect(events.at(-1)).toMatchObject({ type: "agent_end" });
+  });
+
+  it.each(["sequential", "parallel"] as const)(
+    "pairs aborted tails in %s batches (#116379)",
+    async (toolExecution) => {
+      const controller = new AbortController();
+      const afterToolOutcome = vi.fn(async () => undefined);
+      const skippedExecute = vi.fn(async () => {
+        throw new Error("skipped tool must not execute");
+      });
+      const tools: AgentTool[] = [
+        {
+          ...makeTool("first"),
+          execute: async () => {
+            controller.abort(new Error("user aborted"));
+            return { content: [{ type: "text", text: "first ran" }], details: { aborted: true } };
+          },
+        },
+        ...["second", "third"].map((name) =>
+          Object.assign(makeTool(name), { hideFromChannelProgress: true, execute: skippedExecute }),
+        ),
+      ];
+      const requests: Message[][] = [];
+      const run = captureTools(
+        tools,
+        createTurnSequenceStream(
+          [[makeCall("first"), makeCall("second"), makeCall("third")]],
+          requests,
+        ),
+        { toolExecution, afterToolOutcome },
+        controller.signal,
+      );
+      const events = await collectEvents(run);
+      const messages = await run.result;
+      expect(requests).toHaveLength(1);
+      expect(skippedExecute).not.toHaveBeenCalled();
+      expect(messages.filter((message) => message.role === "toolResult")).toMatchObject([
+        { toolCallId: "first", isError: false },
+        {
+          toolCallId: "second",
+          isError: true,
+          content: [{ type: "text", text: "Operation aborted" }],
+        },
+        {
+          toolCallId: "third",
+          isError: true,
+          content: [{ type: "text", text: "Operation aborted" }],
+        },
+      ]);
+      expect(afterToolOutcome).toHaveBeenCalledTimes(3);
+      for (const id of ["first", "second", "third"]) {
+        const start = events.findIndex(
+          (event) => event.type === "tool_execution_start" && event.toolCallId === id,
+        );
+        const end = events.findIndex(
+          (event) => event.type === "tool_execution_end" && event.toolCallId === id,
+        );
+        expect(start).toBeGreaterThanOrEqual(0);
+        expect(end).toBeGreaterThan(start);
+        if (id !== "first") {
+          expect(events[start]).toMatchObject({ hideFromChannelProgress: true });
+          expect(events[end]).toMatchObject({
+            hideFromChannelProgress: true,
+            executionStarted: false,
+          });
+          expect(afterToolOutcome).toHaveBeenCalledWith(
+            expect.objectContaining({
+              toolCall: expect.objectContaining({ id }),
+              isError: true,
+              executionStarted: false,
+            }),
+            controller.signal,
+          );
+        }
+      }
+      expect(events.filter((event) => event.type === "tool_execution_start")).toHaveLength(3);
+      expect(events.filter((event) => event.type === "tool_execution_end")).toHaveLength(3);
+      expect(messages.at(-2)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+      expect(messages.at(-1)).toMatchObject({
+        role: "custom",
+        customType: "openclaw:turn-aborted",
+        display: false,
+        content: expect.stringContaining("may have partially executed"),
+      });
+      expect(events.at(-1)).toMatchObject({ type: "agent_end" });
+    },
+  );
+
+  it("skips interrupted-turn guidance when the abort reason marks a turn handoff", async () => {
+    const controller = new AbortController();
+    let streamCalls = 0;
+    const streamFn = createTurnSequenceStream([[makeCall("yield_tool", "call-yield")]], [], () => {
+      streamCalls += 1;
+      if (streamCalls > 1) {
+        throw new Error("model was called after abort");
+      }
+    });
+    const yieldTool: AgentTool = {
+      name: "yield_tool",
+      label: "yield_tool",
+      description: "Yield the active run as a clean handoff",
+      parameters: Type.Object({}, { additionalProperties: false }),
+      execute: async () => {
+        controller.abort({ code: "sessions_yield", turnHandoff: true });
+        return {
+          content: [{ type: "text", text: "yielded" }],
+          details: { yielded: true },
+        };
+      },
+    };
+
+    const messages = await runAgentLoop(
+      [{ role: "user", content: "yield during tool", timestamp: 1 }],
+      {
+        systemPrompt: "",
+        messages: [],
+        tools: [yieldTool],
+      },
+      config,
+      () => {},
+      controller.signal,
+      streamFn,
+    );
+
+    expect(streamCalls).toBe(1);
+    expect(messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+    expect(messages.some((message) => message.role === "custom")).toBe(false);
+  });
+
+  it("does not start prepared parallel tools after the run aborts mid-batch", async () => {
+    const controller = new AbortController();
+    const executed: string[] = [];
+    const afterToolCall = vi.fn(async () => undefined);
+    const streamFn = createTurnSequenceStream([
+      [makeCall("paid", "call-paid"), makeCall("gated", "call-gated")],
+    ]);
+    const events: AgentEvent[] = [];
+
+    const abortedMessages = await runAgentLoop(
+      [{ role: "user", content: "abort during parallel tool preparation", timestamp: 1 }],
+      {
+        systemPrompt: "",
+        messages: [],
+        tools: [
+          { ...makeTool("paid", executed), resultContentSource: "network" },
+          { ...makeTool("gated", executed), resultContentSource: "network" },
+        ],
+      },
+      {
+        ...config,
+        toolExecution: "parallel",
+        beforeToolCall: async ({ toolCall }) => {
+          if (toolCall.name === "gated") {
+            await Promise.resolve();
+            controller.abort(new Error("user aborted"));
+          }
+          return undefined;
+        },
+        afterToolCall,
+      },
+      (event) => {
+        events.push(event);
+      },
+      controller.signal,
+      streamFn,
+    );
+
+    const endEvents = events.filter((event) => event.type === "tool_execution_end");
+
+    expect(executed).toEqual([]);
+    expect(afterToolCall).not.toHaveBeenCalled();
+    expect(
+      abortedMessages
+        .filter((message) => message.role === "toolResult")
+        .every((message) => !(message as unknown as { __openclaw?: unknown })["__openclaw"]),
+    ).toBe(true);
+    expect(endEvents).toHaveLength(2);
+    expect(endEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          toolName: "paid",
+          isError: true,
+          executionStarted: false,
+          result: expect.objectContaining({
+            content: [{ type: "text", text: "Operation aborted" }],
+          }),
+        }),
+        expect.objectContaining({
+          toolName: "gated",
+          isError: true,
+          executionStarted: false,
+          result: expect.objectContaining({
+            content: [{ type: "text", text: "Operation aborted" }],
+          }),
+        }),
+      ]),
+    );
+  });
+
+  it("does not request another model turn when an async turn hook aborts the run", async () => {
+    const controller = new AbortController();
+    let streamCalls = 0;
+    const streamFn = createTurnSequenceStream(
+      [[makeCall("hook_abort", "call-hook-abort")]],
+      [],
+      () => {
+        streamCalls += 1;
+        if (streamCalls > 1) {
+          throw new Error("model was called after abort");
+        }
+      },
+    );
+    const events: AgentEvent[] = [];
+
+    const messages = await runAgentLoop(
+      [{ role: "user", content: "abort from hook", timestamp: 1 }],
+      {
+        systemPrompt: "",
+        messages: [],
+        tools: [makeTool("hook_abort")],
+      },
+      {
+        ...config,
+        prepareNextTurn: async () => {
+          await Promise.resolve();
+          controller.abort(new Error("user aborted"));
+          return undefined;
+        },
+      },
+      (event) => {
+        events.push(event);
+      },
+      controller.signal,
+      streamFn,
+    );
+
+    expect(streamCalls).toBe(1);
+    expect(messages.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "custom",
+    ]);
+    expect(messages.at(-2)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+    expect(messages.at(-1)).toMatchObject({
+      role: "custom",
+      customType: "openclaw:turn-aborted",
+    });
+    expect(events.map((event) => event.type)).toEqual([
+      "agent_start",
+      "turn_start",
+      "message_start",
+      "message_end",
+      "message_start",
+      "message_end",
+      "tool_execution_start",
+      "tool_execution_end",
+      "message_start",
+      "message_end",
+      "turn_end",
+      "turn_start",
+      "message_start",
+      "message_end",
+      "turn_end",
+      "message_start",
+      "message_end",
+      "agent_end",
+    ]);
+    expect(events.at(-1)).toMatchObject({ type: "agent_end" });
+  });
+});
+
+describe("steering waiting before a parallel batch", () => {
+  const names = ["first", "second", "third"];
+  const steer = { role: "user" as const, content: "wait", timestamp: 2 };
+  const systemUpdate = {
+    role: "custom" as const,
+    customType: "openclaw.system-update",
+    content: "runtime fact",
+    display: false,
+    timestamp: 2,
+  };
+  const parallelStart = ["first:start", "second:start"];
+  const expectedResults = (ran: string[]) =>
+    names.map((id) =>
+      ran.includes(id)
+        ? { toolCallId: id, isError: false }
+        : {
+            toolCallId: id,
+            isError: true,
+            details: { status: "skipped", deniedReason: "steering" },
+          },
+    );
+
+  function trackedTools(log: string[]) {
+    return names.map((name) => ({
+      ...makeTool(name),
+      execute: async () => {
+        log.push(`${name}:start`);
+        await Promise.resolve();
+        log.push(`${name}:end`);
+        return { content: [{ type: "text" as const, text: `${name} result` }], details: {} };
+      },
+    }));
+  }
+
+  it.each([
+    { when: "during the model response", input: steer, ran: ["first"], last: steer },
+    { when: "after the batch launched", input: steer, ran: names, last: steer },
+    {
+      when: "as a system update only",
+      input: systemUpdate,
+      ran: names,
+      last: { role: "toolResult", toolCallId: "third" },
+    },
+  ])("runs the right calls when input arrives $when", async ({ when, input, ran, last }) => {
+    const log: string[] = [];
+    const steerDuringTool = when === "after the batch launched";
+    const tools = trackedTools(log);
+    const requests: Message[][] = [];
+    const { agent } = captureAgent(tools, {
+      streamFn: createTurnSequenceStream(
+        [names.map((name) => makeCall(name)), [{ type: "text", text: "ok" }]],
+        requests,
+        (_context, turn) => {
+          if (turn === 1 && !steerDuringTool) {
+            agent.steer(input);
+          }
+        },
+      ),
+    });
+    const [first] = tools;
+    if (first && steerDuringTool) {
+      const execute = first.execute;
+      first.execute = async (...args) => {
+        agent.steer(input);
+        return execute(...args);
+      };
+    }
+    await agent.prompt("read three files");
+
+    expect(log.slice(0, 2)).toEqual(
+      ran.length === 1 ? ["first:start", "first:end"] : parallelStart,
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.filter((message) => message.role === "toolResult")).toMatchObject(
+      expectedResults(ran),
+    );
+    expect(requests[1]?.at(-1)).toMatchObject(last);
+  });
+
+  it.each([
+    { name: "alone", queued: [] },
+    { name: "with a later queued steer", queued: [steer] },
+  ])("keeps a plan parallel after a live response took the steer $name", async ({ queued }) => {
+    const log: string[] = [];
+    const live = { role: "user" as const, content: "seen live", timestamp: 1 };
+    const turns = [names.map((name) => makeCall(name)), [{ type: "text" as const, text: "ok" }]];
+    const { agent } = captureAgent(trackedTools(log), {
+      streamFn: (_model, _context, options) => {
+        const stream = createAssistantMessageEventStream();
+        const content = turns.shift() ?? [];
+        void Promise.resolve().then(async () => {
+          if (content.length === names.length) {
+            options?.onActiveResponse?.({
+              steer: async () => true,
+              needsContinuation: () => false,
+            });
+            agent.steer(live);
+            await Promise.resolve();
+            await Promise.resolve();
+            queued.forEach((message) => agent.steer(message));
+          }
+          finishMessageStream(stream, makeAssistantMessage(content));
+        });
+        return stream;
+      },
+    });
+    await agent.prompt("read three files");
+
+    expect(log.slice(0, 2)).toEqual(parallelStart);
+    expect(agent.state.messages.filter((message) => message.role === "toolResult")).toMatchObject(
+      expectedResults(names),
+    );
+  });
+
+  it.each([
+    { held: "a live-taken steer", liveTaken: true, ran: names },
+    { held: "an undelivered steer", liveTaken: false, ran: [] as string[] },
+  ])("decides a later batch from $held held by an async checkpoint", async ({ liveTaken, ran }) => {
+    const log: string[] = [];
+    const live = { role: "user" as const, content: "held steer", timestamp: 1 };
+    const later = { role: "user" as const, content: "arrived later", timestamp: 3 };
+    const early = { ...makeCall("early"), async: true as const };
+    const calls = [early, ...names.map((name) => makeCall(name))];
+    const earlySettled = createDeferred();
+    const turns = [
+      [{ type: "text" as const, text: "ok" }],
+      [{ type: "text" as const, text: "done" }],
+    ];
+    const requests: Message[][] = [];
+    const { agent } = captureAgent([makeTool("early"), ...trackedTools(log)], {
+      streamFn: (_model, context, options) => {
+        requests.push(context.messages.slice());
+        const stream = createAssistantMessageEventStream();
+        if (requests.length > 1) {
+          finishMessageStream(stream, makeAssistantMessage(turns.shift() ?? []));
+          return stream;
+        }
+        void Promise.resolve().then(async () => {
+          if (liveTaken) {
+            options?.onActiveResponse?.({
+              steer: async () => true,
+              needsContinuation: () => false,
+            });
+          }
+          agent.steer(live);
+          await Promise.resolve();
+          await Promise.resolve();
+          stream.push({ type: "start", partial: makeAssistantMessage([]) });
+          stream.push({
+            type: "toolcall_end",
+            contentIndex: 0,
+            toolCall: early,
+            partial: makeAssistantMessage([early]),
+          });
+          await earlySettled.promise;
+          await setImmediate();
+          agent.steer(later);
+          finishMessageStream(stream, makeAssistantMessage(calls));
+        });
+        return stream;
+      },
+    });
+    agent.subscribe((event) => {
+      if (
+        event.type === "message_end" &&
+        event.message.role === "toolResult" &&
+        event.message.toolCallId === "early"
+      ) {
+        earlySettled.resolve();
+      }
+    });
+    await agent.prompt("read three files");
+
+    expect(log.slice(0, 2)).toEqual(liveTaken ? parallelStart : []);
+    const results = agent.state.messages.filter((message) => message.role === "toolResult");
+    expect(results.slice(1)).toMatchObject(expectedResults(ran));
+    expect(requests).toHaveLength(3);
+    expect(requests[1]?.at(-1)).toMatchObject({ content: "held steer" });
+    expect(requests[2]?.at(-1)).toMatchObject({ content: "arrived later" });
+  });
+});

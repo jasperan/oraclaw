@@ -1,35 +1,42 @@
-/**
- * Utility functions for provider-specific logic and capabilities.
- */
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { ProviderRuntimePluginHandle } from "../plugins/provider-hook-runtime.js";
+import type { ProviderRuntimeModel } from "../plugins/provider-runtime-model.types.js";
+import { resolveProviderReasoningOutputModeWithPlugin } from "../plugins/provider-runtime.js";
 
-/**
- * Returns true if the provider requires reasoning to be wrapped in tags
- * (e.g. <think> and <final>) in the text stream, rather than using native
- * API fields for reasoning/thinking.
- */
-export function isReasoningTagProvider(provider: string | undefined | null): boolean {
-  if (!provider) {
+export function isReasoningTagProvider(
+  provider: string | undefined | null,
+  options?: {
+    config?: OpenClawConfig;
+    workspaceDir?: string;
+    env?: NodeJS.ProcessEnv;
+    modelId?: string;
+    modelApi?: string | null;
+    model?: ProviderRuntimeModel;
+    runtimeHandle?: ProviderRuntimePluginHandle;
+  },
+): boolean {
+  const normalizedProvider = normalizeOptionalString(provider);
+  if (!normalizedProvider) {
     return false;
   }
-  const normalized = provider.trim().toLowerCase();
-
-  // Check for exact matches or known prefixes/substrings for reasoning providers.
-  // Note: Ollama is intentionally excluded - its OpenAI-compatible endpoint
-  // handles reasoning natively via the `reasoning` field in streaming chunks,
-  // so tag-based enforcement is unnecessary and causes all output to be
-  // discarded as "(no output)" (#2279).
-  if (
-    normalized === "google" ||
-    normalized === "google-gemini-cli" ||
-    normalized === "google-generative-ai"
-  ) {
-    return true;
-  }
-
-  // Handle Minimax (M2.5 is chatty/reasoning-like)
-  if (normalized.includes("minimax")) {
-    return true;
-  }
-
-  return false;
+  const { config, workspaceDir, env, runtimeHandle, modelId, modelApi, model } = options ?? {};
+  return (
+    resolveProviderReasoningOutputModeWithPlugin({
+      provider: normalizedProvider,
+      config,
+      workspaceDir,
+      env,
+      runtimeHandle,
+      context: {
+        config,
+        workspaceDir,
+        env,
+        provider: normalizedProvider,
+        modelId,
+        modelApi,
+        model,
+      },
+    }) === "tagged"
+  );
 }

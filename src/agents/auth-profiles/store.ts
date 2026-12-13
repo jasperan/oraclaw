@@ -1,509 +1,1729 @@
-import fs from "node:fs";
-import type { OAuthCredentials } from "@mariozechner/pi-ai";
-import { resolveOAuthPath } from "../../config/paths.js";
-import { withFileLock } from "../../infra/file-lock.js";
-import { loadJsonFile, saveJsonFile } from "../../infra/json-file.js";
-import { AUTH_STORE_LOCK_OPTIONS, AUTH_STORE_VERSION, log } from "./constants.js";
-import { syncExternalCliCredentials } from "./external-cli-sync.js";
-import { ensureAuthStoreFile, resolveAuthStorePath, resolveLegacyAuthStorePath } from "./paths.js";
-import type { AuthProfileCredential, AuthProfileStore, ProfileUsageStats } from "./types.js";
+/**
+ * Auth profile store orchestration.
+ * Merges persisted stores, runtime snapshots, inherited main-agent OAuth
+ * profiles, and external CLI overlays while keeping save paths local.
+ */
+import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { projectModelProviderConfig } from "../../config/model-provider-config.js";
+import { resolveStateDir } from "../../config/paths.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { deferSqlitePostCommitPublication } from "../../infra/sqlite-post-commit.js";
+import { warnPluginSdkDeprecation } from "../../plugins/sdk-deprecation.js";
+import { AuthProfileCredentialPublicationPendingError } from "../../state/user-model-account-authority.js";
+import { isUserModelAuthProfileId } from "../../state/user-model-account-id.js";
+import { readUserModelAuthProfile } from "../../state/user-model-accounts.js";
+import { isRecord, resolveUserPath } from "../../utils.js";
+import { cloneAuthProfileStore } from "./clone.js";
+import { AUTH_STORE_VERSION, authProfilesLog } from "./constants.js";
+import { normalizeAuthProfileSecretRefs } from "./credential-normalize.js";
+import {
+  copyCanonicalAuthProfileCredentialObservations,
+  observeCanonicalAuthProfileCredentials,
+} from "./credential-observation.js";
+import { withAuthProfileCredentialWriteCustody } from "./credential-write-custody.js";
+import {
+  syncPersistedExternalCliAuthProfiles,
+  type createExternalAuthRuntime,
+} from "./external-auth.js";
+import { noteAuthProfileFileWrite } from "./file-state.js";
+import { loadInheritedAuthProfileStore } from "./inherited-store.js";
+import {
+  AuthProfileMigrationRequiredError,
+  AuthProfileStoreUnreadableError,
+  assertAuthProfileMigrationCandidates,
+  assertAuthProfileCredentialMigrationStateAtDatabasePath,
+  prepareAuthProfileMigrationCandidates,
+  assertAuthProfileMigrationReady,
+  assertAuthProfileMigrationStateAtDatabasePath,
+  listLegacyAuthProfileSources,
+  warnLegacyAuthProfileSourcesIgnored,
+} from "./legacy-source-diagnostic.js";
+import { resolveLegacyAuthProfileSourceCandidates } from "./legacy-source-files.js";
+import {
+  shouldUseMainOwnerForLocalOAuthCredential,
+  type PersistedAuthProfileStores,
+} from "./ownership.js";
+import { resolveSharedAuthStorePath as resolveSharedAuthPath } from "./path-resolve.js";
+import { prepareSharedAuthStoreOwnershipForNative } from "./path-resolve.native.js";
+import {
+  loadPersistedAuthProfileStore,
+  loadPersistedAuthProfileStoreAtDatabasePath,
+  mergeAuthProfileStores,
+  mergePersistedAuthProfileState,
+} from "./persisted.js";
+import { materializePersonalAuthProfile } from "./personal-profiles.js";
+import {
+  createAuthProfileStoreRuntimeReader,
+  resolveExternalCliOverlayOptions,
+  resolveRuntimeAuthProfileLoadOptions,
+  type AuthProfileReadOwner,
+  type LoadAuthProfileStoreOptions,
+} from "./runtime-read.js";
+import {
+  authProfileRuntimeMode,
+  captureAuthProfileStoreScope,
+  getScopedAuthProfileEnv,
+  getScopedSharedAuthStore,
+  getWorkerAuthProfileWrites,
+  isEnvOnlyAuthProfileRuntime,
+  resolveRuntimeAuthProfileAgentDir,
+} from "./runtime-scope.js";
+import {
+  captureRuntimeAuthProfileLegacyCandidates,
+  pruneAuthProfileStoreReferences,
+  createEmptyAuthProfileStore,
+  listRuntimeLocalProfileIds,
+  loadRuntimeAuthProfileOwnerSnapshot,
+  markRuntimePersistedProfiles,
+  mergeLocalAuthProfileStoreWithInheritedStore,
+  runtimeAuthProfileSnapshotSharesOwner,
+  runtimeStoreInheritsMainState,
+  setRuntimeLocalProfileMetadata,
+  updateRuntimeAuthProfileStoreInheritedCredentials,
+} from "./runtime-snapshot-owner.js";
+import {
+  deferRuntimeSnapshotsAfterCommit,
+  publishRuntimeSnapshotsAfterCommit,
+  publishPreparedRuntimeAuthProfileStoreSnapshot,
+  type RuntimeSnapshotPublication,
+} from "./runtime-snapshot-publication.js";
+import {
+  clearRuntimeAuthProfileStoreSnapshotAtDatabasePath,
+  getPreparedRuntimeAuthProfileStoreSnapshotCore,
+  getRuntimeAuthProfileStoreSnapshotCore,
+  getRuntimeAuthProfileStoreSnapshotAtDatabasePath,
+  getOwnedRuntimeAuthProfileStoreSnapshotAtDatabasePath,
+  getRuntimeAuthProfileStoreSnapshotRevision,
+  getRuntimeAuthProfileStoreSnapshotRevisionAtDatabasePath,
+  noteRuntimeAuthProfileStorePersistedMutation,
+  recordRuntimeAuthProfilePersistedStore,
+  listOwnedRuntimeAuthProfileStoreSnapshots,
+  listRuntimeAuthProfileStoreSnapshotsForSharedOwner,
+  restoreOwnedRuntimeAuthProfileStoreSnapshot,
+  type OwnedRuntimeAuthProfileStoreSnapshotEntry,
+} from "./runtime-snapshots.js";
+import {
+  prepareScopedSharedAuthProfileCredentialRead,
+  prepareScopedSharedAuthProfileStore,
+} from "./shared-store-scope.js";
+import { loadPersistedAuthProfileStoreFromRows } from "./sqlite-read.js";
+import {
+  deletePersistedAuthProfileStoreRaw,
+  inspectPersistedAuthProfileStoreRaw,
+  readPersistedAuthProfileRows,
+  readPersistedAuthProfileStoreRaw,
+  readPersistedAuthProfileStateRaw,
+  resolveAuthProfileDatabasePath as resolveAgentAuthPath,
+  resolveAuthProfileStoreOwner,
+  runAuthProfileWriteTransaction,
+  writePersistedAuthProfileStateRaw,
+  writePersistedAuthProfileStoreRaw,
+  type AuthProfileDatabase,
+} from "./sqlite.js";
+import { loadPersistedAuthProfileState } from "./state.js";
+import { prepareAuthProfileStoreMutation } from "./store-mutation.js";
+import { createAuthProfileStoreReadRuntime } from "./store-read.js";
+import {
+  buildLocalAuthProfileStoreForSave,
+  type SaveAuthProfileStoreOptions,
+} from "./store-save.js";
+import { createAuthProfileStoreUpdater } from "./store-updater.js";
+import type {
+  AuthProfileStore,
+  AuthProfileCredentialSource,
+  AuthProfileStoreOwner,
+  PreparedAuthProfileStoreOwner,
+  RuntimeAuthProfileStore,
+} from "./types.js";
 
-type LegacyAuthStore = Record<string, AuthProfileCredential>;
-type CredentialRejectReason = "non_object" | "invalid_type" | "missing_provider";
-type RejectedCredentialEntry = { key: string; reason: CredentialRejectReason };
-type LoadAuthProfileStoreOptions = {
-  allowKeychainPrompt?: boolean;
-  readOnly?: boolean;
+function withCredentialSources(
+  store: AuthProfileStore,
+  databasePath: string,
+): RuntimeAuthProfileStore {
+  return {
+    ...store,
+    runtimeCredentialSources: Object.fromEntries(
+      Object.entries(store.profiles).map(([profileId, credential]) => [
+        profileId,
+        { databasePath, provider: credential.provider },
+      ]),
+    ),
+  };
+}
+
+/** Run a bounded operation without persisted or external CLI auth profiles. */
+export function withEnvOnlyAuthProfileStore<T>(run: () => T): T {
+  return authProfileRuntimeMode.run({ kind: "env-only" }, run);
+}
+
+/** Prepare shared credentials off-thread before entering a bounded persisted-auth operation. */
+export async function withAuthProfileStoreAgentDir<T>(
+  agentDir: string,
+  sharedStateDir: string,
+  run: () => T | Promise<T>,
+): Promise<T> {
+  const env = { ...process.env, OPENCLAW_STATE_DIR: sharedStateDir };
+  env.OPENCLAW_STATE_DIR = resolveStateDir(env);
+  const resolvedAgentDir = resolveUserPath(agentDir, env);
+  const { sharedStore, assertCurrent } = await prepareScopedSharedAuthProfileStore(env);
+  assertCurrent();
+  return await authProfileRuntimeMode.run(
+    { kind: "agent-dir", agentDir: resolvedAgentDir, sharedStore, env },
+    run,
+  );
+}
+
+export {
+  getScopedAuthProfileEnv,
+  getScopedSharedAuthStore,
+  isEnvOnlyAuthProfileRuntime,
+  resolveRuntimeAuthProfileAgentDir,
 };
 
-const AUTH_PROFILE_TYPES = new Set<AuthProfileCredential["type"]>(["api_key", "oauth", "token"]);
-
-const runtimeAuthStoreSnapshots = new Map<string, AuthProfileStore>();
-
-function resolveRuntimeStoreKey(agentDir?: string): string {
-  return resolveAuthStorePath(agentDir);
+export function applyScopedAuthReadThrough(store: AuthProfileStore): AuthProfileStore {
+  const shared = getScopedSharedAuthStore();
+  if (!shared) {
+    return store;
+  }
+  const merged = mergeAuthProfileStores(cloneAuthProfileStore(shared), store);
+  return setRuntimeLocalProfileMetadata(
+    merged,
+    Object.keys(store.profiles),
+    runtimeStoreInheritsMainState(merged, store),
+    store,
+  );
 }
 
-function cloneAuthProfileStore(store: AuthProfileStore): AuthProfileStore {
-  return structuredClone(store);
+function resolvePersistedLoadOptions(
+  options: Pick<LoadAuthProfileStoreOptions, "allowKeychainPrompt" | "database"> | undefined,
+): { allowKeychainPrompt?: boolean; database?: AuthProfileDatabase } {
+  return {
+    ...(options?.allowKeychainPrompt !== undefined
+      ? { allowKeychainPrompt: options.allowKeychainPrompt }
+      : {}),
+    ...(options?.database ? { database: options.database } : {}),
+  };
 }
 
-function resolveRuntimeAuthProfileStore(agentDir?: string): AuthProfileStore | null {
-  if (runtimeAuthStoreSnapshots.size === 0) {
-    return null;
-  }
-
-  const mainKey = resolveRuntimeStoreKey(undefined);
-  const requestedKey = resolveRuntimeStoreKey(agentDir);
-  const mainStore = runtimeAuthStoreSnapshots.get(mainKey);
-  const requestedStore = runtimeAuthStoreSnapshots.get(requestedKey);
-
-  if (!agentDir || requestedKey === mainKey) {
-    if (!mainStore) {
-      return null;
-    }
-    return cloneAuthProfileStore(mainStore);
-  }
-
-  if (mainStore && requestedStore) {
-    return mergeAuthProfileStores(
-      cloneAuthProfileStore(mainStore),
-      cloneAuthProfileStore(requestedStore),
-    );
-  }
-  if (requestedStore) {
-    return cloneAuthProfileStore(requestedStore);
-  }
-  if (mainStore) {
-    return cloneAuthProfileStore(mainStore);
-  }
-
-  return null;
+function loadPersistedAuthProfileStores(
+  agentDir?: string,
+  database?: AuthProfileDatabase,
+  owner?: AuthProfileStoreOwner,
+): PersistedAuthProfileStores {
+  const localStore = loadPersistedAuthProfileStore(agentDir, database ? { database } : undefined);
+  const localAuthPath =
+    owner?.databasePath ?? (agentDir ? resolveAgentAuthPath(agentDir) : resolveSharedAuthPath());
+  const isMainStore = localAuthPath === (owner?.sharedDatabasePath ?? resolveSharedAuthPath());
+  return {
+    isMainStore,
+    localStore,
+    mainStore: isMainStore
+      ? localStore
+      : owner
+        ? loadPersistedAuthProfileStoreAtDatabasePath(
+            owner.sharedDatabasePath,
+            owner.location === "state-db" ? "shared-state" : "agent",
+          )
+        : loadPersistedAuthProfileStore(),
+  };
 }
 
-export function replaceRuntimeAuthProfileStoreSnapshots(
-  entries: Array<{ agentDir?: string; store: AuthProfileStore }>,
-): void {
-  runtimeAuthStoreSnapshots.clear();
-  for (const entry of entries) {
-    runtimeAuthStoreSnapshots.set(
-      resolveRuntimeStoreKey(entry.agentDir),
-      cloneAuthProfileStore(entry.store),
-    );
-  }
-}
-
-export function clearRuntimeAuthProfileStoreSnapshots(): void {
-  runtimeAuthStoreSnapshots.clear();
-}
-
-export async function updateAuthProfileStoreWithLock(params: {
-  agentDir?: string;
-  updater: (store: AuthProfileStore) => boolean;
-}): Promise<AuthProfileStore | null> {
-  const authPath = resolveAuthStorePath(params.agentDir);
-  ensureAuthStoreFile(authPath);
-
+function convergeRuntimeAuthProfileStoreSnapshot(
+  databasePath: string,
+  agentDir: string | undefined,
+  operation: () => void,
+): boolean {
   try {
-    return await withFileLock(authPath, AUTH_STORE_LOCK_OPTIONS, async () => {
-      const store = ensureAuthProfileStore(params.agentDir);
-      const shouldSave = params.updater(store);
-      if (shouldSave) {
-        saveAuthProfileStore(store, params.agentDir);
-      }
-      return store;
-    });
-  } catch {
-    return null;
+    operation();
+    return true;
+  } catch (err) {
+    // A refused owner must not interrupt convergence of healthy sibling snapshots.
+    clearRuntimeAuthProfileStoreSnapshotAtDatabasePath(databasePath, agentDir);
+    authProfilesLog.warn("auth profile snapshot convergence failed", { err });
+    return false;
   }
+}
+
+/** Whether an agent dir resolves to the shared main auth-profile owner. */
+export function isSharedMainAuthProfileAgentDir(agentDir?: string): boolean {
+  const effectiveAgentDir = resolveRuntimeAuthProfileAgentDir(agentDir);
+  if (!effectiveAgentDir) {
+    return true;
+  }
+  const mainAgentDir = resolveRuntimeAuthProfileAgentDir();
+  const mainPath = mainAgentDir ? resolveAgentAuthPath(mainAgentDir) : resolveSharedAuthPath();
+  return resolveAgentAuthPath(effectiveAgentDir) === mainPath;
+}
+
+/** @deprecated Use findPersistedAuthProfileCredentialAsync. Supported through 2026-12-31. Removal in the first January 2027 stable release. */
+export function findPersistedAuthProfileCredential(params: {
+  agentDir?: string;
+  profileId: string;
+}): AuthProfileStore["profiles"][string] | undefined {
+  warnPluginSdkDeprecation({
+    family: "auth-profiles",
+    method: "findPersistedAuthProfileCredential",
+    replacement: "findPersistedAuthProfileCredentialAsync",
+  });
+  if (isEnvOnlyAuthProfileRuntime()) {
+    return undefined;
+  }
+  if (isUserModelAuthProfileId(params.profileId)) {
+    return authProfileRuntimeMode.getStore()
+      ? undefined
+      : readUserModelAuthProfile(params.profileId)?.credential;
+  }
+  const agentDir = resolveRuntimeAuthProfileAgentDir(params.agentDir);
+  const requestedStore = loadPersistedAuthProfileStore(agentDir);
+  const requestedProfile = requestedStore?.profiles[params.profileId];
+  const scopedSharedStore = getScopedSharedAuthStore();
+  if (scopedSharedStore) {
+    return requestedProfile ?? scopedSharedStore.profiles[params.profileId];
+  }
+  if (requestedProfile || !agentDir) {
+    return requestedProfile;
+  }
+
+  if (isSharedMainAuthProfileAgentDir(agentDir)) {
+    return requestedProfile;
+  }
+
+  return loadPersistedAuthProfileStore(resolveRuntimeAuthProfileAgentDir())?.profiles[
+    params.profileId
+  ];
 }
 
 /**
- * Normalise a raw auth-profiles.json credential entry.
- *
- * The official format uses `type` and (for api_key credentials) `key`.
- * A common mistake — caused by the similarity with the `openclaw.json`
- * `auth.profiles` section which uses `mode` — is to write `mode` instead of
- * `type` and `apiKey` instead of `key`.  Accept both spellings so users don't
- * silently lose their credentials.
+ * Resolve which agent dir owns a persisted profile, accounting for inherited OAuth.
+ * @deprecated Use resolvePersistedAuthProfileOwnerAgentDirAsync. Supported through 2026-12-31. Removal in the first January 2027 stable release.
  */
-function normalizeRawCredentialEntry(raw: Record<string, unknown>): Partial<AuthProfileCredential> {
-  const entry = { ...raw } as Record<string, unknown>;
-  // mode → type alias (openclaw.json uses "mode"; auth-profiles.json uses "type")
-  if (!("type" in entry) && typeof entry["mode"] === "string") {
-    entry["type"] = entry["mode"];
+export function resolvePersistedAuthProfileOwnerAgentDir(params: {
+  agentDir?: string;
+  profileId: string;
+}): string | undefined {
+  warnPluginSdkDeprecation({
+    family: "auth-profiles",
+    method: "resolvePersistedAuthProfileOwnerAgentDir",
+    replacement: "resolvePersistedAuthProfileOwnerAgentDirAsync",
+  });
+  if (isEnvOnlyAuthProfileRuntime() || isUserModelAuthProfileId(params.profileId)) {
+    return undefined;
   }
-  // apiKey → key alias for ApiKeyCredential
-  if (!("key" in entry) && typeof entry["apiKey"] === "string") {
-    entry["key"] = entry["apiKey"];
+  const agentDir = resolveRuntimeAuthProfileAgentDir(params.agentDir);
+  if (!agentDir) {
+    return undefined;
   }
-  return entry as Partial<AuthProfileCredential>;
+  const requestedStore = loadPersistedAuthProfileStore(agentDir);
+  if (isSharedMainAuthProfileAgentDir(agentDir)) {
+    return undefined;
+  }
+
+  const mainAgentDir = resolveRuntimeAuthProfileAgentDir();
+  const mainStore = loadPersistedAuthProfileStore(mainAgentDir);
+  const requestedProfile = requestedStore?.profiles[params.profileId];
+  if (requestedProfile) {
+    return shouldUseMainOwnerForLocalOAuthCredential({
+      profileId: params.profileId,
+      local: requestedProfile,
+      main: mainStore?.profiles[params.profileId],
+    })
+      ? undefined
+      : agentDir;
+  }
+
+  return mainStore?.profiles[params.profileId] ? undefined : agentDir;
 }
 
-function parseCredentialEntry(
-  raw: unknown,
-  fallbackProvider?: string,
-): { ok: true; credential: AuthProfileCredential } | { ok: false; reason: CredentialRejectReason } {
-  if (!raw || typeof raw !== "object") {
-    return { ok: false, reason: "non_object" };
-  }
-  const typed = normalizeRawCredentialEntry(raw as Record<string, unknown>);
-  if (!AUTH_PROFILE_TYPES.has(typed.type as AuthProfileCredential["type"])) {
-    return { ok: false, reason: "invalid_type" };
-  }
-  const provider = typed.provider ?? fallbackProvider;
-  if (typeof provider !== "string" || provider.trim().length === 0) {
-    return { ok: false, reason: "missing_provider" };
-  }
-  return {
-    ok: true,
-    credential: {
-      ...typed,
-      provider,
-    } as AuthProfileCredential,
-  };
+export {
+  hasAnyAuthProfileStoreSource,
+  hasAuthProfileStoreSourceForProvider,
+  hasLocalAuthProfileStoreSource,
+} from "./source-check.js";
+
+/** Return the lifecycle-published effective auth store without persisted fallback reads. */
+export function getPreparedRuntimeAuthProfileStoreSnapshot(
+  agentDir?: string,
+  inheritedAuthDir?: string,
+): AuthProfileStore | undefined {
+  return getPreparedRuntimeAuthProfileStoreSnapshotCore(agentDir, inheritedAuthDir);
 }
 
-function warnRejectedCredentialEntries(source: string, rejected: RejectedCredentialEntry[]): void {
-  if (rejected.length === 0) {
-    return;
-  }
-  const reasons = rejected.reduce(
-    (acc, current) => {
-      acc[current.reason] = (acc[current.reason] ?? 0) + 1;
-      return acc;
-    },
-    {} as Partial<Record<CredentialRejectReason, number>>,
-  );
-  log.warn("ignored invalid auth profile entries during store load", {
-    source,
-    dropped: rejected.length,
-    reasons,
-    keys: rejected.slice(0, 10).map((entry) => entry.key),
+export { getRuntimeAuthProfileStoreSnapshotRevision };
+export { clearRuntimeAuthProfileStoreSnapshotCore as clearRuntimeAuthProfileStoreSnapshot } from "./runtime-snapshots.js";
+export const getRuntimeAuthProfileStoreSnapshot: (
+  agentDir?: string,
+) => AuthProfileStore | undefined = getRuntimeAuthProfileStoreSnapshotCore;
+
+type RuntimeSnapshotRevision = {
+  databasePath: string;
+  agentDir: string;
+  runtimeRevision: number;
+};
+
+function snapshotRevisions(entries: readonly RuntimeSnapshotRevision[]): RuntimeSnapshotRevision[] {
+  return entries.map(({ databasePath, agentDir, runtimeRevision }) => ({
+    databasePath,
+    agentDir,
+    runtimeRevision,
+  }));
+}
+
+function indexSnapshots<T extends { databasePath: string }>(
+  entries: readonly T[] | undefined,
+): Map<string, T> {
+  return new Map((entries ?? []).map((entry) => [entry.databasePath, entry]));
+}
+
+function captureSnapshotRevision(entry: OwnedRuntimeAuthProfileStoreSnapshotEntry) {
+  return Object.assign(entry, {
+    runtimeRevision: getRuntimeAuthProfileStoreSnapshotRevisionAtDatabasePath(entry.databasePath),
   });
 }
 
-function coerceLegacyStore(raw: unknown): LegacyAuthStore | null {
-  if (!raw || typeof raw !== "object") {
-    return null;
+type AuthProfileStorePersistenceSnapshot = {
+  owner: PreparedAuthProfileStoreOwner;
+  credentialsRaw: unknown;
+  stateRaw: unknown;
+  runtimeCaptured: boolean;
+  runtimeRevision?: number;
+  runtimeRevisionAtSaveEdge?: number;
+  runtimeRevisionBeforePublication?: number;
+  runtimeEntry?: OwnedRuntimeAuthProfileStoreSnapshotEntry;
+  derivedRuntimeStores?: Array<
+    OwnedRuntimeAuthProfileStoreSnapshotEntry & { runtimeRevision: number }
+  >;
+  derivedRuntimeRevisionsAtSaveEdge?: RuntimeSnapshotRevision[];
+  derivedRuntimeRevisionsBeforePublication?: RuntimeSnapshotRevision[];
+};
+
+type CommittedAuthProfileStoreSave = {
+  owned: AuthProfileStorePersistenceSnapshot;
+  publishRuntimeSnapshots: () => boolean;
+};
+
+function assertAuthProfilePersistenceOwner(
+  owner: PreparedAuthProfileStoreOwner,
+  agentDir: string | undefined,
+  stateDir?: string,
+): void {
+  if (
+    stateDir &&
+    path.resolve(resolveStateDir({ ...owner.env, OPENCLAW_STATE_DIR: stateDir })) !==
+      path.resolve(resolveStateDir(owner.env))
+  ) {
+    throw new Error("explicit auth state directory does not match the captured owner");
   }
-  const record = raw as Record<string, unknown>;
-  if ("profiles" in record) {
-    return null;
+  const requestedPath = agentDir ? resolveAgentAuthPath(agentDir) : owner.sharedDatabasePath;
+  if (requestedPath !== owner.databasePath) {
+    throw new Error("auth profile persistence snapshot belongs to another owner");
   }
-  const entries: LegacyAuthStore = {};
-  const rejected: RejectedCredentialEntry[] = [];
-  for (const [key, value] of Object.entries(record)) {
-    const parsed = parseCredentialEntry(value, key);
-    if (!parsed.ok) {
-      rejected.push({ key, reason: parsed.reason });
-      continue;
-    }
-    entries[key] = parsed.credential;
-  }
-  warnRejectedCredentialEntries("auth.json", rejected);
-  return Object.keys(entries).length > 0 ? entries : null;
 }
 
-function coerceAuthStore(raw: unknown): AuthProfileStore | null {
-  if (!raw || typeof raw !== "object") {
-    return null;
+function captureRuntimeAuthProfileStorePersistenceSnapshot(owner: AuthProfileStoreOwner) {
+  const capturedAuthPath = owner.databasePath;
+  const mainAuthPath = owner.sharedDatabasePath;
+  return {
+    runtimeCaptured: true,
+    runtimeRevision: getRuntimeAuthProfileStoreSnapshotRevisionAtDatabasePath(capturedAuthPath),
+    runtimeEntry: getOwnedRuntimeAuthProfileStoreSnapshotAtDatabasePath(capturedAuthPath),
+    derivedRuntimeStores:
+      capturedAuthPath === mainAuthPath
+        ? listRuntimeAuthProfileStoreSnapshotsForSharedOwner(owner).map(captureSnapshotRevision)
+        : [],
+  };
+}
+
+function recordRuntimeAuthProfileStoreOwnership(
+  owned: AuthProfileStorePersistenceSnapshot,
+  runtime: ReturnType<typeof captureRuntimeAuthProfileStorePersistenceSnapshot>,
+): void {
+  // The raw rows are the compare-and-swap token captured under the SQLite
+  // transaction. Never replace them with a later persistence read.
+  owned.runtimeCaptured = runtime.runtimeCaptured;
+  owned.runtimeRevision = runtime.runtimeRevision;
+  if (runtime.runtimeEntry !== undefined) {
+    owned.runtimeEntry = runtime.runtimeEntry;
   }
-  const record = raw as Record<string, unknown>;
-  if (!record.profiles || typeof record.profiles !== "object") {
-    return null;
+  owned.derivedRuntimeStores = runtime.derivedRuntimeStores;
+}
+
+function recordRuntimeAuthProfileStorePublicationEdge(
+  owned: AuthProfileStorePersistenceSnapshot,
+  runtime: ReturnType<typeof captureRuntimeAuthProfileStorePersistenceSnapshot>,
+): void {
+  owned.runtimeRevisionBeforePublication = runtime.runtimeRevision;
+  owned.derivedRuntimeRevisionsBeforePublication = snapshotRevisions(runtime.derivedRuntimeStores);
+}
+
+function replaceRuntimeAuthProfileStoreSnapshot(
+  entry: OwnedRuntimeAuthProfileStoreSnapshotEntry | undefined,
+  agentDir: string | undefined,
+  owner: AuthProfileStoreOwner,
+): void {
+  if (entry) {
+    assertAuthProfileMigrationStateAtDatabasePath(entry.databasePath);
+    if (entry.owner.kind === "resolved") {
+      assertAuthProfileMigrationStateAtDatabasePath(entry.owner.sharedDatabasePath);
+    }
+    restoreOwnedRuntimeAuthProfileStoreSnapshot(entry, agentDir);
+    return;
   }
-  const profiles = record.profiles as Record<string, unknown>;
-  const normalized: Record<string, AuthProfileCredential> = {};
-  const rejected: RejectedCredentialEntry[] = [];
-  for (const [key, value] of Object.entries(profiles)) {
-    const parsed = parseCredentialEntry(value);
-    if (!parsed.ok) {
-      rejected.push({ key, reason: parsed.reason });
+  clearRuntimeAuthProfileStoreSnapshotAtDatabasePath(owner.databasePath, agentDir);
+}
+
+function rebuildRuntimeAuthProfileStoreSnapshot(
+  agentDir: string | undefined,
+  existing: OwnedRuntimeAuthProfileStoreSnapshotEntry,
+  owner: AuthProfileStoreOwner | PreparedAuthProfileStoreOwner,
+  predecessor?: AuthProfileStore,
+  inheritedStore?: AuthProfileStore,
+  capturedLocalProfileIds?: Iterable<string>,
+): void {
+  const isShared = owner.databasePath === owner.sharedDatabasePath;
+  const candidates =
+    "env" in owner
+      ? captureRuntimeAuthProfileLegacyCandidates(isShared ? undefined : agentDir, owner.env)
+      : runtimeAuthProfileSnapshotSharesOwner(existing.owner, owner)
+        ? existing.legacyCandidates
+        : undefined;
+  let refreshed: AuthProfileStore;
+  try {
+    // Publication reads the complete canonical owner, never a bounded run's
+    // portable-only view or a shared base selected from the current environment.
+    refreshed = loadRuntimeAuthProfileOwnerSnapshot(owner, { candidates, inheritedStore });
+  } catch (err) {
+    if (!inheritedStore || err instanceof AuthProfileMigrationRequiredError) {
+      throw err;
+    }
+    // Preserve only proven local rows when the committed shared store cannot be reread.
+    const localProfileIds = new Set(capturedLocalProfileIds);
+    const localStore = cloneAuthProfileStore(existing.store);
+    localStore.profiles = Object.fromEntries(
+      Object.entries(localStore.profiles).filter(([profileId]) => localProfileIds.has(profileId)),
+    );
+    pruneAuthProfileStoreReferences(localStore, localProfileIds);
+    refreshed = mergeLocalAuthProfileStoreWithInheritedStore(localStore, inheritedStore);
+    authProfilesLog.warn(
+      "derived auth profile snapshot refresh failed; preserving captured local profiles",
+      { err },
+    );
+  }
+  publishPreparedRuntimeAuthProfileStoreSnapshot(agentDir, existing, owner, refreshed, {
+    predecessor,
+    candidates,
+  });
+}
+
+/** Capture both persisted auth rows under one database lock. */
+export function captureAuthProfileStorePersistenceSnapshot(
+  agentDir?: string,
+  options: { stateDir?: string; env?: NodeJS.ProcessEnv } = {},
+): AuthProfileStorePersistenceSnapshot {
+  const effectiveAgentDir = resolveRuntimeAuthProfileAgentDir(agentDir);
+  return runAuthProfileWriteTransaction(
+    effectiveAgentDir,
+    (database, owner) => {
+      return {
+        owner,
+        credentialsRaw: readPersistedAuthProfileStoreRaw(effectiveAgentDir, database),
+        stateRaw: readPersistedAuthProfileStateRaw(effectiveAgentDir, database),
+        ...captureRuntimeAuthProfileStorePersistenceSnapshot(owner),
+      };
+    },
+    { ...options, env: options.env ?? (options.stateDir ? undefined : getScopedAuthProfileEnv()) },
+  );
+}
+
+function reconcileRuntimeAuthProfileStorePersistenceSnapshot(params: {
+  owner: AuthProfileStoreOwner;
+  snapshot: AuthProfileStorePersistenceSnapshot;
+  owned: AuthProfileStorePersistenceSnapshot;
+  agentDir?: string;
+  credentialsOwned: boolean;
+  stateOwned: boolean;
+  credentialsRestored: boolean;
+  stateRestored: boolean;
+  currentRuntimeStores: Array<
+    OwnedRuntimeAuthProfileStoreSnapshotEntry & { runtimeRevision: number }
+  >;
+  currentRuntimeRevision: number;
+}): boolean {
+  if (!params.snapshot.runtimeCaptured || !params.owned.runtimeCaptured) {
+    return true;
+  }
+  const rowsFullyOwned = params.credentialsOwned && params.stateOwned;
+  const rowsRestored = params.credentialsRestored || params.stateRestored;
+  const reconcileOne = (
+    databasePath: string,
+    agentDir: string | undefined,
+    snapshotEntry: OwnedRuntimeAuthProfileStoreSnapshotEntry | undefined,
+    snapshotRuntimeRevision: number | undefined,
+    runtimeRevisionAtSaveEdge: number | undefined,
+    runtimeRevisionBeforePublication: number | undefined,
+    ownedEntry: OwnedRuntimeAuthProfileStoreSnapshotEntry | undefined,
+    ownedRuntimeRevision: number | undefined,
+    currentEntry: OwnedRuntimeAuthProfileStoreSnapshotEntry | undefined,
+    currentRuntimeRevision: number,
+  ) =>
+    convergeRuntimeAuthProfileStoreSnapshot(databasePath, agentDir, () => {
+      const runtimeGenerationOwned =
+        typeof snapshotRuntimeRevision === "number" &&
+        typeof runtimeRevisionAtSaveEdge === "number" &&
+        typeof runtimeRevisionBeforePublication === "number" &&
+        typeof ownedRuntimeRevision === "number" &&
+        snapshotRuntimeRevision === runtimeRevisionAtSaveEdge &&
+        runtimeRevisionAtSaveEdge === runtimeRevisionBeforePublication &&
+        currentRuntimeRevision === ownedRuntimeRevision;
+      if (
+        rowsFullyOwned &&
+        runtimeGenerationOwned &&
+        isDeepStrictEqual(currentEntry?.store, ownedEntry?.store) &&
+        isDeepStrictEqual(currentEntry?.owner, ownedEntry?.owner)
+      ) {
+        replaceRuntimeAuthProfileStoreSnapshot(snapshotEntry, agentDir, {
+          ...params.owner,
+          databasePath,
+        });
+      } else if (rowsRestored && currentEntry) {
+        // Current overlays win, while the predecessor can still supply materialized
+        // values. A newer runtime owner is independent of the transaction being undone.
+        const runtimeOwner =
+          currentEntry.owner.kind === "resolved"
+            ? currentEntry.owner
+            : runtimeAuthProfileSnapshotSharesOwner(currentEntry.owner, params.owner)
+              ? params.owner
+              : undefined;
+        if (!runtimeOwner) {
+          return;
+        }
+        const owner = {
+          databasePath,
+          sharedDatabasePath: runtimeOwner.sharedDatabasePath,
+          location: runtimeOwner.location,
+        };
+        rebuildRuntimeAuthProfileStoreSnapshot(
+          agentDir,
+          currentEntry,
+          owner,
+          snapshotEntry && runtimeAuthProfileSnapshotSharesOwner(snapshotEntry.owner, runtimeOwner)
+            ? snapshotEntry.store
+            : undefined,
+        );
+      }
+    });
+
+  const restoredAuthPath = params.owner.databasePath;
+  const mainAuthPath = params.owner.sharedDatabasePath;
+  const currentRuntimeStores = indexSnapshots(params.currentRuntimeStores);
+  let converged = reconcileOne(
+    restoredAuthPath,
+    params.agentDir,
+    params.snapshot.runtimeEntry,
+    params.snapshot.runtimeRevision,
+    params.owned.runtimeRevisionAtSaveEdge,
+    params.owned.runtimeRevisionBeforePublication,
+    params.owned.runtimeEntry,
+    params.owned.runtimeRevision,
+    currentRuntimeStores.get(restoredAuthPath),
+    params.currentRuntimeRevision,
+  );
+  if (restoredAuthPath !== mainAuthPath) {
+    return converged;
+  }
+  const snapshotDerived = indexSnapshots(params.snapshot.derivedRuntimeStores);
+  const ownedDerived = indexSnapshots(params.owned.derivedRuntimeStores);
+  const saveEdgeDerivedRevisions = indexSnapshots(params.owned.derivedRuntimeRevisionsAtSaveEdge);
+  const publicationEdgeDerivedRevisions = indexSnapshots(
+    params.owned.derivedRuntimeRevisionsBeforePublication,
+  );
+  for (const [pathname, currentEntry] of currentRuntimeStores) {
+    if (pathname === mainAuthPath) {
       continue;
     }
-    normalized[key] = parsed.credential;
+    const snapshotEntry = snapshotDerived.get(pathname);
+    const ownedEntry = ownedDerived.get(pathname);
+    converged =
+      reconcileOne(
+        pathname,
+        currentEntry.agentDir,
+        snapshotEntry,
+        snapshotEntry?.runtimeRevision,
+        saveEdgeDerivedRevisions.get(pathname)?.runtimeRevision,
+        publicationEdgeDerivedRevisions.get(pathname)?.runtimeRevision,
+        ownedEntry,
+        ownedEntry?.runtimeRevision,
+        currentEntry,
+        currentEntry.runtimeRevision,
+      ) && converged;
   }
-  warnRejectedCredentialEntries("auth-profiles.json", rejected);
-  const order =
-    record.order && typeof record.order === "object"
-      ? Object.entries(record.order as Record<string, unknown>).reduce(
-          (acc, [provider, value]) => {
-            if (!Array.isArray(value)) {
-              return acc;
+  return converged;
+}
+
+/** Restore each persisted row and runtime snapshot only while apply still owns it. */
+export function restoreAuthProfileStorePersistenceSnapshot(
+  snapshot: AuthProfileStorePersistenceSnapshot,
+  owned: AuthProfileStorePersistenceSnapshot,
+  agentDir?: string,
+  options: { stateDir?: string } = {},
+): void {
+  assertAuthProfilePersistenceOwner(owned.owner, agentDir, options.stateDir);
+  if (
+    snapshot.owner.databasePath !== owned.owner.databasePath ||
+    snapshot.owner.sharedDatabasePath !== owned.owner.sharedDatabasePath
+  ) {
+    throw new Error("auth profile rollback snapshots belong to different owners");
+  }
+  runAuthProfileWriteTransaction(
+    agentDir,
+    (database, owner) => {
+      if (owned.owner.databasePath !== database.path) {
+        throw new Error("auth profile rollback belongs to another database");
+      }
+      const existingRaw = readPersistedAuthProfileStoreRaw(agentDir, database);
+      const existingState = readPersistedAuthProfileStateRaw(agentDir, database);
+      const credentialsOwned = isDeepStrictEqual(existingRaw, owned.credentialsRaw);
+      const stateOwned = isDeepStrictEqual(existingState, owned.stateRaw);
+      const beforeProfiles =
+        isRecord(existingRaw) && isRecord(existingRaw.profiles) ? existingRaw.profiles : {};
+      const restoredProfiles =
+        isRecord(snapshot.credentialsRaw) && isRecord(snapshot.credentialsRaw.profiles)
+          ? snapshot.credentialsRaw.profiles
+          : {};
+      const changedProfileIds = [
+        ...new Set([...Object.keys(beforeProfiles), ...Object.keys(restoredProfiles)]),
+      ].filter(
+        (profileId) => !isDeepStrictEqual(beforeProfiles[profileId], restoredProfiles[profileId]),
+      );
+      const profileSetChanged = changedProfileIds.some(
+        (profileId) =>
+          Object.hasOwn(beforeProfiles, profileId) !== Object.hasOwn(restoredProfiles, profileId),
+      );
+      const credentialsRestored =
+        credentialsOwned && !isDeepStrictEqual(existingRaw, snapshot.credentialsRaw);
+      const stateRestored = stateOwned && !isDeepStrictEqual(existingState, snapshot.stateRaw);
+
+      if (credentialsRestored) {
+        if (snapshot.credentialsRaw === null) {
+          deletePersistedAuthProfileStoreRaw(agentDir, database);
+        } else {
+          writePersistedAuthProfileStoreRaw(snapshot.credentialsRaw, agentDir, database);
+        }
+      }
+      if (stateRestored) {
+        writePersistedAuthProfileStateRaw(snapshot.stateRaw, agentDir, database);
+      }
+      const persisted = mergePersistedAuthProfileState(
+        credentialsOwned ? snapshot.credentialsRaw : existingRaw,
+        () => (stateOwned ? snapshot.stateRaw : existingState),
+      );
+      deferSqlitePostCommitPublication(database.db, () => {
+        noteAuthProfileFileWrite(owner.databasePath, owner.databaseIdentity);
+        recordRuntimeAuthProfilePersistedStore(owner.databasePath, persisted);
+      });
+      const publication: RuntimeSnapshotPublication = {
+        ...(agentDir ? { agentDir } : {}),
+        databasePath: owner.databasePath,
+        publish: () => {
+          // Main credential mutation lineage invalidates derived snapshots. Capture
+          // them first so exact-owned entries can restore and newer entries rebuild.
+          const currentRuntimeStores = [
+            ...listOwnedRuntimeAuthProfileStoreSnapshots().filter(
+              (entry) => entry.databasePath === owner.databasePath,
+            ),
+            ...(owner.databasePath === owner.sharedDatabasePath
+              ? listRuntimeAuthProfileStoreSnapshotsForSharedOwner(owner)
+              : []),
+          ].map(captureSnapshotRevision);
+          const currentRuntimePath = owner.databasePath;
+          const currentRuntimeRevision =
+            getRuntimeAuthProfileStoreSnapshotRevisionAtDatabasePath(currentRuntimePath);
+          if (credentialsRestored || stateRestored) {
+            noteRuntimeAuthProfileStorePersistedMutation(
+              agentDir,
+              {
+                credentialsChanged: credentialsRestored,
+                profileSetChanged: credentialsRestored && profileSetChanged,
+                stateChanged: stateRestored,
+                selectionChanged: stateRestored,
+                profileIds: credentialsRestored ? changedProfileIds : [],
+              },
+              owner,
+            );
+          }
+          return reconcileRuntimeAuthProfileStorePersistenceSnapshot({
+            owner,
+            snapshot,
+            owned,
+            agentDir,
+            credentialsOwned,
+            stateOwned,
+            credentialsRestored,
+            stateRestored,
+            currentRuntimeStores,
+            currentRuntimeRevision,
+          });
+        },
+      };
+      deferRuntimeSnapshotsAfterCommit(database, publication);
+    },
+    { env: owned.owner.env },
+  );
+}
+
+export { preserveResolvedSecretBackedCredentials } from "./runtime-snapshot-owner.js";
+
+// Only external-profile-dependent operations are bound; module state stays above.
+export function createAuthProfileStoreRuntime(
+  externalAuth: ReturnType<typeof createExternalAuthRuntime>,
+) {
+  const {
+    listRuntimeExternalAuthProfiles,
+    overlayExternalAuthProfiles,
+    withPreparedExternalAuthProfiles,
+  } = externalAuth;
+
+  function maybeSyncPersistedExternalCliAuthProfiles(params: {
+    store: AuthProfileStore;
+    agentDir?: string;
+    options?: LoadAuthProfileStoreOptions;
+  }): AuthProfileStore {
+    if (
+      params.options?.readOnly === true ||
+      params.options?.syncExternalCli === false ||
+      process.env.OPENCLAW_AUTH_STORE_READONLY === "1"
+    ) {
+      return params.store;
+    }
+    const synced = syncPersistedExternalCliAuthProfiles(
+      params.store,
+      resolveExternalCliOverlayOptions(params.options),
+    );
+    if (synced === params.store) {
+      return params.store;
+    }
+    const changedProfiles = Object.entries(synced.profiles).filter(([profileId, credential]) => {
+      const previous = params.store.profiles[profileId];
+      return !isDeepStrictEqual(previous, credential);
+    });
+    if (changedProfiles.length === 0) {
+      return synced;
+    }
+
+    // External CLI sync writes only profiles that still match the loaded
+    // baseline, avoiding overwrite of concurrent local auth changes.
+    try {
+      return runAuthProfileWriteTransaction(
+        params.agentDir,
+        (database, owner) => {
+          const latestStore =
+            loadPersistedAuthProfileStore(params.agentDir, {
+              ...resolvePersistedLoadOptions(params.options),
+              database,
+            }) ?? createEmptyAuthProfileStore();
+          let changed = false;
+          for (const [profileId, credential] of changedProfiles) {
+            const previous = params.store.profiles[profileId];
+            const latest = latestStore.profiles[profileId];
+            if (!isDeepStrictEqual(latest, previous)) {
+              authProfilesLog.debug(
+                "skipped persisted external cli auth sync for concurrently changed profile",
+                {
+                  profileId,
+                },
+              );
+              continue;
             }
-            const list = value
-              .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
-              .filter(Boolean);
-            if (list.length === 0) {
-              return acc;
+            latestStore.profiles[profileId] = credential;
+            changed = true;
+          }
+          if (changed) {
+            const publication = saveAuthProfileStoreInTransaction(
+              latestStore,
+              params.agentDir,
+              {
+                filterExternalAuthProfiles: false,
+              },
+              database,
+              owner,
+            );
+            deferRuntimeSnapshotsAfterCommit(database, publication);
+          }
+          return latestStore;
+        },
+        { env: getScopedAuthProfileEnv() },
+      );
+    } catch (err) {
+      authProfilesLog.warn(
+        "skipped persisted external cli auth sync because auth store write failed",
+        {
+          err,
+        },
+      );
+      return params.store;
+    }
+  }
+
+  const updateAuthProfileStoreWithLock = createAuthProfileStoreUpdater(
+    listRuntimeExternalAuthProfiles,
+    {
+      applyScopedAuthReadThrough,
+      load: loadAuthProfileStoreForAgent,
+      save(store, agentDir, options, database, owner) {
+        const publication = saveAuthProfileStoreInTransaction(
+          store,
+          agentDir,
+          options,
+          database,
+          owner,
+        );
+        deferRuntimeSnapshotsAfterCommit(database, publication);
+      },
+    },
+  );
+
+  function loadAuthProfileStoreForAgent(
+    agentDir?: string,
+    options?: LoadAuthProfileStoreOptions,
+    env?: NodeJS.ProcessEnv,
+    preparedRows?: Parameters<typeof loadPersistedAuthProfileStoreFromRows>[0],
+  ): AuthProfileStore {
+    if (isEnvOnlyAuthProfileRuntime()) {
+      return createEmptyAuthProfileStore();
+    }
+    const effectiveAgentDir = resolveRuntimeAuthProfileAgentDir(agentDir);
+    const effectiveOptions = resolveRuntimeAuthProfileLoadOptions(options);
+    if (!preparedRows && !effectiveAgentDir) {
+      prepareSharedAuthStoreOwnershipForNative(env ?? getScopedAuthProfileEnv());
+    }
+    const databasePath = effectiveAgentDir
+      ? resolveAgentAuthPath(effectiveAgentDir)
+      : resolveSharedAuthPath(env);
+    const readStore = () => {
+      if (preparedRows || !effectiveOptions?.database) {
+        return loadPersistedAuthProfileStoreFromRows(
+          preparedRows ??
+            readPersistedAuthProfileRows(effectiveAgentDir, effectiveAgentDir ? undefined : env),
+          databasePath,
+        );
+      }
+      const inspected = inspectPersistedAuthProfileStoreRaw(
+        effectiveAgentDir,
+        effectiveOptions.database,
+      );
+      const store = mergePersistedAuthProfileState(
+        inspected.status === "readable" ? inspected.raw : null,
+        () => readPersistedAuthProfileStateRaw(effectiveAgentDir, effectiveOptions.database),
+      );
+      if (!store && inspected.status !== "missing") {
+        throw new AuthProfileStoreUnreadableError(effectiveOptions.database.path);
+      }
+      return store;
+    };
+    effectiveOptions?.onReadOwner?.({
+      databasePath,
+      candidates: resolveLegacyAuthProfileSourceCandidates({ agentDir: effectiveAgentDir, env }),
+      readStore,
+    });
+    if (preparedRows) {
+      assertAuthProfileMigrationStateAtDatabasePath(
+        databasePath,
+        effectiveOptions?.migrationProvider,
+        effectiveOptions?.config,
+        effectiveOptions?.deferScopedMigrationRefusals,
+      );
+    } else {
+      assertAuthProfileMigrationReady(
+        effectiveAgentDir,
+        env,
+        effectiveOptions?.migrationProvider,
+        effectiveOptions?.config,
+        effectiveOptions?.deferScopedMigrationRefusals,
+      );
+    }
+    const store = readStore();
+    effectiveOptions?.onReadSource?.({
+      databasePath,
+      hasStore: store !== null,
+    });
+    if (!preparedRows && !effectiveOptions?.database) {
+      recordRuntimeAuthProfilePersistedStore(databasePath, store);
+    }
+    if (store) {
+      observeCanonicalAuthProfileCredentials(
+        effectiveOptions?.database?.path ?? databasePath,
+        store.profiles,
+      );
+    }
+    const legacySources = listLegacyAuthProfileSources({
+      agentDir: effectiveAgentDir,
+      env,
+    });
+    if (!preparedRows) {
+      assertAuthProfileMigrationCandidates({
+        databasePath,
+        candidates: legacySources,
+        hasCredentials: () => Boolean(store && Object.keys(store.profiles).length > 0),
+        provider: effectiveOptions?.migrationProvider,
+        config: effectiveOptions?.config,
+        deferScopedRefusals: effectiveOptions?.deferScopedMigrationRefusals,
+      });
+    }
+    const credentialSources = legacySources.filter((source) => source.kind !== "auth-state");
+    if (credentialSources.length === 0 || (store && Object.keys(store.profiles).length > 0)) {
+      warnLegacyAuthProfileSourcesIgnored({
+        agentDir: effectiveAgentDir,
+        env,
+        sources: legacySources,
+      });
+    }
+    const synced = maybeSyncPersistedExternalCliAuthProfiles({
+      store:
+        store && effectiveOptions?.onReadOwner
+          ? withCredentialSources(store, effectiveOptions.database?.path ?? databasePath)
+          : (store ?? createEmptyAuthProfileStore()),
+      agentDir: effectiveAgentDir,
+      options: effectiveOptions,
+    });
+    return applyScopedAuthReadThrough(markRuntimePersistedProfiles(synced));
+  }
+
+  function loadRuntimeAuthProfileStore(
+    agentDir?: string,
+    options?: LoadAuthProfileStoreOptions,
+    env?: NodeJS.ProcessEnv,
+    readPreparedStore?: (databasePath: string) => AuthProfileStore,
+  ): AuthProfileStore {
+    if (isEnvOnlyAuthProfileRuntime()) {
+      return createEmptyAuthProfileStore();
+    }
+    if (options?.profileId && isUserModelAuthProfileId(options.profileId)) {
+      const shared = loadAuthProfileStoreForRuntime(
+        agentDir,
+        { ...options, profileId: undefined },
+        env,
+      );
+      return captureAuthProfileStoreScope().isolated
+        ? shared
+        : materializePersonalAuthProfile(shared, options.profileId);
+    }
+    const effectiveAgentDir = resolveRuntimeAuthProfileAgentDir(agentDir);
+    const effectiveOptions = resolveRuntimeAuthProfileLoadOptions(options);
+    if (!readPreparedStore && (!effectiveAgentDir || !effectiveOptions?.inheritedAuthDir)) {
+      prepareSharedAuthStoreOwnershipForNative(env ?? getScopedAuthProfileEnv());
+    }
+    const authPath = effectiveAgentDir
+      ? resolveAgentAuthPath(effectiveAgentDir)
+      : resolveSharedAuthPath(env);
+    const store = readPreparedStore
+      ? readPreparedStore(authPath)
+      : loadAuthProfileStoreForAgent(effectiveAgentDir, effectiveOptions, env);
+    const mainAuthPath = effectiveOptions?.inheritedAuthDir
+      ? resolveAgentAuthPath(effectiveOptions.inheritedAuthDir)
+      : resolveSharedAuthPath(env);
+    const externalCli = resolveExternalCliOverlayOptions(effectiveOptions);
+    const isMainStore = !effectiveAgentDir || authPath === mainAuthPath;
+    const mainStore = isMainStore
+      ? undefined
+      : loadInheritedAuthProfileStore(
+          () =>
+            readPreparedStore
+              ? readPreparedStore(mainAuthPath)
+              : loadAuthProfileStoreForAgent(
+                  effectiveOptions?.inheritedAuthDir,
+                  effectiveOptions,
+                  env,
+                ),
+          effectiveOptions?.inheritedAuthDir,
+          env ?? getScopedAuthProfileEnv(),
+        );
+    const mergedStore = mainStore
+      ? mergeAuthProfileStores(mainStore, store, { preserveBaseRuntimeExternalProfiles: true })
+      : store;
+    return setRuntimeLocalProfileMetadata(
+      overlayExternalAuthProfiles(mergedStore, {
+        agentDir: effectiveAgentDir,
+        ...(env ? { env } : {}),
+        ...externalCli,
+      }),
+      listRuntimeLocalProfileIds(store, mainStore),
+      !isMainStore && runtimeStoreInheritsMainState(mergedStore, store),
+      isMainStore ? undefined : store,
+    );
+  }
+
+  const { loadAuthProfileStoreForRuntime, withPreparedAuthProfileStoreReads, ...runtimeReads } =
+    createAuthProfileStoreRuntimeReader({
+      loadAuthProfileStoreForAgent,
+      loadRuntimeAuthProfileStore,
+      withPreparedExternalAuthProfiles,
+    });
+
+  async function findPersistedAuthProfileCredentialAsync(params: {
+    agentDir?: string;
+    profileId: string;
+  }): Promise<AuthProfileStore["profiles"][string] | undefined> {
+    if (isEnvOnlyAuthProfileRuntime()) {
+      return undefined;
+    }
+    if (isUserModelAuthProfileId(params.profileId) && authProfileRuntimeMode.getStore()) {
+      return undefined;
+    }
+    return withPreparedAuthProfileStoreReads(
+      params.agentDir,
+      { readOnly: true, profileId: params.profileId },
+      async (reads) => {
+        if (isUserModelAuthProfileId(params.profileId)) {
+          const store = await reads.materializePersonalProfile(createEmptyAuthProfileStore());
+          return store.profiles[params.profileId];
+        }
+        let requestedPath: string | undefined;
+        const readCredential = async (agentDir: string | undefined) => {
+          let recordedCredential: AuthProfileStore["profiles"][string] | undefined;
+          await reads.readStore(agentDir, {
+            ...reads.options,
+            // Read the captured persisted rows, not the composed runtime/CLI overlay.
+            onReadOwner: (owner) => {
+              requestedPath ??= owner.databasePath;
+              recordedCredential = owner.readStore()?.profiles[params.profileId];
+            },
+          });
+          return recordedCredential;
+        };
+        const requestedCredential = await readCredential(reads.effectiveAgentDir);
+        const scopedSharedStore = reads.runInCapturedScope(getScopedSharedAuthStore);
+        if (scopedSharedStore) {
+          return requestedCredential ?? scopedSharedStore.profiles[params.profileId];
+        }
+        if (
+          requestedCredential ||
+          !reads.effectiveAgentDir ||
+          requestedPath === (await reads.sharedPath())
+        ) {
+          return requestedCredential;
+        }
+        return readCredential(reads.runInCapturedScope(() => resolveRuntimeAuthProfileAgentDir()));
+      },
+    );
+  }
+
+  /** Retain credential ownership after the temporary worker-read scope is disposed. */
+  async function prepareAuthProfileCredentialRead(params: {
+    agentDir?: string;
+    profileId: string;
+    store: AuthProfileStore;
+  }): Promise<(() => AuthProfileStore["profiles"][string] | undefined) | null> {
+    // Catalog workers return published facts; only the host retains authority for effects.
+    if (isEnvOnlyAuthProfileRuntime() || getWorkerAuthProfileWrites()) {
+      return null;
+    }
+    return withPreparedAuthProfileStoreReads(
+      params.agentDir,
+      { readOnly: true, profileId: params.profileId },
+      async (reads) => {
+        let requestedPath: string | undefined;
+        const prepare = async (agentDir: string | undefined) => {
+          let readCurrent: AuthProfileReadOwner["readCurrentCredential"];
+          await reads.readStore(agentDir, {
+            ...reads.options,
+            onReadOwner: (owner) => {
+              requestedPath ??= owner.databasePath;
+              readCurrent = owner.readCurrentCredential;
+            },
+          });
+          if (!readCurrent) {
+            throw new Error("Auth profile credential authority was not prepared");
+          }
+          return readCurrent;
+        };
+        const requested = await prepare(reads.effectiveAgentDir);
+        const scopedSharedStore = reads.runInCapturedScope(getScopedSharedAuthStore);
+        let inherited: typeof requested | undefined;
+        if (scopedSharedStore) {
+          inherited = await prepareScopedSharedAuthProfileCredentialRead(
+            reads.env,
+            params.profileId,
+          );
+        } else if (reads.effectiveAgentDir) {
+          const inheritedAgentDir = reads.options.inheritedAuthDir;
+          const inheritedPath = inheritedAgentDir
+            ? resolveAgentAuthPath(inheritedAgentDir)
+            : await reads.sharedPath();
+          if (requestedPath !== inheritedPath) {
+            inherited = await prepare(inheritedAgentDir);
+          }
+        }
+        // Keep the absent local dependency: a later local insert shadows shared credentials.
+        const readCurrent = () => requested() ?? inherited?.();
+        for (;;) {
+          try {
+            return readCurrent() ||
+              params.store.runtimePersistedProfileIds?.includes(params.profileId)
+              ? readCurrent
+              : null;
+          } catch (error) {
+            if (!(error instanceof AuthProfileCredentialPublicationPendingError)) {
+              throw error;
             }
-            acc[provider] = list;
-            return acc;
-          },
-          {} as Record<string, string[]>,
+            await error.waitUntilCurrent();
+          }
+        }
+      },
+    );
+  }
+
+  /** Resolve persisted ownership from worker-prepared rows, including inherited OAuth. */
+  async function resolvePersistedAuthProfileOwnerAgentDirAsync(params: {
+    agentDir?: string;
+    profileId: string;
+  }): Promise<string | undefined> {
+    if (isEnvOnlyAuthProfileRuntime() || isUserModelAuthProfileId(params.profileId)) {
+      return undefined;
+    }
+    const agentDir = resolveRuntimeAuthProfileAgentDir(params.agentDir);
+    if (!agentDir) {
+      return undefined;
+    }
+    const mainAgentDir = resolveRuntimeAuthProfileAgentDir();
+    return withPreparedAuthProfileStoreReads(
+      agentDir,
+      { readOnly: true, profileId: params.profileId },
+      async (reads) => {
+        const readCredential = async (ownerAgentDir: string | undefined) => {
+          let credential: AuthProfileStore["profiles"][string] | undefined;
+          await reads.readStore(ownerAgentDir, {
+            ...reads.options,
+            // Ownership follows persisted credentials, not runtime/CLI overlays.
+            onReadOwner: (owner) => {
+              credential = owner.readStore()?.profiles[params.profileId];
+            },
+          });
+          return credential;
+        };
+        const requestedProfile = await readCredential(agentDir);
+        const mainPath = mainAgentDir
+          ? resolveAgentAuthPath(mainAgentDir)
+          : await reads.sharedPath();
+        if (resolveAgentAuthPath(agentDir) === mainPath) {
+          return undefined;
+        }
+        const mainProfile = await readCredential(mainAgentDir);
+        if (!requestedProfile) {
+          return mainProfile ? undefined : agentDir;
+        }
+        return shouldUseMainOwnerForLocalOAuthCredential({
+          profileId: params.profileId,
+          local: requestedProfile,
+          main: mainProfile,
+        })
+          ? undefined
+          : agentDir;
+      },
+    );
+  }
+
+  const {
+    loadAuthProfileStoreWithoutExternalProfiles,
+    loadAuthProfileStoreWithoutExternalProfilesAsync,
+    loadAuthProfileStoreForCatalogAsync,
+    ensureAuthProfileStore,
+    ensureAuthProfileStoreAsync,
+    ensureAuthProfileStoreWithoutExternalProfiles,
+    ensureAuthProfileStoreWithoutExternalProfilesAsync,
+    ensureAuthProfileStoreForLocalUpdate,
+    ensureAuthProfileStoreForLocalUpdateAsync,
+    prepareAuthProfileStoreForModelRuntime,
+    prepareAuthProfileProvider,
+  } = createAuthProfileStoreReadRuntime({
+    findPersistedAuthProfileCredentialAsync,
+    resolvePersistedLoadOptions,
+    loadAuthProfileStoreForAgent,
+    withPreparedAuthProfileStoreReads,
+    overlayExternalAuthProfiles,
+    withPreparedExternalAuthProfiles,
+  });
+
+  /** Retain read owners, never copies of their migration refusals, for a session facade. */
+  function captureAuthProfileStoreReadScope(agentDir: string, config: OpenClawConfig | undefined) {
+    let mode = authProfileRuntimeMode.getStore();
+    const env = { ...(mode?.kind === "agent-dir" ? mode.env : process.env) };
+    const effectiveAgentDir = mode?.kind === "agent-dir" ? mode.agentDir : agentDir;
+    const owners = new Map<string, AuthProfileReadOwner>();
+    if (mode?.kind === "agent-dir" && mode.sharedStore) {
+      const databasePath = resolveSharedAuthPath(env);
+      mode = { ...mode, sharedStore: withCredentialSources(mode.sharedStore, databasePath) };
+      owners.set(databasePath, {
+        databasePath,
+        candidates: resolveLegacyAuthProfileSourceCandidates({ env }),
+        readStore: () => (mode?.kind === "agent-dir" ? (mode.sharedStore ?? null) : null),
+      });
+    }
+    const readOptions: LoadAuthProfileStoreOptions = {
+      config,
+      readOnly: true,
+      allowKeychainPrompt: false,
+      deferScopedMigrationRefusals: true,
+      onReadOwner: (owner) => {
+        owners.set(owner.databasePath, owner);
+      },
+    };
+    const runInScope = <T>(load: () => T): T =>
+      mode ? authProfileRuntimeMode.run(mode, load) : authProfileRuntimeMode.exit(load);
+    const assertReadOwners = () => {
+      // Supplied shared snapshots must still honor their owner's all-provider refusal.
+      for (const owner of owners.values()) {
+        assertAuthProfileMigrationStateAtDatabasePath(owner.databasePath, undefined, config, true);
+      }
+    };
+    const read = (): AuthProfileStore => {
+      const store = runInScope(() =>
+        loadAuthProfileStoreForRuntime(effectiveAgentDir, readOptions, env),
+      );
+      assertReadOwners();
+      return store;
+    };
+    const readAsync = async (): Promise<AuthProfileStore> => {
+      const store = await runInScope(() =>
+        runtimeReads.loadAuthProfileStoreForRuntimeAsync(effectiveAgentDir, readOptions, env),
+      );
+      assertReadOwners();
+      return store;
+    };
+    return {
+      agentDir: effectiveAgentDir,
+      env,
+      envOnly: mode?.kind === "env-only",
+      read,
+      readAsync,
+      getRuntimeSnapshots: () =>
+        [...owners.keys()]
+          .map((databasePath) => getRuntimeAuthProfileStoreSnapshotAtDatabasePath(databasePath))
+          .filter((snapshot) => snapshot !== undefined),
+      assertCredentialReady: (source: AuthProfileCredentialSource, baseUrl?: string) => {
+        const requestConfig =
+          config && baseUrl !== undefined
+            ? projectModelProviderConfig(config, source.provider, { baseUrl })
+            : config;
+        assertAuthProfileCredentialMigrationStateAtDatabasePath(
+          source.databasePath,
+          source.provider,
+          requestConfig,
+        );
+      },
+      prepareProviderReady: async () => {
+        for (const owner of owners.values()) {
+          await prepareAuthProfileMigrationCandidates({
+            databasePath: owner.databasePath,
+            candidates: owner.candidates,
+            hasCredentials: Object.keys(owner.readStore()?.profiles ?? {}).length > 0,
+            assertCurrent: assertReadOwners,
+          });
+        }
+      },
+      assertProviderReady: (provider?: string, baseUrl?: string) => {
+        const requestConfig =
+          config && provider && baseUrl !== undefined
+            ? projectModelProviderConfig(config, provider, { baseUrl })
+            : config;
+        for (const owner of owners.values()) {
+          assertAuthProfileMigrationStateAtDatabasePath(
+            owner.databasePath,
+            provider,
+            requestConfig,
+          );
+        }
+      },
+    };
+  }
+
+  function createAuthProfileStoreReadScope(agentDir: string, config: OpenClawConfig | undefined) {
+    const scope = captureAuthProfileStoreReadScope(agentDir, config);
+    return { ...scope, store: scope.read() };
+  }
+
+  async function createAuthProfileStoreReadScopeAsync(
+    agentDir: string,
+    config: OpenClawConfig | undefined,
+  ) {
+    const scope = captureAuthProfileStoreReadScope(agentDir, config);
+    return { ...scope, store: await scope.readAsync() };
+  }
+
+  /**
+   * @deprecated Await loadAuthProfileStoreForRuntimeAsync from openclaw/plugin-sdk/agent-runtime
+   * with readOnly: true and allowKeychainPrompt: false. Supported through 2026-12-31. Removal in the first January 2027 stable release.
+   */
+  function loadAuthProfileStoreForSecretsRuntime(
+    agentDir?: string,
+    options?: Pick<
+      LoadAuthProfileStoreOptions,
+      | "config"
+      | "profileId"
+      | "externalCli"
+      | "externalCliProviderIds"
+      | "externalCliProfileIds"
+      | "inheritedAuthDir"
+    >,
+  ): AuthProfileStore {
+    warnPluginSdkDeprecation({
+      family: "auth-profiles",
+      method: "loadAuthProfileStoreForSecretsRuntime",
+      replacement:
+        "loadAuthProfileStoreForRuntimeAsync from openclaw/plugin-sdk/agent-runtime with readOnly: true and allowKeychainPrompt: false",
+    });
+    return loadAuthProfileStoreForRuntime(agentDir, {
+      ...options,
+      readOnly: true,
+      allowKeychainPrompt: false,
+    });
+  }
+
+  /** Load auth profiles for secret resolution without keychain prompts or writes. */
+  function loadAuthProfileStoreForSecretsRuntimeAsync(
+    agentDir?: string,
+    options?: Parameters<typeof loadAuthProfileStoreForSecretsRuntime>[1],
+  ): Promise<AuthProfileStore> {
+    return runtimeReads.loadAuthProfileStoreForRuntimeAsync(agentDir, {
+      ...options,
+      readOnly: true,
+      allowKeychainPrompt: false,
+    });
+  }
+
+  function saveAuthProfileStoreInTransaction(
+    store: AuthProfileStore,
+    agentDir: string | undefined,
+    options: SaveAuthProfileStoreOptions | undefined,
+    database: AuthProfileDatabase,
+    owner: AuthProfileStoreOwner | PreparedAuthProfileStoreOwner,
+    publishFromSuppliedStore = false,
+  ): RuntimeSnapshotPublication {
+    // Shared-state rows are global: never scope their persistence or runtime snapshots to an
+    // agent, or shared credentials are published and cached as agent-local state.
+    const persistenceAgentDir = "agentId" in database ? agentDir : undefined;
+    const savedAuthPath = owner.databasePath;
+    const mainAuthPath = owner.sharedDatabasePath;
+    const savesMainStore = savedAuthPath === mainAuthPath;
+    const loadedPersistedStores = loadPersistedAuthProfileStores(
+      persistenceAgentDir,
+      database,
+      owner,
+    );
+    const persistedStores: PersistedAuthProfileStores = {
+      ...loadedPersistedStores,
+      localStore: loadedPersistedStores.localStore ?? {
+        version: AUTH_STORE_VERSION,
+        profiles: {},
+        ...loadPersistedAuthProfileState(persistenceAgentDir, database),
+      },
+    };
+    const buildLocalStore = (saveOptions = options) =>
+      buildLocalAuthProfileStoreForSave({
+        getScopedSharedAuthStore,
+        listRuntimeExternalAuthProfiles,
+        owner,
+        store,
+        agentDir: persistenceAgentDir,
+        options: saveOptions,
+        persistedStores,
+      });
+    const localStore = buildLocalStore();
+    const existingRaw = readPersistedAuthProfileStoreRaw(persistenceAgentDir, database);
+    const existingState = readPersistedAuthProfileStateRaw(persistenceAgentDir, database);
+    const { payload, statePayload, publication } = prepareAuthProfileStoreMutation({
+      existingRaw,
+      existingState,
+      store: localStore,
+      selectionProfiles: {
+        ...persistedStores.mainStore?.profiles,
+        ...store.profiles,
+        ...localStore.profiles,
+      },
+    });
+    const { credentialsChanged, stateChanged } = publication;
+    const suppliedRuntimeStore = publishFromSuppliedStore
+      ? markRuntimePersistedProfiles(
+          buildLocalStore({ ...options, filterExternalAuthProfiles: false }),
+          localStore,
         )
       : undefined;
-  return {
-    version: Number(record.version ?? AUTH_STORE_VERSION),
-    profiles: normalized,
-    order,
-    lastGood:
-      record.lastGood && typeof record.lastGood === "object"
-        ? (record.lastGood as Record<string, string>)
-        : undefined,
-    usageStats:
-      record.usageStats && typeof record.usageStats === "object"
-        ? (record.usageStats as Record<string, ProfileUsageStats>)
-        : undefined,
-  };
-}
-
-function mergeRecord<T>(
-  base?: Record<string, T>,
-  override?: Record<string, T>,
-): Record<string, T> | undefined {
-  if (!base && !override) {
-    return undefined;
-  }
-  if (!base) {
-    return { ...override };
-  }
-  if (!override) {
-    return { ...base };
-  }
-  return { ...base, ...override };
-}
-
-function mergeAuthProfileStores(
-  base: AuthProfileStore,
-  override: AuthProfileStore,
-): AuthProfileStore {
-  if (
-    Object.keys(override.profiles).length === 0 &&
-    !override.order &&
-    !override.lastGood &&
-    !override.usageStats
-  ) {
-    return base;
-  }
-  return {
-    version: Math.max(base.version, override.version ?? base.version),
-    profiles: { ...base.profiles, ...override.profiles },
-    order: mergeRecord(base.order, override.order),
-    lastGood: mergeRecord(base.lastGood, override.lastGood),
-    usageStats: mergeRecord(base.usageStats, override.usageStats),
-  };
-}
-
-function mergeOAuthFileIntoStore(store: AuthProfileStore): boolean {
-  const oauthPath = resolveOAuthPath();
-  const oauthRaw = loadJsonFile(oauthPath);
-  if (!oauthRaw || typeof oauthRaw !== "object") {
-    return false;
-  }
-  const oauthEntries = oauthRaw as Record<string, OAuthCredentials>;
-  let mutated = false;
-  for (const [provider, creds] of Object.entries(oauthEntries)) {
-    if (!creds || typeof creds !== "object") {
-      continue;
+    if (credentialsChanged) {
+      writePersistedAuthProfileStoreRaw(payload, persistenceAgentDir, database);
     }
-    const profileId = `${provider}:default`;
-    if (store.profiles[profileId]) {
-      continue;
+    if (stateChanged) {
+      writePersistedAuthProfileStateRaw(statePayload, persistenceAgentDir, database);
     }
-    store.profiles[profileId] = {
-      type: "oauth",
-      provider,
-      ...creds,
-    };
-    mutated = true;
-  }
-  return mutated;
-}
-
-function applyLegacyStore(store: AuthProfileStore, legacy: LegacyAuthStore): void {
-  for (const [provider, cred] of Object.entries(legacy)) {
-    const profileId = `${provider}:default`;
-    if (cred.type === "api_key") {
-      store.profiles[profileId] = {
-        type: "api_key",
-        provider: String(cred.provider ?? provider),
-        key: cred.key,
-        ...(cred.email ? { email: cred.email } : {}),
+    if ("env" in owner) {
+      const persisted = mergePersistedAuthProfileState(
+        credentialsChanged ? payload : existingRaw,
+        () => (stateChanged ? statePayload : existingState),
+      );
+      const publishSource = () => {
+        noteAuthProfileFileWrite(savedAuthPath);
+        recordRuntimeAuthProfilePersistedStore(savedAuthPath, persisted);
       };
-      continue;
+      if (!deferSqlitePostCommitPublication(database.db, publishSource)) {
+        publishSource();
+      }
     }
-    if (cred.type === "token") {
-      store.profiles[profileId] = {
-        type: "token",
-        provider: String(cred.provider ?? provider),
-        token: cred.token,
-        ...(typeof cred.expires === "number" ? { expires: cred.expires } : {}),
-        ...(cred.email ? { email: cred.email } : {}),
-      };
-      continue;
-    }
-    store.profiles[profileId] = {
-      type: "oauth",
-      provider: String(cred.provider ?? provider),
-      access: cred.access,
-      refresh: cred.refresh,
-      expires: cred.expires,
-      ...(cred.enterpriseUrl ? { enterpriseUrl: cred.enterpriseUrl } : {}),
-      ...(cred.projectId ? { projectId: cred.projectId } : {}),
-      ...(cred.accountId ? { accountId: cred.accountId } : {}),
-      ...(cred.email ? { email: cred.email } : {}),
+    const committedSharedStore = savesMainStore
+      ? setRuntimeLocalProfileMetadata(
+          markRuntimePersistedProfiles(localStore),
+          listRuntimeLocalProfileIds(localStore),
+        )
+      : undefined;
+    const publishRuntimeSnapshots = () => {
+      observeCanonicalAuthProfileCredentials(savedAuthPath, payload.profiles);
+      copyCanonicalAuthProfileCredentialObservations(payload.profiles, localStore.profiles);
+      if (suppliedRuntimeStore) {
+        copyCanonicalAuthProfileCredentialObservations(
+          payload.profiles,
+          suppliedRuntimeStore.profiles,
+        );
+      }
+      // Main-store publication invalidates derived stores. Capture the latest
+      // overlays at the publication edge so post-commit refreshes are retained.
+      const derivedSnapshots = savesMainStore
+        ? listRuntimeAuthProfileStoreSnapshotsForSharedOwner(owner, publication)
+        : [];
+      if (credentialsChanged || stateChanged) {
+        noteRuntimeAuthProfileStorePersistedMutation(persistenceAgentDir, publication, owner);
+      }
+      try {
+        assertAuthProfileMigrationStateAtDatabasePath(savedAuthPath);
+      } catch (error) {
+        // A refused materialization does not undo committed mutation facts. State-only
+        // writes need explicit eviction too; credential mutation already invalidates them.
+        for (const derived of derivedSnapshots) {
+          clearRuntimeAuthProfileStoreSnapshotAtDatabasePath(
+            derived.databasePath,
+            derived.agentDir,
+          );
+        }
+        throw error;
+      }
+      const publishedStore = suppliedRuntimeStore ?? committedSharedStore;
+      const existing = getOwnedRuntimeAuthProfileStoreSnapshotAtDatabasePath(savedAuthPath);
+      if (existing) {
+        if (publishedStore) {
+          publishPreparedRuntimeAuthProfileStoreSnapshot(
+            persistenceAgentDir,
+            existing,
+            owner,
+            publishedStore,
+          );
+        } else {
+          rebuildRuntimeAuthProfileStoreSnapshot(persistenceAgentDir, existing, owner);
+        }
+      }
+      if (suppliedRuntimeStore && !credentialsChanged && !stateChanged) {
+        return true;
+      }
+      let converged = true;
+      for (const derived of derivedSnapshots) {
+        converged =
+          convergeRuntimeAuthProfileStoreSnapshot(derived.databasePath, derived.agentDir, () => {
+            const updated =
+              committedSharedStore &&
+              updateRuntimeAuthProfileStoreInheritedCredentials(
+                derived.store,
+                committedSharedStore,
+                publication,
+              );
+            if (updated) {
+              assertAuthProfileMigrationStateAtDatabasePath(derived.databasePath);
+              publishPreparedRuntimeAuthProfileStoreSnapshot(
+                derived.agentDir,
+                derived,
+                { ...owner, databasePath: derived.databasePath },
+                updated,
+              );
+              return;
+            }
+            rebuildRuntimeAuthProfileStoreSnapshot(
+              derived.agentDir,
+              derived,
+              { ...owner, databasePath: derived.databasePath },
+              undefined,
+              committedSharedStore,
+              derived.store.runtimeLocalProfileIds,
+            );
+          }) && converged;
+      }
+      return converged;
+    };
+    return {
+      ...(persistenceAgentDir ? { agentDir: persistenceAgentDir } : {}),
+      databasePath: savedAuthPath,
+      publish: publishRuntimeSnapshots,
     };
   }
-}
 
-function loadCoercedStore(authPath: string): AuthProfileStore | null {
-  const raw = loadJsonFile(authPath);
-  return coerceAuthStore(raw);
-}
-
-export function loadAuthProfileStore(): AuthProfileStore {
-  const authPath = resolveAuthStorePath();
-  const asStore = loadCoercedStore(authPath);
-  if (asStore) {
-    // Sync from external CLI tools on every load.
-    const synced = syncExternalCliCredentials(asStore);
-    if (synced) {
-      saveJsonFile(authPath, asStore);
+  /**
+   * @deprecated Use updateAuthProfileStoreWithLock from openclaw/plugin-sdk/provider-auth.
+   * Supported through 2026-12-31. Removal in the first January 2027 stable release.
+   */
+  function saveAuthProfileStore(
+    store: AuthProfileStore,
+    agentDir?: string,
+    options?: SaveAuthProfileStoreOptions,
+    database?: AuthProfileDatabase,
+  ): void {
+    warnPluginSdkDeprecation({
+      family: "auth-profiles",
+      method: "saveAuthProfileStore",
+      replacement: "updateAuthProfileStoreWithLock from openclaw/plugin-sdk/provider-auth",
+    });
+    // Reject lossy SDK inputs before opening the write owner; normalize its detached copy later.
+    for (const credential of Object.values(store.profiles)) {
+      normalizeAuthProfileSecretRefs(credential);
     }
-    return asStore;
+    const effectiveAgentDir = resolveRuntimeAuthProfileAgentDir(agentDir);
+    if (database) {
+      // Retain a prepared transaction owner, or use a shared connection's canonical identity.
+      withAuthProfileCredentialWriteCustody(database.db, () =>
+        saveAuthProfileStoreWithPreparedOwner(
+          store,
+          effectiveAgentDir,
+          options,
+          database,
+          resolveAuthProfileStoreOwner(database, getScopedAuthProfileEnv()),
+        ),
+      );
+      return;
+    }
+    runAuthProfileWriteTransaction(
+      effectiveAgentDir,
+      (transactionDatabase, owner) => {
+        const publication = saveAuthProfileStoreInTransaction(
+          store,
+          effectiveAgentDir,
+          options,
+          transactionDatabase,
+          owner,
+        );
+        deferRuntimeSnapshotsAfterCommit(transactionDatabase, publication);
+      },
+      { sharedStoreWrite: options?.sharedStoreWrite, env: getScopedAuthProfileEnv() },
+    );
   }
-  const legacyRaw = loadJsonFile(resolveLegacyAuthStorePath());
-  const legacy = coerceLegacyStore(legacyRaw);
-  if (legacy) {
-    const store: AuthProfileStore = {
-      version: AUTH_STORE_VERSION,
-      profiles: {},
+
+  /** Core transaction callers carry the owner already selected before opening SQLite. */
+  function saveAuthProfileStoreWithPreparedOwner(
+    store: AuthProfileStore,
+    agentDir: string | undefined,
+    options: SaveAuthProfileStoreOptions | undefined,
+    database: AuthProfileDatabase,
+    owner: AuthProfileStoreOwner | PreparedAuthProfileStoreOwner,
+  ): void {
+    const publish = saveAuthProfileStoreInTransaction(
+      store,
+      agentDir,
+      options,
+      database,
+      owner,
+      true,
+    );
+    deferRuntimeSnapshotsAfterCommit(database, publish, true);
+  }
+
+  /**
+   * Commit only while both persisted auth rows still match the captured baseline.
+   * The caller claims `owned` before publishing because publication is fallible.
+   */
+  function saveAuthProfileStoreIfPersistenceSnapshotMatches(params: {
+    store: AuthProfileStore;
+    snapshot: AuthProfileStorePersistenceSnapshot;
+    agentDir?: string;
+    options?: SaveAuthProfileStoreOptions;
+    stateDir?: string;
+  }): CommittedAuthProfileStoreSave {
+    const agentDir = resolveRuntimeAuthProfileAgentDir(params.agentDir);
+    assertAuthProfilePersistenceOwner(params.snapshot.owner, agentDir, params.stateDir);
+    const { owned, publication } = runAuthProfileWriteTransaction(
+      agentDir,
+      (database, owner) => {
+        if (params.snapshot.owner.databasePath !== database.path) {
+          throw new Error("auth profile persistence snapshot belongs to another database");
+        }
+        const currentCredentials = readPersistedAuthProfileStoreRaw(agentDir, database);
+        const currentState = readPersistedAuthProfileStateRaw(agentDir, database);
+        if (
+          !isDeepStrictEqual(currentCredentials, params.snapshot.credentialsRaw) ||
+          !isDeepStrictEqual(currentState, params.snapshot.stateRaw)
+        ) {
+          throw new Error("auth profile store changed after secrets apply captured it");
+        }
+        const runtimeAtSaveEdge = captureRuntimeAuthProfileStorePersistenceSnapshot(owner);
+        const derivedRuntimeRevisionsAtSaveEdge = snapshotRevisions(
+          runtimeAtSaveEdge.derivedRuntimeStores,
+        );
+        const committedPublication = saveAuthProfileStoreInTransaction(
+          params.store,
+          agentDir,
+          params.options,
+          database,
+          owner,
+        );
+        const ownedSnapshot = {
+          owner,
+          credentialsRaw: readPersistedAuthProfileStoreRaw(agentDir, database),
+          stateRaw: readPersistedAuthProfileStateRaw(agentDir, database),
+          runtimeCaptured: false,
+          runtimeRevisionAtSaveEdge: runtimeAtSaveEdge.runtimeRevision,
+          derivedRuntimeRevisionsAtSaveEdge,
+        } satisfies AuthProfileStorePersistenceSnapshot;
+        return { owned: ownedSnapshot, publication: committedPublication };
+      },
+      { env: params.snapshot.owner.env },
+    );
+    return {
+      owned,
+      publishRuntimeSnapshots: () =>
+        publishRuntimeSnapshotsAfterCommit({
+          ...publication,
+          publish: () => {
+            const owner = owned.owner;
+            recordRuntimeAuthProfileStorePublicationEdge(
+              owned,
+              captureRuntimeAuthProfileStorePersistenceSnapshot(owner),
+            );
+            const converged = publication.publish();
+            recordRuntimeAuthProfileStoreOwnership(
+              owned,
+              captureRuntimeAuthProfileStorePersistenceSnapshot(owner),
+            );
+            return converged;
+          },
+        }),
     };
-    applyLegacyStore(store, legacy);
-    syncExternalCliCredentials(store);
-    return store;
   }
 
-  const store: AuthProfileStore = { version: AUTH_STORE_VERSION, profiles: {} };
-  syncExternalCliCredentials(store);
-  return store;
-}
-
-function loadAuthProfileStoreForAgent(
-  agentDir?: string,
-  options?: LoadAuthProfileStoreOptions,
-): AuthProfileStore {
-  const readOnly = options?.readOnly === true;
-  const authPath = resolveAuthStorePath(agentDir);
-  const asStore = loadCoercedStore(authPath);
-  if (asStore) {
-    // Runtime secret activation must remain read-only:
-    // sync external CLI credentials in-memory, but never persist while readOnly.
-    const synced = syncExternalCliCredentials(asStore);
-    if (synced && !readOnly) {
-      saveJsonFile(authPath, asStore);
-    }
-    return asStore;
-  }
-
-  // Fallback: inherit auth-profiles from main agent if subagent has none
-  if (agentDir && !readOnly) {
-    const mainAuthPath = resolveAuthStorePath(); // without agentDir = main
-    const mainRaw = loadJsonFile(mainAuthPath);
-    const mainStore = coerceAuthStore(mainRaw);
-    if (mainStore && Object.keys(mainStore.profiles).length > 0) {
-      // Clone main store to subagent directory for auth inheritance
-      saveJsonFile(authPath, mainStore);
-      log.info("inherited auth-profiles from main agent", { agentDir });
-      return mainStore;
-    }
-  }
-
-  const legacyRaw = loadJsonFile(resolveLegacyAuthStorePath(agentDir));
-  const legacy = coerceLegacyStore(legacyRaw);
-  const store: AuthProfileStore = {
-    version: AUTH_STORE_VERSION,
-    profiles: {},
+  return {
+    prepareAuthProfileStoreForModelRuntime,
+    ...runtimeReads,
+    loadAuthProfileStoreForRuntime,
+    createAuthProfileStoreReadScope,
+    createAuthProfileStoreReadScopeAsync,
+    updateAuthProfileStoreWithLock,
+    loadAuthProfileStoreForSecretsRuntime,
+    loadAuthProfileStoreForSecretsRuntimeAsync,
+    loadAuthProfileStoreWithoutExternalProfiles,
+    loadAuthProfileStoreWithoutExternalProfilesAsync,
+    loadAuthProfileStoreForCatalogAsync,
+    ensureAuthProfileStore,
+    ensureAuthProfileStoreAsync,
+    ensureAuthProfileStoreWithoutExternalProfiles,
+    ensureAuthProfileStoreWithoutExternalProfilesAsync,
+    ensureAuthProfileStoreForLocalUpdate,
+    ensureAuthProfileStoreForLocalUpdateAsync,
+    saveAuthProfileStore,
+    saveAuthProfileStoreWithPreparedOwner,
+    saveAuthProfileStoreIfPersistenceSnapshotMatches,
+    findPersistedAuthProfileCredential,
+    findPersistedAuthProfileCredentialAsync,
+    prepareAuthProfileCredentialRead,
+    resolvePersistedAuthProfileOwnerAgentDirAsync,
+    prepareAuthProfileProvider,
   };
-  if (legacy) {
-    applyLegacyStore(store, legacy);
-  }
-
-  const mergedOAuth = mergeOAuthFileIntoStore(store);
-  // Keep external CLI credentials visible in runtime even during read-only loads.
-  const syncedCli = syncExternalCliCredentials(store);
-  const forceReadOnly = process.env.OPENCLAW_AUTH_STORE_READONLY === "1";
-  const shouldWrite = !readOnly && !forceReadOnly && (legacy !== null || mergedOAuth || syncedCli);
-  if (shouldWrite) {
-    saveJsonFile(authPath, store);
-  }
-
-  // PR #368: legacy auth.json could get re-migrated from other agent dirs,
-  // overwriting fresh OAuth creds with stale tokens (fixes #363). Delete only
-  // after we've successfully written auth-profiles.json.
-  if (shouldWrite && legacy !== null) {
-    const legacyPath = resolveLegacyAuthStorePath(agentDir);
-    try {
-      fs.unlinkSync(legacyPath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-        log.warn("failed to delete legacy auth.json after migration", {
-          err,
-          legacyPath,
-        });
-      }
-    }
-  }
-
-  return store;
-}
-
-export function loadAuthProfileStoreForRuntime(
-  agentDir?: string,
-  options?: LoadAuthProfileStoreOptions,
-): AuthProfileStore {
-  const store = loadAuthProfileStoreForAgent(agentDir, options);
-  const authPath = resolveAuthStorePath(agentDir);
-  const mainAuthPath = resolveAuthStorePath();
-  if (!agentDir || authPath === mainAuthPath) {
-    return store;
-  }
-
-  const mainStore = loadAuthProfileStoreForAgent(undefined, options);
-  return mergeAuthProfileStores(mainStore, store);
-}
-
-export function loadAuthProfileStoreForSecretsRuntime(agentDir?: string): AuthProfileStore {
-  return loadAuthProfileStoreForRuntime(agentDir, { readOnly: true, allowKeychainPrompt: false });
-}
-
-export function ensureAuthProfileStore(
-  agentDir?: string,
-  options?: { allowKeychainPrompt?: boolean },
-): AuthProfileStore {
-  const runtimeStore = resolveRuntimeAuthProfileStore(agentDir);
-  if (runtimeStore) {
-    return runtimeStore;
-  }
-
-  const store = loadAuthProfileStoreForAgent(agentDir, options);
-  const authPath = resolveAuthStorePath(agentDir);
-  const mainAuthPath = resolveAuthStorePath();
-  if (!agentDir || authPath === mainAuthPath) {
-    return store;
-  }
-
-  const mainStore = loadAuthProfileStoreForAgent(undefined, options);
-  const merged = mergeAuthProfileStores(mainStore, store);
-
-  return merged;
-}
-
-export function saveAuthProfileStore(store: AuthProfileStore, agentDir?: string): void {
-  const authPath = resolveAuthStorePath(agentDir);
-  const profiles = Object.fromEntries(
-    Object.entries(store.profiles).map(([profileId, credential]) => {
-      if (credential.type === "api_key" && credential.keyRef && credential.key !== undefined) {
-        const sanitized = { ...credential } as Record<string, unknown>;
-        delete sanitized.key;
-        return [profileId, sanitized];
-      }
-      if (credential.type === "token" && credential.tokenRef && credential.token !== undefined) {
-        const sanitized = { ...credential } as Record<string, unknown>;
-        delete sanitized.token;
-        return [profileId, sanitized];
-      }
-      return [profileId, credential];
-    }),
-  ) as AuthProfileStore["profiles"];
-  const payload = {
-    version: AUTH_STORE_VERSION,
-    profiles,
-    order: store.order ?? undefined,
-    lastGood: store.lastGood ?? undefined,
-    usageStats: store.usageStats ?? undefined,
-  } satisfies AuthProfileStore;
-  saveJsonFile(authPath, payload);
 }

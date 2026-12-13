@@ -1,29 +1,48 @@
+// Matrix tests cover allowlist plugin behavior.
 import { describe, expect, it } from "vitest";
-import { normalizeMatrixAllowList, resolveMatrixAllowListMatch } from "./allowlist.js";
+import {
+  normalizeMatrixAllowList,
+  resolveMatrixAllowListMatch,
+  resolveMatrixDirectTarget,
+} from "./allowlist.js";
 
 describe("resolveMatrixAllowListMatch", () => {
   it("matches full user IDs and prefixes", () => {
     const userId = "@Alice:Example.org";
     const direct = resolveMatrixAllowListMatch({
-      allowList: normalizeMatrixAllowList(["@alice:example.org"]),
+      allowList: normalizeMatrixAllowList([userId]),
       userId,
     });
     expect(direct.allowed).toBe(true);
     expect(direct.matchSource).toBe("id");
 
     const prefixedMatrix = resolveMatrixAllowListMatch({
-      allowList: normalizeMatrixAllowList(["matrix:@alice:example.org"]),
+      allowList: normalizeMatrixAllowList([`MATRIX:${userId}`]),
       userId,
     });
     expect(prefixedMatrix.allowed).toBe(true);
     expect(prefixedMatrix.matchSource).toBe("prefixed-id");
 
     const prefixedUser = resolveMatrixAllowListMatch({
-      allowList: normalizeMatrixAllowList(["user:@alice:example.org"]),
+      allowList: normalizeMatrixAllowList([`USER:${userId}`]),
       userId,
     });
     expect(prefixedUser.allowed).toBe(true);
     expect(prefixedUser.matchSource).toBe("prefixed-user");
+  });
+
+  it("keeps complete Matrix user IDs case-sensitive", () => {
+    const allowList = normalizeMatrixAllowList(["@\u212A:example.org"]);
+
+    expect(resolveMatrixAllowListMatch({ allowList, userId: "@\u212A:example.org" }).allowed).toBe(
+      true,
+    );
+    expect(resolveMatrixAllowListMatch({ allowList, userId: "@k:example.org" }).allowed).toBe(
+      false,
+    );
+    expect(resolveMatrixAllowListMatch({ allowList, userId: "@\u212A:EXAMPLE.org" }).allowed).toBe(
+      false,
+    );
   });
 
   it("ignores display names and localparts", () => {
@@ -41,5 +60,15 @@ describe("resolveMatrixAllowListMatch", () => {
     });
     expect(match.allowed).toBe(true);
     expect(match.matchSource).toBe("wildcard");
+  });
+});
+
+describe("resolveMatrixDirectTarget", () => {
+  it("maps Matrix user ids to user targets", () => {
+    expect(resolveMatrixDirectTarget({ senderId: "matrix:@Alice:example.org" })).toEqual({
+      kind: "direct",
+      to: "user:@Alice:example.org",
+    });
+    expect(resolveMatrixDirectTarget({ senderId: " " })).toBeUndefined();
   });
 });

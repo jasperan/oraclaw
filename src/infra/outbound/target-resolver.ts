@@ -1,73 +1,70 @@
-import { getChannelPlugin } from "../../channels/plugins/index.js";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import type { AnyChannelPlugin as ChannelPlugin } from "../../channels/plugins/types.plugin.js";
 import type {
   ChannelDirectoryEntry,
   ChannelDirectoryEntryKind,
   ChannelId,
-} from "../../channels/plugins/types.js";
-import type { OpenClawConfig } from "../../config/config.js";
+} from "../../channels/plugins/types.public.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { defaultRuntime, type RuntimeEnv } from "../../runtime.js";
+import { captureChannelReadAuthority } from "../../shared/channel-read-authority.js";
 import { buildDirectoryCacheKey, DirectoryCache } from "./directory-cache.js";
-import { ambiguousTargetError, unknownTargetError } from "./target-errors.js";
+// Message CLI actions use scoped registries without activating the process-root registry.
+import { getRuntimeVisibleChannelPlugin } from "./runtime-visible-channels.js";
 import {
-  buildTargetResolverSignature,
-  normalizeChannelTargetInput,
+  ambiguousTargetError,
+  missingTargetError,
+  reservedTargetLiteralError,
+  unknownTargetError,
+} from "./target-errors.js";
+import {
+  looksLikeTargetId,
+  maybeResolvePluginMessagingTarget,
   normalizeTargetForProvider,
+  resolveNormalizedTargetInput,
+  resolveReservedTargetLiteral,
+  stripNormalizedTargetProviderPrefixes,
+  type ResolvedPluginMessagingTarget,
 } from "./target-normalization.js";
 
-export type TargetResolveKind = ChannelDirectoryEntryKind | "channel";
-
-export type ResolveAmbiguousMode = "error" | "best" | "first";
-
-export type ResolvedMessagingTarget = {
-  to: string;
-  kind: TargetResolveKind;
-  display?: string;
-  source: "normalized" | "directory";
+export type ResolvedMessagingTarget = Omit<ResolvedPluginMessagingTarget, "resolutionSource"> & {
+  resolutionSource: "plugin" | "directory" | "normalized";
 };
 
-export type ResolveMessagingTargetResult =
+type ResolveMessagingTargetResult =
   | { ok: true; target: ResolvedMessagingTarget }
   | { ok: false; error: Error; candidates?: ChannelDirectoryEntry[] };
 
-export async function resolveChannelTarget(params: {
-  cfg: OpenClawConfig;
-  channel: ChannelId;
-  input: string;
-  accountId?: string | null;
-  preferredKind?: TargetResolveKind;
-  runtime?: RuntimeEnv;
-}): Promise<ResolveMessagingTargetResult> {
-  return resolveMessagingTarget(params);
-}
-
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const directoryCache = new DirectoryCache<ChannelDirectoryEntry[]>(CACHE_TTL_MS);
+const directoryPluginIds = new WeakMap<ChannelPlugin, number>();
+let nextDirectoryPluginId = 1;
 
-export function resetDirectoryCache(params?: { channel?: ChannelId; accountId?: string | null }) {
-  if (!params?.channel) {
+export function resetDirectoryCache(params?: {
+  cfg: OpenClawConfig;
+  channel: ChannelId;
+  accountId?: string | null;
+}) {
+  if (!params) {
     directoryCache.clear();
     return;
   }
   const channelKey = params.channel;
   const accountKey = params.accountId ?? "default";
-  directoryCache.clearMatching((key) => {
-    if (!key.startsWith(`${channelKey}:`)) {
-      return false;
-    }
-    if (!params.accountId) {
-      return true;
-    }
-    return key.startsWith(`${channelKey}:${accountKey}:`);
-  });
+  directoryCache.clearMatching(
+    (key) =>
+      key.startsWith(`${channelKey}:`) &&
+      (!params.accountId || key.startsWith(`${channelKey}:${accountKey}:`)),
+    params.cfg,
+  );
 }
 
-function normalizeQuery(value: string): string {
-  return value.trim().toLowerCase();
-}
-
-function stripTargetPrefixes(value: string): string {
-  return value
-    .replace(/^(channel|user):/i, "")
+function stripTargetPrefixes(value: string, channel?: ChannelId, plugin?: ChannelPlugin): string {
+  const providerPrefixes = [channel, plugin?.id, ...(plugin?.messaging?.targetPrefixes ?? [])]
+    .map((prefix) => prefix?.trim().toLowerCase() ?? "")
+    .filter(Boolean);
+  return stripNormalizedTargetProviderPrefixes(value, providerPrefixes)
+    .replace(/^(channel|group|user):/i, "")
     .replace(/^[@#]/, "")
     .trim();
 }
@@ -76,176 +73,86 @@ export function formatTargetDisplay(params: {
   channel: ChannelId;
   target: string;
   display?: string;
-  kind?: ChannelDirectoryEntryKind;
 }): string {
-  const plugin = getChannelPlugin(params.channel);
+  const plugin = getRuntimeVisibleChannelPlugin(params.channel);
   if (plugin?.messaging?.formatTargetDisplay) {
     return plugin.messaging.formatTargetDisplay({
       target: params.target,
       display: params.display,
-      kind: params.kind,
     });
   }
 
   const trimmedTarget = params.target.trim();
   const lowered = trimmedTarget.toLowerCase();
   const display = params.display?.trim();
-  const kind =
-    params.kind ??
-    (lowered.startsWith("user:") ? "user" : lowered.startsWith("channel:") ? "group" : undefined);
-
   if (display) {
     if (display.startsWith("#") || display.startsWith("@")) {
       return display;
     }
-    if (kind === "user") {
+    if (lowered.startsWith("user:")) {
       return `@${display}`;
     }
-    if (kind === "group" || kind === "channel") {
+    if (lowered.startsWith("channel:")) {
       return `#${display}`;
     }
     return display;
   }
 
-  if (!trimmedTarget) {
-    return trimmedTarget;
-  }
-  if (trimmedTarget.startsWith("#") || trimmedTarget.startsWith("@")) {
+  if (!trimmedTarget || trimmedTarget.startsWith("#") || trimmedTarget.startsWith("@")) {
     return trimmedTarget;
   }
 
   const channelPrefix = `${params.channel}:`;
-  const withoutProvider = trimmedTarget.toLowerCase().startsWith(channelPrefix)
+  const withoutProvider = lowered.startsWith(channelPrefix)
     ? trimmedTarget.slice(channelPrefix.length)
     : trimmedTarget;
 
-  const withoutPrefix = withoutProvider.replace(/^telegram:/i, "");
-  if (/^channel:/i.test(withoutPrefix)) {
-    return `#${withoutPrefix.replace(/^channel:/i, "")}`;
-  }
-  if (/^user:/i.test(withoutPrefix)) {
-    return `@${withoutPrefix.replace(/^user:/i, "")}`;
-  }
-  return withoutPrefix;
-}
-
-function preserveTargetCase(channel: ChannelId, raw: string, normalized: string): string {
-  if (channel !== "slack") {
-    return normalized;
-  }
-  const trimmed = raw.trim();
-  if (/^channel:/i.test(trimmed) || /^user:/i.test(trimmed)) {
-    return trimmed;
-  }
-  if (trimmed.startsWith("#")) {
-    return `channel:${trimmed.slice(1).trim()}`;
-  }
-  if (trimmed.startsWith("@")) {
-    return `user:${trimmed.slice(1).trim()}`;
-  }
-  return trimmed;
+  return withoutProvider.replace(/^channel:/i, "#").replace(/^user:/i, "@");
 }
 
 function detectTargetKind(
   channel: ChannelId,
   raw: string,
-  preferred?: TargetResolveKind,
-): TargetResolveKind {
+  preferred?: ChannelDirectoryEntryKind,
+  plugin?: ChannelPlugin,
+): ChannelDirectoryEntryKind {
   if (preferred) {
     return preferred;
   }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return "group";
-  }
-
-  if (trimmed.startsWith("@") || /^<@!?/.test(trimmed) || /^user:/i.test(trimmed)) {
+  const inferredChatType = (
+    plugin ?? getRuntimeVisibleChannelPlugin(channel)
+  )?.messaging?.inferTargetChatType?.({
+    to: raw,
+  });
+  if (inferredChatType === "direct") {
     return "user";
   }
-  if (trimmed.startsWith("#") || /^channel:/i.test(trimmed)) {
+  if (inferredChatType === "channel" || inferredChatType === "group") {
+    return inferredChatType;
+  }
+
+  if (raw.startsWith("@") || /^<@!?/.test(raw) || /^user:/i.test(raw)) {
+    return "user";
+  }
+  if (raw.startsWith("#") || /^channel:/i.test(raw)) {
     return "group";
   }
 
-  // For some channels (e.g., BlueBubbles/iMessage), bare phone numbers are almost always DM targets.
-  if ((channel === "bluebubbles" || channel === "imessage") && /^\+?\d{6,}$/.test(trimmed)) {
+  const chatTypes = plugin?.capabilities?.chatTypes ?? [];
+  if (chatTypes.length > 0 && chatTypes.every((chatType) => chatType === "direct")) {
     return "user";
   }
 
   return "group";
 }
 
-function normalizeDirectoryEntryId(channel: ChannelId, entry: ChannelDirectoryEntry): string {
-  const normalized = normalizeTargetForProvider(channel, entry.id);
+function normalizeDirectoryEntryId(
+  channel: ChannelId,
+  entry: ChannelDirectoryEntry,
+  plugin?: ChannelPlugin,
+): string {
+  const normalized = normalizeTargetForProvider(channel, entry.id, plugin);
   return normalized ?? entry.id.trim();
-}
-
-function matchesDirectoryEntry(params: {
-  channel: ChannelId;
-  entry: ChannelDirectoryEntry;
-  query: string;
-}): boolean {
-  const query = normalizeQuery(params.query);
-  if (!query) {
-    return false;
-  }
-  const id = stripTargetPrefixes(normalizeDirectoryEntryId(params.channel, params.entry));
-  const name = params.entry.name ? stripTargetPrefixes(params.entry.name) : "";
-  const handle = params.entry.handle ? stripTargetPrefixes(params.entry.handle) : "";
-  const candidates = [id, name, handle].map((value) => normalizeQuery(value)).filter(Boolean);
-  return candidates.some((value) => value === query || value.includes(query));
-}
-
-function resolveMatch(params: {
-  channel: ChannelId;
-  entries: ChannelDirectoryEntry[];
-  query: string;
-}) {
-  const matches = params.entries.filter((entry) =>
-    matchesDirectoryEntry({ channel: params.channel, entry, query: params.query }),
-  );
-  if (matches.length === 0) {
-    return { kind: "none" as const };
-  }
-  if (matches.length === 1) {
-    return { kind: "single" as const, entry: matches[0] };
-  }
-  return { kind: "ambiguous" as const, entries: matches };
-}
-
-async function listDirectoryEntries(params: {
-  cfg: OpenClawConfig;
-  channel: ChannelId;
-  accountId?: string | null;
-  kind: ChannelDirectoryEntryKind;
-  runtime?: RuntimeEnv;
-  query?: string;
-  source: "cache" | "live";
-}): Promise<ChannelDirectoryEntry[]> {
-  const plugin = getChannelPlugin(params.channel);
-  const directory = plugin?.directory;
-  if (!directory) {
-    return [];
-  }
-  const runtime = params.runtime ?? defaultRuntime;
-  const useLive = params.source === "live";
-  const fn =
-    params.kind === "user"
-      ? useLive
-        ? (directory.listPeersLive ?? directory.listPeers)
-        : directory.listPeers
-      : useLive
-        ? (directory.listGroupsLive ?? directory.listGroups)
-        : directory.listGroups;
-  if (!fn) {
-    return [];
-  }
-  return await fn({
-    cfg: params.cfg,
-    accountId: params.accountId ?? undefined,
-    query: params.query ?? undefined,
-    limit: undefined,
-    runtime,
-  });
 }
 
 async function getDirectoryEntries(params: {
@@ -256,146 +163,106 @@ async function getDirectoryEntries(params: {
   query?: string;
   runtime?: RuntimeEnv;
   preferLiveOnMiss?: boolean;
+  plugin?: ChannelPlugin;
 }): Promise<ChannelDirectoryEntry[]> {
-  const signature = buildTargetResolverSignature(params.channel);
-  const listParams = {
-    cfg: params.cfg,
-    channel: params.channel,
-    accountId: params.accountId,
-    kind: params.kind,
-    query: params.query,
-    runtime: params.runtime,
-  };
+  const plugin = params.plugin ?? getRuntimeVisibleChannelPlugin(params.channel);
+  let pluginId = plugin ? directoryPluginIds.get(plugin) : undefined;
+  if (plugin && pluginId === undefined) {
+    pluginId = nextDirectoryPluginId++;
+    directoryPluginIds.set(plugin, pluginId);
+  }
+  const cacheQuery = normalizeLowercaseStringOrEmpty(params.query ?? "");
   const cacheKey = buildDirectoryCacheKey({
     channel: params.channel,
     accountId: params.accountId,
     kind: params.kind,
-    source: "cache",
-    signature,
+    // Plugin metadata is stable; in-place edits use the normal TTL or explicit reset.
+    signature: pluginId?.toString(),
+    query: cacheQuery,
   });
   const cached = directoryCache.get(cacheKey, params.cfg);
   if (cached) {
     return cached;
   }
-  const entries = await listDirectoryEntries({
-    ...listParams,
-    source: "cache",
-  });
-  if (entries.length > 0 || !params.preferLiveOnMiss) {
-    directoryCache.set(cacheKey, entries, params.cfg);
-    return entries;
-  }
-  const liveKey = buildDirectoryCacheKey({
-    channel: params.channel,
-    accountId: params.accountId,
-    kind: params.kind,
-    source: "live",
-    signature,
-  });
-  const liveEntries = await listDirectoryEntries({
-    ...listParams,
-    source: "live",
-  });
-  directoryCache.set(liveKey, liveEntries, params.cfg);
-  directoryCache.set(cacheKey, liveEntries, params.cfg);
-  return liveEntries;
-}
-
-function buildNormalizedResolveResult(params: {
-  channel: ChannelId;
-  raw: string;
-  normalized: string;
-  kind: TargetResolveKind;
-}): ResolveMessagingTargetResult {
-  const directTarget = preserveTargetCase(params.channel, params.raw, params.normalized);
-  return {
-    ok: true,
-    target: {
-      to: directTarget,
-      kind: params.kind,
-      display: stripTargetPrefixes(params.raw),
-      source: "normalized",
-    },
+  const listEntries = async (useLive: boolean): Promise<ChannelDirectoryEntry[]> => {
+    const directory = plugin?.directory;
+    if (!directory) {
+      return [];
+    }
+    const runtime = params.runtime ?? defaultRuntime;
+    const method = params.kind === "user" ? "listPeers" : "listGroups";
+    const fn = useLive ? (directory[`${method}Live`] ?? directory[method]) : directory[method];
+    if (!fn) {
+      return [];
+    }
+    captureChannelReadAuthority()?.();
+    return await fn({
+      cfg: params.cfg,
+      accountId: params.accountId ?? undefined,
+      query: params.query ?? undefined,
+      limit: undefined,
+      runtime,
+    });
   };
+  let entries = await listEntries(false);
+  if (entries.length === 0 && params.preferLiveOnMiss) {
+    // Empty directory results get one live lookup before caching the final result.
+    entries = await listEntries(true);
+  }
+  directoryCache.set(cacheKey, entries, params.cfg);
+  return entries;
 }
 
-function pickAmbiguousMatch(
-  entries: ChannelDirectoryEntry[],
-  mode: ResolveAmbiguousMode,
-): ChannelDirectoryEntry | null {
-  if (entries.length === 0) {
-    return null;
-  }
-  if (mode === "first") {
-    return entries[0] ?? null;
-  }
-  const ranked = entries.map((entry) => ({
-    entry,
-    rank: typeof entry.rank === "number" ? entry.rank : 0,
-  }));
-  const bestRank = Math.max(...ranked.map((item) => item.rank));
-  const best = ranked.find((item) => item.rank === bestRank)?.entry;
-  return best ?? entries[0] ?? null;
-}
-
-export async function resolveMessagingTarget(params: {
+export async function resolveChannelTarget(params: {
   cfg: OpenClawConfig;
   channel: ChannelId;
   input: string;
   accountId?: string | null;
-  preferredKind?: TargetResolveKind;
+  preferredKind?: ChannelDirectoryEntryKind;
   runtime?: RuntimeEnv;
-  resolveAmbiguous?: ResolveAmbiguousMode;
+  unknownTargetMode?: "error" | "normalized";
+  plugin?: ChannelPlugin;
 }): Promise<ResolveMessagingTargetResult> {
-  const raw = normalizeChannelTargetInput(params.input);
-  if (!raw) {
-    return { ok: false, error: new Error("Target is required") };
-  }
-  const plugin = getChannelPlugin(params.channel);
-  const providerLabel = plugin?.meta?.label ?? params.channel;
+  const raw = params.input.trim();
+  const plugin = params.plugin ?? getRuntimeVisibleChannelPlugin(params.channel);
+  const providerLabel = plugin?.meta.label ?? params.channel;
   const hint = plugin?.messaging?.targetResolver?.hint;
-  const kind = detectTargetKind(params.channel, raw, params.preferredKind);
-  const normalized = normalizeTargetForProvider(params.channel, raw) ?? raw;
-  const looksLikeTargetId = (): boolean => {
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      return false;
-    }
-    const lookup = plugin?.messaging?.targetResolver?.looksLikeId;
-    if (lookup) {
-      return lookup(trimmed, normalized);
-    }
-    if (/^(channel|group|user):/i.test(trimmed)) {
-      return true;
-    }
-    if (/^[@#]/.test(trimmed)) {
-      return true;
-    }
-    if (/^\+?\d{6,}$/.test(trimmed)) {
-      // BlueBubbles/iMessage phone numbers should usually resolve via the directory to a DM chat,
-      // otherwise the provider may pick an existing group containing that handle.
-      if (params.channel === "bluebubbles" || params.channel === "imessage") {
-        return false;
-      }
-      return true;
-    }
-    if (trimmed.includes("@thread")) {
-      return true;
-    }
-    if (/^(conversation|user):/i.test(trimmed)) {
-      return true;
-    }
-    return false;
-  };
-  if (looksLikeTargetId()) {
-    return buildNormalizedResolveResult({
-      channel: params.channel,
-      raw,
-      normalized,
-      kind,
-    });
+  if (!raw) {
+    return {
+      ok: false,
+      error: missingTargetError(providerLabel, hint),
+    };
   }
-  const query = stripTargetPrefixes(raw);
+  const kind = detectTargetKind(params.channel, raw, params.preferredKind, plugin);
+  const normalizedInput = resolveNormalizedTargetInput(params.channel, raw, plugin);
+  const normalized = normalizedInput?.normalized ?? raw;
+  const reservedLiteral = resolveReservedTargetLiteral({ raw, plugin });
+  const normalizedResult = (): ResolveMessagingTargetResult => ({
+    ok: true,
+    target: {
+      to: normalized,
+      kind,
+      display: stripTargetPrefixes(normalized),
+      source: "normalized",
+      resolutionSource: "normalized",
+    },
+  });
+  const resolvePluginTarget = (requireIdLike?: boolean) =>
+    maybeResolvePluginMessagingTarget({ ...params, input: raw, plugin, requireIdLike });
+  if (
+    normalizedInput &&
+    !reservedLiteral &&
+    looksLikeTargetId({
+      channel: params.channel,
+      raw: normalizedInput.raw,
+      normalized,
+      plugin,
+    })
+  ) {
+    const target = await resolvePluginTarget(true);
+    return target ? { ok: true, target } : normalizedResult();
+  }
+  const query = stripTargetPrefixes(raw, params.channel, plugin);
   const entries = await getDirectoryEntries({
     cfg: params.cfg,
     channel: params.channel,
@@ -404,54 +271,58 @@ export async function resolveMessagingTarget(params: {
     query,
     runtime: params.runtime,
     preferLiveOnMiss: true,
+    plugin,
   });
-  const match = resolveMatch({ channel: params.channel, entries, query });
-  if (match.kind === "single") {
-    const entry = match.entry;
+  const normalizedQuery = query.toLowerCase();
+  const matches = normalizedQuery
+    ? entries.filter((entry) => {
+        const candidates = [
+          normalizeDirectoryEntryId(params.channel, entry, plugin),
+          entry.name,
+          entry.handle,
+        ].map((value) =>
+          value ? stripTargetPrefixes(value, params.channel, plugin).toLowerCase() : "",
+        );
+        return candidates.some((value) =>
+          reservedLiteral ? value === normalizedQuery : value.includes(normalizedQuery),
+        );
+      })
+    : [];
+  const [entry] = matches;
+  if (matches.length === 1 && entry) {
     return {
       ok: true,
       target: {
-        to: normalizeDirectoryEntryId(params.channel, entry),
+        to: normalizeDirectoryEntryId(params.channel, entry, plugin),
         kind,
-        display: entry.name ?? entry.handle ?? stripTargetPrefixes(entry.id),
+        display:
+          entry.name ?? entry.handle ?? stripTargetPrefixes(entry.id, params.channel, plugin),
         source: "directory",
+        resolutionSource: "directory",
       },
     };
   }
-  if (match.kind === "ambiguous") {
-    const mode = params.resolveAmbiguous ?? "error";
-    if (mode !== "error") {
-      const best = pickAmbiguousMatch(match.entries, mode);
-      if (best) {
-        return {
-          ok: true,
-          target: {
-            to: normalizeDirectoryEntryId(params.channel, best),
-            kind,
-            display: best.name ?? best.handle ?? stripTargetPrefixes(best.id),
-            source: "directory",
-          },
-        };
-      }
-    }
+  if (matches.length > 1) {
     return {
       ok: false,
       error: ambiguousTargetError(providerLabel, raw, hint),
-      candidates: match.entries,
+      candidates: matches,
     };
   }
-  // For iMessage-style channels, allow sending directly to the normalized handle
-  // even if the directory doesn't contain an entry yet.
-  if (
-    (params.channel === "bluebubbles" || params.channel === "imessage") &&
-    /^\+?\d{6,}$/.test(query)
-  ) {
-    return buildNormalizedResolveResult({
-      channel: params.channel,
-      raw,
-      normalized,
-      kind,
-    });
+  // Directory misses are the fail-closed boundary for reserved literals.
+  if (reservedLiteral) {
+    return { ok: false, error: reservedTargetLiteralError(providerLabel, reservedLiteral, hint) };
+  }
+  const resolvedFallbackTarget = await resolvePluginTarget();
+  if (resolvedFallbackTarget) {
+    return {
+      ok: true,
+      target: resolvedFallbackTarget,
+    };
+  }
+
+  if (params.unknownTargetMode === "normalized") {
+    return normalizedResult();
   }
 
   return {
@@ -465,35 +336,28 @@ export async function lookupDirectoryDisplay(params: {
   channel: ChannelId;
   targetId: string;
   accountId?: string | null;
-  runtime?: RuntimeEnv;
 }): Promise<string | undefined> {
   const normalized = normalizeTargetForProvider(params.channel, params.targetId) ?? params.targetId;
 
   // Targets can resolve to either peers (DMs) or groups. Try both.
-  const [groups, users] = await Promise.all([
-    getDirectoryEntries({
-      cfg: params.cfg,
-      channel: params.channel,
-      accountId: params.accountId,
-      kind: "group",
-      runtime: params.runtime,
-      preferLiveOnMiss: false,
-    }),
-    getDirectoryEntries({
-      cfg: params.cfg,
-      channel: params.channel,
-      accountId: params.accountId,
-      kind: "user",
-      runtime: params.runtime,
-      preferLiveOnMiss: false,
-    }),
-  ]);
-
-  const findMatch = (candidates: ChannelDirectoryEntry[]) =>
-    candidates.find(
+  const directories = await Promise.all(
+    (["group", "user"] as const).map((kind) =>
+      getDirectoryEntries({
+        cfg: params.cfg,
+        channel: params.channel,
+        accountId: params.accountId,
+        kind,
+        preferLiveOnMiss: false,
+      }),
+    ),
+  );
+  for (const entries of directories) {
+    const entry = entries.find(
       (candidate) => normalizeDirectoryEntryId(params.channel, candidate) === normalized,
     );
-
-  const entry = findMatch(groups) ?? findMatch(users);
-  return entry?.name ?? entry?.handle ?? undefined;
+    if (entry) {
+      return entry.name ?? entry.handle ?? undefined;
+    }
+  }
+  return undefined;
 }

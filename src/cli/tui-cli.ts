@@ -1,49 +1,107 @@
+// Registers the terminal UI subcommand and normalizes its local-vs-gateway options.
 import type { Command } from "commander";
+import { CHAT_HISTORY_MAX_ENTRIES } from "../../packages/gateway-protocol/src/schema/chat-history-constants.js";
+import { formatErrorMessage } from "../infra/errors.js";
 import { defaultRuntime } from "../runtime.js";
-import { formatDocsLink } from "../terminal/links.js";
-import { theme } from "../terminal/theme.js";
-import { runTui } from "../tui/tui.js";
+import type { TuiOptions } from "../tui/tui-types.js";
+import { formatDocsHelp } from "./help-format.js";
+import { parseOptionalPositiveInteger } from "./parse-positive-integer.js";
 import { parseTimeoutMs } from "./parse-timeout.js";
+import { requireInteractiveTty, TUI_REQUIRES_TTY } from "./run-main-policy.js";
+import { resolveSessionTarget } from "./session-target.js";
+import { addTuiOptions } from "./tui-cli-options.js";
 
+type TuiCliOptions = Omit<TuiOptions, "timeoutMs" | "historyLimit" | "initialMessageTimeoutMs"> & {
+  timeoutMs?: string;
+  historyLimit?: string;
+};
+
+export async function runTuiCliAction(
+  target: string | undefined,
+  opts: TuiCliOptions,
+  invokedSubcommand = "tui",
+): Promise<void> {
+  if (!requireInteractiveTty(TUI_REQUIRES_TTY)) {
+    return;
+  }
+  const invokedAsLocalAlias = invokedSubcommand === "terminal" || invokedSubcommand === "chat";
+  const isLocal = Boolean(opts.local) || invokedAsLocalAlias;
+  if (target && isLocal) {
+    throw new Error(
+      "a session target cannot be combined with --local, openclaw chat, or openclaw terminal",
+    );
+  }
+  if (isLocal && (opts.url || opts.token || opts.password || opts.tlsFingerprint)) {
+    throw new Error(
+      "--local cannot be combined with --url, --token, --password, or --tls-fingerprint",
+    );
+  }
+  if (target && opts.session) {
+    throw new Error("pass one session target: use either the positional target or --session");
+  }
+  const timeoutMs = parseTimeoutMs(opts.timeoutMs);
+  if (opts.timeoutMs !== undefined && timeoutMs === undefined) {
+    defaultRuntime.error(`warning: invalid --timeout-ms "${opts.timeoutMs}"; ignoring`);
+  }
+  const historyLimit =
+    parseOptionalPositiveInteger(opts.historyLimit ?? undefined, "--history-limit", ".") ?? 200;
+  if (!isLocal && historyLimit > CHAT_HISTORY_MAX_ENTRIES) {
+    throw new Error(`--history-limit must be at most ${CHAT_HISTORY_MAX_ENTRIES}.`);
+  }
+
+  const gateway = {
+    url: opts.url,
+    token: opts.token,
+    password: opts.password,
+    tlsFingerprint: opts.tlsFingerprint,
+  };
+  const resolved = target
+    ? await resolveSessionTarget({
+        raw: target,
+        requiredScope: "operator.admin",
+        gateway,
+      })
+    : undefined;
+  const { runTui } = await import("../tui/tui.js");
+  const { url, token, password, tlsFingerprint } = resolved?.gateway ?? {};
+  await runTui({
+    local: isLocal,
+    ...(url ? { boundGateway: { url, token, password, tlsFingerprint } } : gateway),
+    session: resolved?.sessionKey ?? opts.session,
+    ...(resolved ? { agentId: resolved.agentId } : {}),
+    deliver: Boolean(opts.deliver),
+    thinking: opts.thinking,
+    message: opts.message,
+    timeoutMs,
+    historyLimit,
+  });
+}
+
+/** Attach the `tui` command plus its `terminal`/`chat` aliases to the root CLI. */
 export function registerTuiCli(program: Command) {
-  program
+  const command = program
     .command("tui")
+    .alias("terminal")
+    .alias("chat")
     .description("Open a terminal UI connected to the Gateway")
-    .option("--url <url>", "Gateway WebSocket URL (defaults to gateway.remote.url when configured)")
-    .option("--token <token>", "Gateway token (if required)")
-    .option("--password <password>", "Gateway password (if required)")
+    .argument("[target]", "Control UI URL, host/agent/ref, short ref, or agent:... key")
+    .option("--local", "Run against the local embedded agent runtime", false);
+  addTuiOptions(command)
     .option("--session <key>", 'Session key (default: "main", or "global" when scope is global)')
     .option("--deliver", "Deliver assistant replies", false)
     .option("--thinking <level>", "Thinking level override")
     .option("--message <text>", "Send an initial message after connecting")
     .option("--timeout-ms <ms>", "Agent timeout in ms (defaults to agents.defaults.timeoutSeconds)")
     .option("--history-limit <n>", "History entries to load", "200")
-    .addHelpText(
-      "after",
-      () => `\n${theme.muted("Docs:")} ${formatDocsLink("/cli/tui", "docs.openclaw.ai/cli/tui")}\n`,
-    )
-    .action(async (opts) => {
+    .addHelpText("after", () => formatDocsHelp("/cli/tui"))
+    .action(async (target: string | undefined, opts: TuiCliOptions, cmd: Command) => {
       try {
-        const timeoutMs = parseTimeoutMs(opts.timeoutMs);
-        if (opts.timeoutMs !== undefined && timeoutMs === undefined) {
-          defaultRuntime.error(
-            `warning: invalid --timeout-ms "${String(opts.timeoutMs)}"; ignoring`,
-          );
-        }
-        const historyLimit = Number.parseInt(String(opts.historyLimit ?? "200"), 10);
-        await runTui({
-          url: opts.url as string | undefined,
-          token: opts.token as string | undefined,
-          password: opts.password as string | undefined,
-          session: opts.session as string | undefined,
-          deliver: Boolean(opts.deliver),
-          thinking: opts.thinking as string | undefined,
-          message: opts.message as string | undefined,
-          timeoutMs,
-          historyLimit: Number.isNaN(historyLimit) ? undefined : historyLimit,
-        });
+        // `cmd.name()` always returns the canonical subcommand name (`tui`).
+        // Use the parsed parent args to see which alias the user actually typed.
+        const invokedSubcommand = cmd.parent?.args[0];
+        await runTuiCliAction(target, opts, invokedSubcommand);
       } catch (err) {
-        defaultRuntime.error(String(err));
+        defaultRuntime.error(formatErrorMessage(err));
         defaultRuntime.exit(1);
       }
     });

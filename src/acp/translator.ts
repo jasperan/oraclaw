@@ -1,127 +1,211 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import type {
-  Agent,
-  AgentSideConnection,
-  AuthenticateRequest,
-  AuthenticateResponse,
-  CancelNotification,
+  AgentContext,
   InitializeRequest,
   InitializeResponse,
+  AuthenticateRequest,
+  AuthenticateResponse,
+  CloseSessionRequest,
+  CloseSessionResponse,
   ListSessionsRequest,
   ListSessionsResponse,
   LoadSessionRequest,
   LoadSessionResponse,
   NewSessionRequest,
   NewSessionResponse,
-  PromptRequest,
-  PromptResponse,
+  ResumeSessionRequest,
+  ResumeSessionResponse,
+  SessionInfo,
+  SetSessionConfigOptionRequest,
+  SetSessionConfigOptionResponse,
   SetSessionModeRequest,
   SetSessionModeResponse,
-  StopReason,
 } from "@agentclientprotocol/sdk";
-import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import type { GatewayClient } from "../gateway/client.js";
-import type { EventFrame } from "../gateway/protocol/index.js";
+import { readMetadataNumber } from "@openclaw/acp-core/meta";
+import { createInMemorySessionStore, type AcpSessionStore } from "@openclaw/acp-core/session";
+import type { AcpServerOptions } from "@openclaw/acp-core/types";
+import { resolveIntegerOption } from "@openclaw/normalization-core/number-coercion";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import type { EventFrame } from "../../packages/gateway-protocol/src/index.js";
+import { GatewayClientRequestError, type GatewayClient } from "../gateway/client.js";
 import type { SessionsListResult } from "../gateway/session-utils.js";
-import {
-  createFixedWindowRateLimiter,
-  type FixedWindowRateLimiter,
-} from "../infra/fixed-window-rate-limit.js";
-import { shortenHomePath } from "../utils.js";
-import { getAvailableCommands } from "./commands.js";
-import {
-  extractAttachmentsFromPrompt,
-  extractTextFromPrompt,
-  formatToolTitle,
-  inferToolKind,
-} from "./event-mapper.js";
-import { readBool, readNumber, readString } from "./meta.js";
-import { parseSessionMeta, resetSessionIfNeeded, resolveSessionKey } from "./session-mapper.js";
-import { defaultAcpSessionStore, type AcpSessionStore } from "./session.js";
-import { ACP_AGENT_INFO, type AcpServerOptions } from "./types.js";
+import { createFixedWindowBudget } from "../infra/fixed-window-rate-limit.js";
+import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
+import type { AcpEventLedger } from "./event-ledger.js";
+import { parseSessionMeta } from "./session-mapper.js";
+import type { SessionSnapshot } from "./translator.presentation.js";
+import type { AcpPendingApprovalRelay } from "./translator.prompt-state.js";
+import { AcpTranslatorPromptStream } from "./translator.prompt-stream.js";
+import { readSessionReplayChunks } from "./translator.replay.js";
+import { AcpTranslatorSessionState } from "./translator.session-state.js";
+import { AcpTranslatorSessionUpdates } from "./translator.session-updates.js";
+import { ACP_AGENT_INFO } from "./types.js";
 
-// Maximum allowed prompt size (2MB) to prevent DoS via memory exhaustion (CWE-400, GHSA-cxpw-2g23-2vgw)
-const MAX_PROMPT_BYTES = 2 * 1024 * 1024;
+const ACP_LIST_SESSIONS_MAX_PAGE_SIZE = 100;
+const ACP_LIST_SESSIONS_MAX_CURSOR_OFFSET = 10_000;
 
-type PendingPrompt = {
-  sessionId: string;
-  sessionKey: string;
-  idempotencyKey: string;
-  resolve: (response: PromptResponse) => void;
-  reject: (err: Error) => void;
-  sentTextLength?: number;
-  sentText?: string;
-  toolCalls?: Set<string>;
+/** Maximum rows fetched to satisfy ACP session-list pagination plus next-page detection. */
+const ACP_LIST_SESSIONS_MAX_FETCH_LIMIT =
+  ACP_LIST_SESSIONS_MAX_CURSOR_OFFSET + ACP_LIST_SESSIONS_MAX_PAGE_SIZE + 1;
+
+type ListSessionsCursor = {
+  offset: number;
+  cwd?: string;
 };
 
-type AcpGatewayAgentOptions = AcpServerOptions & {
-  sessionStore?: AcpSessionStore;
-};
+function encodeListSessionsCursor(cursor: ListSessionsCursor): string {
+  return Buffer.from(JSON.stringify({ v: 1, ...cursor }), "utf8").toString("base64url");
+}
+
+function decodeListSessionsCursor(value: string | null | undefined): ListSessionsCursor {
+  if (value === null || value === undefined) {
+    return { offset: 0 };
+  }
+  let parsed: unknown;
+  try {
+    const bytes = Buffer.from(value, "base64url");
+    if (bytes.toString("base64url") !== value) {
+      throw new Error("non-canonical base64url");
+    }
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new Error("Invalid ACP session list cursor.");
+  }
+  if (!isRecord(parsed)) {
+    throw new Error("Invalid ACP session list cursor.");
+  }
+  if (parsed.v !== 1) {
+    throw new Error("Unsupported ACP session list cursor.");
+  }
+  if (
+    typeof parsed.offset !== "number" ||
+    !Number.isSafeInteger(parsed.offset) ||
+    parsed.offset < 0 ||
+    parsed.offset > ACP_LIST_SESSIONS_MAX_CURSOR_OFFSET
+  ) {
+    throw new Error("Invalid ACP session list cursor offset.");
+  }
+  const cwd = normalizeOptionalString(parsed.cwd);
+  const cursor = {
+    offset: parsed.offset,
+    ...(cwd ? { cwd } : {}),
+  };
+  if (encodeListSessionsCursor(cursor) !== value) {
+    throw new Error("Invalid ACP session list cursor.");
+  }
+  return cursor;
+}
+
+function assertAbsoluteCwd(cwd: string, method: string): void {
+  if (!path.isAbsolute(cwd)) {
+    throw new Error(`ACP ${method} requires an absolute cwd.`);
+  }
+}
 
 const SESSION_CREATE_RATE_LIMIT_DEFAULT_MAX_REQUESTS = 120;
 const SESSION_CREATE_RATE_LIMIT_DEFAULT_WINDOW_MS = 10_000;
 
-export class AcpGatewayAgent implements Agent {
-  private connection: AgentSideConnection;
-  private gateway: GatewayClient;
-  private opts: AcpGatewayAgentOptions;
-  private log: (msg: string) => void;
-  private sessionStore: AcpSessionStore;
-  private sessionCreateRateLimiter: FixedWindowRateLimiter;
-  private pendingPrompts = new Map<string, PendingPrompt>();
+const loadAcpSdkModule = createLazyRuntimeModule(() => import("@agentclientprotocol/sdk"));
+
+export class AcpGatewayAgent {
+  private readonly sessionUpdates: AcpTranslatorSessionUpdates;
+  private readonly promptStream: AcpTranslatorPromptStream;
+  private readonly sessionStore: AcpSessionStore;
+  private readonly sessionState: AcpTranslatorSessionState;
+  private readonly sessionCreateRateLimiter: ReturnType<typeof createFixedWindowBudget>;
+  readonly prompt: AcpTranslatorPromptStream["prompt"];
+  readonly cancel: AcpTranslatorPromptStream["cancel"];
+  private readonly ownedSessionStore: ReturnType<typeof createInMemorySessionStore> | undefined;
+  private readonly approvalRelays = new Map<string, AcpPendingApprovalRelay>();
+  private readonly log: (msg: string) => void;
 
   constructor(
-    connection: AgentSideConnection,
-    gateway: GatewayClient,
-    opts: AcpGatewayAgentOptions = {},
+    connection: Pick<AgentContext, "notify" | "request">,
+    private readonly gateway: GatewayClient,
+    private readonly opts: AcpServerOptions & {
+      eventLedger: AcpEventLedger;
+      sessionStore?: AcpSessionStore;
+    },
   ) {
-    this.connection = connection;
-    this.gateway = gateway;
-    this.opts = opts;
     this.log = opts.verbose ? (msg: string) => process.stderr.write(`[acp] ${msg}\n`) : () => {};
-    this.sessionStore = opts.sessionStore ?? defaultAcpSessionStore;
-    this.sessionCreateRateLimiter = createFixedWindowRateLimiter({
-      maxRequests: Math.max(
-        1,
-        opts.sessionCreateRateLimit?.maxRequests ?? SESSION_CREATE_RATE_LIMIT_DEFAULT_MAX_REQUESTS,
+    // Injected stores remain caller-owned; only the agent-created registry follows shutdown.
+    const sessionStore = (this.sessionStore =
+      opts.sessionStore === undefined
+        ? (this.ownedSessionStore = createInMemorySessionStore({
+            onSessionRemoved: (sessionId) => void this.releaseSessionMessages(sessionId),
+          }))
+        : opts.sessionStore);
+    this.sessionUpdates = new AcpTranslatorSessionUpdates({
+      connection,
+      eventLedger: opts.eventLedger,
+      log: this.log,
+    });
+    const sessionState = (this.sessionState = new AcpTranslatorSessionState(
+      gateway,
+      this.sessionUpdates,
+      this.log,
+    ));
+    this.promptStream = new AcpTranslatorPromptStream(
+      connection,
+      gateway,
+      opts,
+      sessionStore,
+      this.sessionUpdates,
+      sessionState,
+      this.approvalRelays,
+      this.log,
+    );
+    this.sessionCreateRateLimiter = createFixedWindowBudget({
+      maxRequests: resolveIntegerOption(
+        opts.sessionCreateRateLimit?.maxRequests,
+        SESSION_CREATE_RATE_LIMIT_DEFAULT_MAX_REQUESTS,
+        { min: 1 },
       ),
-      windowMs: Math.max(
-        1_000,
-        opts.sessionCreateRateLimit?.windowMs ?? SESSION_CREATE_RATE_LIMIT_DEFAULT_WINDOW_MS,
+      windowMs: resolveIntegerOption(
+        opts.sessionCreateRateLimit?.windowMs,
+        SESSION_CREATE_RATE_LIMIT_DEFAULT_WINDOW_MS,
+        { min: 1_000 },
       ),
     });
+    this.prompt = this.promptStream.prompt.bind(this.promptStream);
+    this.cancel = this.promptStream.cancel.bind(this.promptStream);
   }
 
   start(): void {
     this.log("ready");
   }
 
+  async shutdown(): Promise<void> {
+    const updatesClosed = this.sessionUpdates.stop();
+    try {
+      await this.promptStream.shutdown();
+    } finally {
+      await updatesClosed;
+      this.ownedSessionStore?.dispose();
+    }
+  }
+
   handleGatewayReconnect(): void {
-    this.log("gateway reconnected");
+    this.promptStream.handleGatewayReconnect();
   }
 
   handleGatewayDisconnect(reason: string): void {
-    this.log(`gateway disconnected: ${reason}`);
-    for (const pending of this.pendingPrompts.values()) {
-      pending.reject(new Error(`Gateway disconnected: ${reason}`));
-      this.sessionStore.clearActiveRun(pending.sessionId);
-    }
-    this.pendingPrompts.clear();
+    this.promptStream.handleGatewayDisconnect(reason);
   }
 
   async handleGatewayEvent(evt: EventFrame): Promise<void> {
-    if (evt.event === "chat") {
-      await this.handleChatEvent(evt);
-      return;
-    }
-    if (evt.event === "agent") {
-      await this.handleAgentEvent(evt);
-    }
+    await this.promptStream.handleGatewayEvent(evt);
+  }
+
+  releaseSessionMessages(sessionId: string): Promise<void> {
+    return this.promptStream.releaseSessionMessages(sessionId);
   }
 
   async initialize(_params: InitializeRequest): Promise<InitializeResponse> {
     return {
-      protocolVersion: PROTOCOL_VERSION,
+      protocolVersion: (await loadAcpSdkModule()).PROTOCOL_VERSION,
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: {
@@ -135,6 +219,8 @@ export class AcpGatewayAgent implements Agent {
         },
         sessionCapabilities: {
           list: {},
+          resume: {},
+          close: {},
         },
       },
       agentInfo: ACP_AGENT_INFO,
@@ -142,82 +228,224 @@ export class AcpGatewayAgent implements Agent {
     };
   }
 
-  async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
-    if (params.mcpServers.length > 0) {
-      this.log(`ignoring ${params.mcpServers.length} MCP servers`);
-    }
+  readonly newSession = async (params: NewSessionRequest): Promise<NewSessionResponse> => {
+    this.assertSupportedSessionSetup(params.mcpServers);
+    assertAbsoluteCwd(params.cwd, "session/new");
     this.enforceSessionCreateRateLimit("newSession");
 
     const sessionId = randomUUID();
-    const meta = parseSessionMeta(params._meta);
-    const sessionKey = await this.resolveSessionKeyFromMeta({
-      meta,
-      fallbackKey: `acp:${sessionId}`,
-    });
-
-    const session = this.sessionStore.createSession({
-      sessionId,
-      sessionKey,
-      cwd: params.cwd,
-    });
-    this.log(`newSession: ${session.sessionId} -> ${session.sessionKey}`);
-    await this.sendAvailableCommands(session.sessionId);
-    return { sessionId: session.sessionId };
-  }
-
-  async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-    if (params.mcpServers.length > 0) {
-      this.log(`ignoring ${params.mcpServers.length} MCP servers`);
+    const meta = parseSessionMeta(params["_meta"]);
+    const fallbackKey = `acp-bridge:${sessionId}`;
+    const hasExplicitRouting = Boolean(
+      meta.sessionKey ||
+      meta.sessionLabel ||
+      this.opts.defaultSessionKey ||
+      this.opts.defaultSessionLabel,
+    );
+    const sessionKey = hasExplicitRouting
+      ? await this.resolveSessionKeyFromMeta({ meta, fallbackKey })
+      : fallbackKey;
+    if (!hasExplicitRouting) {
+      // Gateway owns execution cwd and its authorization. Adopted sessions keep
+      // their existing directory; a fresh key needs no reset before creation.
+      await this.gateway.request("sessions.create", { key: sessionKey, cwd: params.cwd });
     }
+
+    const canCreateExplicit =
+      !(meta.requireExisting ?? this.opts.requireExistingSession) &&
+      !meta.sessionLabel &&
+      Boolean(meta.sessionKey || (this.opts.defaultSessionKey && !this.opts.defaultSessionLabel));
+    const session = await this.openSession(
+      { sessionId, sessionKey, cwd: params.cwd },
+      canCreateExplicit,
+    );
+    await this.sessionUpdates.startLedgerSession(session, { complete: true, reset: true });
+    this.log(`newSession: ${session.sessionId} -> ${session.sessionKey}`);
+    const sessionSnapshot = await this.sessionState.getSnapshot(session.sessionKey);
+    const presentation = await this.publishSessionSnapshot(session, sessionSnapshot, true);
+    return { sessionId: session.sessionId, ...presentation };
+  };
+
+  readonly loadSession = async (params: LoadSessionRequest): Promise<LoadSessionResponse> => {
+    this.assertSupportedSessionSetup(params.mcpServers);
     if (!this.sessionStore.hasSession(params.sessionId)) {
       this.enforceSessionCreateRateLimit("loadSession");
     }
 
-    const meta = parseSessionMeta(params._meta);
-    const sessionKey = await this.resolveSessionKeyFromMeta({
-      meta,
-      fallbackKey: params.sessionId,
+    const meta = parseSessionMeta(params["_meta"]);
+    // The ledger row keeps an ACP ID's Gateway key even after its events are trimmed.
+    const binding = await this.sessionUpdates.readLedgerSessionBinding({
+      handle: params.sessionId,
     });
-
-    const session = this.sessionStore.createSession({
+    const boundKey = binding?.sessionKey ?? params.sessionId;
+    const sessionKey = await this.resolveSessionKeyFromMeta({ meta, fallbackKey: boundKey });
+    const [sessionSnapshot, chunks] = await Promise.all([
+      this.sessionState.getSnapshot(sessionKey),
+      readSessionReplayChunks(this.gateway, sessionKey).catch(async (err: unknown) => {
+        this.log(`session transcript read failed for ${sessionKey}: ${String(err)}`);
+        throw (await loadAcpSdkModule()).RequestError.internalError(
+          undefined,
+          "Could not load this session's Gateway history. Reconnect to the Gateway and reload the session.",
+        );
+      }),
+    ]);
+    const session = await this.openSession({
       sessionId: params.sessionId,
       sessionKey,
+      ledgerSessionId: binding?.sessionKey === sessionKey ? binding.sessionId : undefined,
       cwd: params.cwd,
     });
-    this.log(`loadSession: ${session.sessionId} -> ${session.sessionKey}`);
-    await this.sendAvailableCommands(session.sessionId);
-    return {};
-  }
-
-  async unstable_listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
-    const limit = readNumber(params._meta, ["limit"]) ?? 100;
-    const result = await this.gateway.request<SessionsListResult>("sessions.list", { limit });
-    const cwd = params.cwd ?? process.cwd();
-    return {
-      sessions: result.sessions.map((session) => ({
-        sessionId: session.key,
-        cwd,
-        title: session.displayName ?? session.label ?? session.key,
-        updatedAt: session.updatedAt ? new Date(session.updatedAt).toISOString() : undefined,
-        _meta: {
-          sessionKey: session.key,
-          kind: session.kind,
-          channel: session.channel,
-        },
-      })),
-      nextCursor: null,
-    };
-  }
-
-  async authenticate(_params: AuthenticateRequest): Promise<AuthenticateResponse> {
-    return {};
-  }
-
-  async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
-    const session = this.sessionStore.getSession(params.sessionId);
-    if (!session) {
-      throw new Error(`Session ${params.sessionId} not found`);
+    // Only a new route needs a stored binding, so a later resume by ACP ID can find it.
+    if (sessionKey !== boundKey) {
+      await this.sessionUpdates.startLedgerSession(session, { complete: false });
     }
+    this.log(`loadSession: ${session.sessionId} -> ${session.sessionKey}`);
+    // The Gateway transcript holds every client's turns; controls come from the current snapshot.
+    for (const chunk of chunks) {
+      await this.sessionUpdates.emit({
+        sessionId: session.sessionId,
+        update: {
+          sessionUpdate: chunk.sessionUpdate,
+          content: { type: "text", text: chunk.text },
+        },
+      });
+    }
+    return await this.publishSessionSnapshot(session, sessionSnapshot, false);
+  };
+
+  readonly listSessions = async (params: ListSessionsRequest): Promise<ListSessionsResponse> => {
+    const requestedCwd = normalizeOptionalString(params.cwd);
+    if (requestedCwd) {
+      assertAbsoluteCwd(requestedCwd, "session/list");
+    }
+    const fallbackCwd = requestedCwd ?? process.cwd();
+    const rawCursor = params.cursor;
+    const cursor = decodeListSessionsCursor(rawCursor);
+    if (rawCursor && cursor.cwd !== requestedCwd) {
+      throw new Error("ACP session list cursor does not match the cwd filter.");
+    }
+
+    const requestedPageSize = readMetadataNumber(params["_meta"], ["limit", "pageSize"]);
+    const pageSize = Math.min(
+      ACP_LIST_SESSIONS_MAX_PAGE_SIZE,
+      Math.max(1, Math.floor(requestedPageSize ?? ACP_LIST_SESSIONS_MAX_PAGE_SIZE)),
+    );
+    const start = cursor.offset;
+    const end = start + pageSize;
+    let fetchLimit = end + 1;
+    let rows: SessionInfo[] = [];
+
+    while (true) {
+      const result = await this.gateway.request<SessionsListResult>("sessions.list", {
+        limit: fetchLimit,
+        includeDerivedTitles: true,
+      });
+      rows = result.sessions
+        .filter((session) => {
+          if (!requestedCwd) {
+            return true;
+          }
+          return (
+            (normalizeOptionalString(session.spawnedCwd) ??
+              normalizeOptionalString(session.spawnedWorkspaceDir)) === requestedCwd
+          );
+        })
+        .map((session) => this.sessionState.mapGatewaySession(session, fallbackCwd));
+      if (
+        rows.length > end ||
+        result.hasMore !== true ||
+        fetchLimit >= ACP_LIST_SESSIONS_MAX_FETCH_LIMIT
+      ) {
+        break;
+      }
+      fetchLimit = Math.min(fetchLimit * 2, ACP_LIST_SESSIONS_MAX_FETCH_LIMIT);
+    }
+
+    const page = rows.slice(start, end);
+    const hasMore = rows.length > end;
+    return {
+      sessions: page,
+      nextCursor: hasMore
+        ? encodeListSessionsCursor({
+            offset: end,
+            ...(requestedCwd ? { cwd: requestedCwd } : {}),
+          })
+        : null,
+    };
+  };
+
+  readonly resumeSession = async (params: ResumeSessionRequest): Promise<ResumeSessionResponse> => {
+    this.assertSupportedSessionSetup(params.mcpServers ?? []);
+    assertAbsoluteCwd(params.cwd, "session/resume");
+
+    const existingSession = this.sessionStore.getSession(params.sessionId);
+    if (!existingSession) {
+      this.enforceSessionCreateRateLimit("resumeSession");
+    }
+
+    const meta = parseSessionMeta(params["_meta"]);
+    const hasExplicitRouting = Boolean(
+      meta.sessionKey ||
+      meta.sessionLabel ||
+      this.opts.defaultSessionKey ||
+      this.opts.defaultSessionLabel,
+    );
+    let fallbackKey = existingSession?.sessionKey ?? params.sessionId;
+    if (!existingSession && !hasExplicitRouting) {
+      // Resume needs the binding even when bounded replay history is incomplete.
+      const binding = await this.sessionUpdates.readLedgerSessionBinding({
+        sessionId: params.sessionId,
+      });
+      if (binding) {
+        // Gateway owns canonicalization of the bridge alias into its agent namespace.
+        const resolved = await this.gateway.request<{ ok: true; key: string }>("sessions.resolve", {
+          key: binding.sessionKey,
+        });
+        if (!resolved?.key) {
+          throw new Error(`Session key not found: ${binding.sessionKey}`);
+        }
+        fallbackKey = resolved.key;
+      }
+    }
+    const sessionKey = await this.resolveSessionKeyFromMeta({
+      meta,
+      fallbackKey,
+    });
+
+    const shouldRequireGatewaySession =
+      !existingSession || sessionKey !== existingSession.sessionKey;
+    const sessionSnapshot = shouldRequireGatewaySession
+      ? await this.sessionState.getExistingSnapshot(sessionKey)
+      : await this.sessionState.getSnapshot(sessionKey);
+
+    const session = await this.openSession({
+      sessionId: params.sessionId,
+      sessionKey,
+      ledgerSessionId: shouldRequireGatewaySession ? undefined : existingSession.ledgerSessionId,
+      cwd: params.cwd,
+    });
+    await this.sessionUpdates.startLedgerSession(session, { complete: false });
+    this.log(`resumeSession: ${session.sessionId} -> ${session.sessionKey}`);
+    return await this.publishSessionSnapshot(session, sessionSnapshot, false);
+  };
+
+  readonly closeSession = async (params: CloseSessionRequest): Promise<CloseSessionResponse> => {
+    const session = this.requireSession(params.sessionId);
+    await this.promptStream.cancelSessionWork(session);
+    await this.promptStream.releaseSessionMessages(params.sessionId);
+    this.sessionStore.deleteSession(params.sessionId);
+    this.log(`closeSession: ${params.sessionId}`);
+    return {};
+  };
+
+  readonly authenticate = async (_params: AuthenticateRequest): Promise<AuthenticateResponse> => {
+    return {};
+  };
+
+  readonly setSessionMode = async (
+    params: SetSessionModeRequest,
+  ): Promise<SetSessionModeResponse> => {
+    const session = this.requireSession(params.sessionId);
     if (!params.modeId) {
       return {};
     }
@@ -227,88 +455,98 @@ export class AcpGatewayAgent implements Agent {
         thinkingLevel: params.modeId,
       });
       this.log(`setSessionMode: ${session.sessionId} -> ${params.modeId}`);
+      const sessionSnapshot = await this.sessionState.getSnapshot(session.sessionKey, {
+        thinkingLevel: params.modeId,
+      });
+      await this.sessionState.sendSnapshotUpdate(session, sessionSnapshot, {
+        includeControls: true,
+        record: true,
+      });
     } catch (err) {
       this.log(`setSessionMode error: ${String(err)}`);
+      throw err instanceof Error ? err : new Error(String(err));
     }
     return {};
-  }
+  };
 
-  async prompt(params: PromptRequest): Promise<PromptResponse> {
-    const session = this.sessionStore.getSession(params.sessionId);
-    if (!session) {
-      throw new Error(`Session ${params.sessionId} not found`);
-    }
+  readonly setSessionConfigOption = async (
+    params: SetSessionConfigOptionRequest,
+  ): Promise<SetSessionConfigOptionResponse> => {
+    const session = this.requireSession(params.sessionId);
+    const sessionPatch = this.sessionState.resolveConfigPatch(params.configId, params.value);
 
-    if (session.abortController) {
-      this.sessionStore.cancelActiveRun(params.sessionId);
-    }
-
-    const meta = parseSessionMeta(params._meta);
-    // Pass MAX_PROMPT_BYTES so extractTextFromPrompt rejects oversized content
-    // block-by-block, before the full string is ever assembled in memory (CWE-400)
-    const userText = extractTextFromPrompt(params.prompt, MAX_PROMPT_BYTES);
-    const attachments = extractAttachmentsFromPrompt(params.prompt);
-    const prefixCwd = meta.prefixCwd ?? this.opts.prefixCwd ?? true;
-    const displayCwd = shortenHomePath(session.cwd);
-    const message = prefixCwd ? `[Working directory: ${displayCwd}]\n\n${userText}` : userText;
-
-    // Defense-in-depth: also check the final assembled message (includes cwd prefix)
-    if (Buffer.byteLength(message, "utf-8") > MAX_PROMPT_BYTES) {
-      throw new Error(`Prompt exceeds maximum allowed size of ${MAX_PROMPT_BYTES} bytes`);
-    }
-
-    const abortController = new AbortController();
-    const runId = randomUUID();
-    this.sessionStore.setActiveRun(params.sessionId, runId, abortController);
-
-    return new Promise<PromptResponse>((resolve, reject) => {
-      this.pendingPrompts.set(params.sessionId, {
-        sessionId: params.sessionId,
-        sessionKey: session.sessionKey,
-        idempotencyKey: runId,
-        resolve,
-        reject,
-      });
-
-      this.gateway
-        .request(
-          "chat.send",
-          {
-            sessionKey: session.sessionKey,
-            message,
-            attachments: attachments.length > 0 ? attachments : undefined,
-            idempotencyKey: runId,
-            thinking: readString(params._meta, ["thinking", "thinkingLevel"]),
-            deliver: readBool(params._meta, ["deliver"]),
-            timeoutMs: readNumber(params._meta, ["timeoutMs"]),
-          },
-          { expectFinal: true },
-        )
-        .catch((err) => {
-          this.pendingPrompts.delete(params.sessionId);
-          this.sessionStore.clearActiveRun(params.sessionId);
-          reject(err instanceof Error ? err : new Error(String(err)));
-        });
-    });
-  }
-
-  async cancel(params: CancelNotification): Promise<void> {
-    const session = this.sessionStore.getSession(params.sessionId);
-    if (!session) {
-      return;
-    }
-
-    this.sessionStore.cancelActiveRun(params.sessionId);
     try {
-      await this.gateway.request("chat.abort", { sessionKey: session.sessionKey });
+      if (sessionPatch.patch) {
+        await this.gateway.request("sessions.patch", {
+          key: session.sessionKey,
+          ...sessionPatch.patch,
+        });
+      }
+      this.log(
+        `setSessionConfigOption: ${session.sessionId} -> ${params.configId}=${params.value}`,
+      );
+      const sessionSnapshot = await this.sessionState.getSnapshot(
+        session.sessionKey,
+        sessionPatch.overrides,
+      );
+      await this.sessionState.sendSnapshotUpdate(session, sessionSnapshot, {
+        includeControls: true,
+        record: true,
+      });
+      return {
+        configOptions: sessionSnapshot.configOptions,
+      };
     } catch (err) {
-      this.log(`cancel error: ${String(err)}`);
+      this.log(`setSessionConfigOption error: ${String(err)}`);
+      throw err instanceof Error ? err : new Error(String(err));
     }
+  };
 
-    const pending = this.pendingPrompts.get(params.sessionId);
-    if (pending) {
-      this.pendingPrompts.delete(params.sessionId);
-      pending.resolve({ stopReason: "cancelled" });
+  private async publishSessionSnapshot(
+    session: Parameters<AcpTranslatorSessionState["sendSnapshotUpdate"]>[0],
+    snapshot: SessionSnapshot,
+    record: boolean,
+  ): Promise<LoadSessionResponse> {
+    await this.sessionState.sendSnapshotUpdate(session, snapshot, {
+      includeControls: false,
+      record,
+    });
+    await this.sessionUpdates.sendAvailableCommands(session, { record });
+    const { configOptions, modes } = snapshot;
+    return { configOptions, modes };
+  }
+
+  private requireSession(sessionId: string) {
+    const session = this.sessionStore.getSession(sessionId);
+    if (!session) {
+      throw new Error(`Session ${sessionId} not found`);
+    }
+    return session;
+  }
+
+  private async openSession(
+    params: Parameters<AcpSessionStore["createSession"]>[0] & { sessionId: string },
+    canCreateExplicit = false,
+  ) {
+    try {
+      await this.promptStream.subscribeSessionMessages(params.sessionId, params.sessionKey);
+    } catch (err) {
+      if (
+        !canCreateExplicit ||
+        !(err instanceof GatewayClientRequestError) ||
+        err.gatewayCode !== "INVALID_REQUEST" ||
+        !/^Session ".+" was not found\.$/u.test(err.message)
+      ) {
+        throw err;
+      }
+      await this.gateway.request("sessions.create", { key: params.sessionKey });
+      await this.promptStream.subscribeSessionMessages(params.sessionId, params.sessionKey);
+    }
+    try {
+      return this.sessionStore.createSession(params);
+    } catch (err) {
+      await this.promptStream.releaseSessionMessages(params.sessionId);
+      throw err;
     }
   }
 
@@ -316,182 +554,46 @@ export class AcpGatewayAgent implements Agent {
     meta: ReturnType<typeof parseSessionMeta>;
     fallbackKey: string;
   }): Promise<string> {
-    const sessionKey = await resolveSessionKey({
-      meta: params.meta,
-      fallbackKey: params.fallbackKey,
-      gateway: this.gateway,
-      opts: this.opts,
-    });
-    await resetSessionIfNeeded({
-      meta: params.meta,
-      sessionKey,
-      gateway: this.gateway,
-      opts: this.opts,
-    });
+    // A per-session key outranks the server's default label.
+    const requestedLabel =
+      params.meta.sessionLabel ??
+      (params.meta.sessionKey ? undefined : this.opts.defaultSessionLabel);
+    const requestedKey = params.meta.sessionKey ?? this.opts.defaultSessionKey;
+    const requireExisting =
+      params.meta.requireExisting ?? this.opts.requireExistingSession ?? false;
+    let sessionKey = requestedKey || params.fallbackKey;
+    if (requestedLabel || (requestedKey && requireExisting)) {
+      const resolved = await this.gateway.request<{ ok: true; key: string }>(
+        "sessions.resolve",
+        requestedLabel ? { label: requestedLabel } : { key: requestedKey },
+      );
+      if (!resolved?.key) {
+        throw new Error(
+          requestedLabel
+            ? `Unable to resolve session label: ${requestedLabel}`
+            : `Session key not found: ${requestedKey}`,
+        );
+      }
+      sessionKey = resolved.key;
+    }
+    if (params.meta.resetSession ?? this.opts.resetSession ?? false) {
+      await this.gateway.request("sessions.reset", { key: sessionKey });
+    }
     return sessionKey;
   }
 
-  private async handleAgentEvent(evt: EventFrame): Promise<void> {
-    const payload = evt.payload as Record<string, unknown> | undefined;
-    if (!payload) {
+  private assertSupportedSessionSetup(mcpServers: ReadonlyArray<unknown>): void {
+    if (mcpServers.length === 0) {
       return;
     }
-    const stream = payload.stream as string | undefined;
-    const data = payload.data as Record<string, unknown> | undefined;
-    const sessionKey = payload.sessionKey as string | undefined;
-    if (!stream || !data || !sessionKey) {
-      return;
-    }
-
-    if (stream !== "tool") {
-      return;
-    }
-    const phase = data.phase as string | undefined;
-    const name = data.name as string | undefined;
-    const toolCallId = data.toolCallId as string | undefined;
-    if (!toolCallId) {
-      return;
-    }
-
-    const pending = this.findPendingBySessionKey(sessionKey);
-    if (!pending) {
-      return;
-    }
-
-    if (phase === "start") {
-      if (!pending.toolCalls) {
-        pending.toolCalls = new Set();
-      }
-      if (pending.toolCalls.has(toolCallId)) {
-        return;
-      }
-      pending.toolCalls.add(toolCallId);
-      const args = data.args as Record<string, unknown> | undefined;
-      await this.connection.sessionUpdate({
-        sessionId: pending.sessionId,
-        update: {
-          sessionUpdate: "tool_call",
-          toolCallId,
-          title: formatToolTitle(name, args),
-          status: "in_progress",
-          rawInput: args,
-          kind: inferToolKind(name),
-        },
-      });
-      return;
-    }
-
-    if (phase === "result") {
-      const isError = Boolean(data.isError);
-      await this.connection.sessionUpdate({
-        sessionId: pending.sessionId,
-        update: {
-          sessionUpdate: "tool_call_update",
-          toolCallId,
-          status: isError ? "failed" : "completed",
-          rawOutput: data.result,
-        },
-      });
-    }
+    throw new Error(
+      "ACP bridge mode does not support per-session MCP servers. Configure MCP on the OpenClaw gateway or agent instead.",
+    );
   }
 
-  private async handleChatEvent(evt: EventFrame): Promise<void> {
-    const payload = evt.payload as Record<string, unknown> | undefined;
-    if (!payload) {
-      return;
-    }
-
-    const sessionKey = payload.sessionKey as string | undefined;
-    const state = payload.state as string | undefined;
-    const runId = payload.runId as string | undefined;
-    const messageData = payload.message as Record<string, unknown> | undefined;
-    if (!sessionKey || !state) {
-      return;
-    }
-
-    const pending = this.findPendingBySessionKey(sessionKey);
-    if (!pending) {
-      return;
-    }
-    if (runId && pending.idempotencyKey !== runId) {
-      return;
-    }
-
-    if (state === "delta" && messageData) {
-      await this.handleDeltaEvent(pending.sessionId, messageData);
-      return;
-    }
-
-    if (state === "final") {
-      const rawStopReason = payload.stopReason as string | undefined;
-      const stopReason: StopReason = rawStopReason === "max_tokens" ? "max_tokens" : "end_turn";
-      this.finishPrompt(pending.sessionId, pending, stopReason);
-      return;
-    }
-    if (state === "aborted") {
-      this.finishPrompt(pending.sessionId, pending, "cancelled");
-      return;
-    }
-    if (state === "error") {
-      this.finishPrompt(pending.sessionId, pending, "refusal");
-    }
-  }
-
-  private async handleDeltaEvent(
-    sessionId: string,
-    messageData: Record<string, unknown>,
-  ): Promise<void> {
-    const content = messageData.content as Array<{ type: string; text?: string }> | undefined;
-    const fullText = content?.find((c) => c.type === "text")?.text ?? "";
-    const pending = this.pendingPrompts.get(sessionId);
-    if (!pending) {
-      return;
-    }
-
-    const sentSoFar = pending.sentTextLength ?? 0;
-    if (fullText.length <= sentSoFar) {
-      return;
-    }
-
-    const newText = fullText.slice(sentSoFar);
-    pending.sentTextLength = fullText.length;
-    pending.sentText = fullText;
-
-    await this.connection.sessionUpdate({
-      sessionId,
-      update: {
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: newText },
-      },
-    });
-  }
-
-  private finishPrompt(sessionId: string, pending: PendingPrompt, stopReason: StopReason): void {
-    this.pendingPrompts.delete(sessionId);
-    this.sessionStore.clearActiveRun(sessionId);
-    pending.resolve({ stopReason });
-  }
-
-  private findPendingBySessionKey(sessionKey: string): PendingPrompt | undefined {
-    for (const pending of this.pendingPrompts.values()) {
-      if (pending.sessionKey === sessionKey) {
-        return pending;
-      }
-    }
-    return undefined;
-  }
-
-  private async sendAvailableCommands(sessionId: string): Promise<void> {
-    await this.connection.sessionUpdate({
-      sessionId,
-      update: {
-        sessionUpdate: "available_commands_update",
-        availableCommands: getAvailableCommands(),
-      },
-    });
-  }
-
-  private enforceSessionCreateRateLimit(method: "newSession" | "loadSession"): void {
+  private enforceSessionCreateRateLimit(
+    method: "newSession" | "loadSession" | "resumeSession",
+  ): void {
     const budget = this.sessionCreateRateLimiter.consume();
     if (budget.allowed) {
       return;

@@ -2,6 +2,8 @@ import json
 import logging
 import uuid
 
+import oracledb
+
 from ..db.lob import read_json_lob
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,52 @@ class TranscriptService:
             "sequence_num": seq_num,
             "event_type": event_type,
         }
+
+    async def append_batch(self, session_id: str, agent_id: str, events: list[dict]) -> dict:
+        """Append events idempotently in one transaction.
+
+        Each event may carry a caller-chosen ``event_id`` (e.g. a content
+        fingerprint); an id that already exists is skipped instead of failing,
+        so a mirror can safely resend history after a restart or compaction.
+        """
+        appended = 0
+        duplicates = 0
+        async with self.pool.acquire() as conn:
+            cursor = conn.cursor()
+            await cursor.execute(
+                """
+                SELECT COALESCE(MAX(sequence_num), -1) + 1
+                FROM ORACLAW_TRANSCRIPTS
+                WHERE session_id = :session_id
+                """,
+                {"session_id": session_id},
+            )
+            row = await cursor.fetchone()
+            seq_num = row[0] if row else 0
+            for event in events:
+                try:
+                    await cursor.execute(
+                        """
+                        INSERT INTO ORACLAW_TRANSCRIPTS
+                            (id, session_id, agent_id, sequence_num, event_type, event_data)
+                        VALUES (:id, :session_id, :agent_id, :sequence_num, :event_type, :event_data)
+                        """,
+                        {
+                            "id": event.get("event_id") or str(uuid.uuid4()),
+                            "session_id": session_id,
+                            "agent_id": agent_id,
+                            "sequence_num": seq_num,
+                            "event_type": event["event_type"],
+                            "event_data": json.dumps(event.get("event_data") or {}),
+                        },
+                    )
+                except oracledb.IntegrityError:
+                    duplicates += 1
+                    continue
+                appended += 1
+                seq_num += 1
+            await conn.commit()
+        return {"session_id": session_id, "appended": appended, "duplicates": duplicates}
 
     async def get_events(self, session_id: str, offset: int = 0,
                          limit: int = 100) -> list[dict]:

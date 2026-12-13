@@ -1,205 +1,256 @@
+import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { urbitFetch } from "./fetch.js";
 import { UrbitSSEClient } from "./sse-client.js";
-
-// Mock urbitFetch to avoid real network calls
-vi.mock("./fetch.js", () => ({
+vi.mock("./fetch.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./fetch.js")>()),
   urbitFetch: vi.fn(),
 }));
-
-// Mock channel-ops to avoid real channel operations
-vi.mock("./channel-ops.js", () => ({
-  ensureUrbitChannelOpen: vi.fn().mockResolvedValue(undefined),
-  pokeUrbitChannel: vi.fn().mockResolvedValue(undefined),
-  scryUrbitPath: vi.fn().mockResolvedValue({}),
-}));
-
+function guardedResponse(response = new Response(null, { status: 200 })) {
+  return {
+    response,
+    finalUrl: "https://example.com",
+    release: vi.fn().mockResolvedValue(undefined),
+  };
+}
+const CAP = 16 * 1024 * 1024;
+const frame = (key: string, value: string) =>
+  `id: 1\ndata: ${JSON.stringify({ json: { [key]: value } })}`;
+async function* stopAfterStream(client: UrbitSSEClient, stream: AsyncIterable<string | Buffer>) {
+  try {
+    yield* stream;
+  } finally {
+    client.stopReceiving();
+  }
+}
 describe("UrbitSSEClient", () => {
+  let client: UrbitSSEClient;
+  let handler: ReturnType<typeof vi.fn<(data: unknown) => void | Promise<void>>>;
+  const mockUrbitFetch = vi.mocked(urbitFetch);
   beforeEach(() => {
     vi.clearAllMocks();
+    client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
+    handler = vi.fn();
+    client.eventHandlers.set(1, { event: handler });
   });
-
+  function consume(...chunks: Array<string | Buffer>) {
+    return client.processStream(stopAfterStream(client, Readable.from(chunks)));
+  }
+  async function openStream(...chunks: string[]) {
+    let push: (chunk: string) => void = () => {};
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        push = (chunk) => controller.enqueue(encoder.encode(chunk));
+        chunks.forEach(push);
+      },
+    });
+    const guarded = guardedResponse(new Response(body));
+    mockUrbitFetch.mockResolvedValueOnce(guarded);
+    const reconnect = vi.spyOn(client, "attemptReconnect").mockResolvedValue(undefined);
+    const processing = vi.spyOn(client, "processStream");
+    await client.openStream();
+    const done = processing.mock.results[0]?.value as Promise<void>;
+    void done.catch(() => {});
+    return { guarded, reconnect, done, push };
+  }
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
-
-  describe("subscribe", () => {
-    it("sends subscriptions added after connect", async () => {
-      const { urbitFetch } = await import("./fetch.js");
-      const mockUrbitFetch = vi.mocked(urbitFetch);
-      mockUrbitFetch.mockResolvedValue({
-        response: { ok: true, status: 200 } as unknown as Response,
-        finalUrl: "https://example.com",
-        release: vi.fn().mockResolvedValue(undefined),
-      });
-
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
-      // Simulate connected state
-      (client as { isConnected: boolean }).isConnected = true;
-
-      await client.subscribe({
-        app: "chat",
-        path: "/dm/~zod",
-        event: () => {},
-      });
-
-      expect(mockUrbitFetch).toHaveBeenCalledTimes(1);
-      const callArgs = mockUrbitFetch.mock.calls[0][0];
-      expect(callArgs.path).toContain("/~/channel/");
-      expect(callArgs.init?.method).toBe("PUT");
-
-      const body = JSON.parse(callArgs.init?.body as string);
-      expect(body).toHaveLength(1);
-      expect(body[0]).toMatchObject({
-        action: "subscribe",
-        app: "chat",
-        path: "/dm/~zod",
-      });
-    });
-
-    it("queues subscriptions before connect", async () => {
-      const { urbitFetch } = await import("./fetch.js");
-      const mockUrbitFetch = vi.mocked(urbitFetch);
-
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
-      // Not connected yet
-
-      await client.subscribe({
-        app: "chat",
-        path: "/dm/~zod",
-        event: () => {},
-      });
-
-      // Should not call urbitFetch since not connected
-      expect(mockUrbitFetch).not.toHaveBeenCalled();
-      // But subscription should be queued
-      expect(client.subscriptions).toHaveLength(1);
-      expect(client.subscriptions[0]).toMatchObject({
-        app: "chat",
-        path: "/dm/~zod",
-      });
-    });
+  it("releases the stream guard without acknowledging a failed admission", async () => {
+    handler.mockRejectedValue(new Error("handler failed"));
+    const { guarded, done } = await openStream('id: 20\ndata: {"id":1,"json":{"ok":true}}\n\n');
+    await expect(done).rejects.toThrow("handler failed");
+    expect(mockUrbitFetch).toHaveBeenCalledOnce();
+    expect(guarded.release).toHaveBeenCalledOnce();
+    expect(client.streamRelease).toBeNull();
   });
-
-  describe("updateCookie", () => {
-    it("normalizes cookie when updating", () => {
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
-
-      // Cookie with extra parts that should be stripped
-      client.updateCookie("urbauth-~zod=456; Path=/; HttpOnly");
-
-      expect(client.cookie).toBe("urbauth-~zod=456");
-    });
-
-    it("handles simple cookie values", () => {
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
-
-      client.updateCookie("urbauth-~zod=newvalue");
-
-      expect(client.cookie).toBe("urbauth-~zod=newvalue");
-    });
+  it.each([
+    ["malformed", "Tlon Urbit SSE event was malformed JSON"],
+    ["oversized", "Tlon Urbit SSE payload exceeds 16 MiB limit"],
+  ])("logs rejected %s SSE JSON", async (kind, message) => {
+    const json =
+      kind === "malformed"
+        ? "{not json"
+        : '{"json":{"ok":true,"x":"' + "A".repeat(16 * 1024 * 1024) + '"}}';
+    const logger = { error: vi.fn() };
+    client.logger = logger;
+    await client.processEvent(`id: 1\ndata: ${json}`);
+    expect(logger.error.mock.calls).toEqual([[`Error parsing SSE event: Error: ${message}`]]);
   });
-
-  describe("reconnection", () => {
-    it("has autoReconnect enabled by default", () => {
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
-      expect(client.autoReconnect).toBe(true);
-    });
-
-    it("can disable autoReconnect via options", () => {
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123", {
-        autoReconnect: false,
-      });
-      expect(client.autoReconnect).toBe(false);
-    });
-
-    it("stores onReconnect callback", () => {
-      const onReconnect = vi.fn();
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123", {
-        onReconnect,
-      });
-      expect(client.onReconnect).toBe(onReconnect);
-    });
-
-    it("resets reconnect attempts on successful connect", async () => {
-      const { urbitFetch } = await import("./fetch.js");
-      const mockUrbitFetch = vi.mocked(urbitFetch);
-
-      // Mock a response that returns a readable stream
-      const mockStream = new ReadableStream({
-        start(controller) {
-          controller.close();
-        },
-      });
-
-      mockUrbitFetch.mockResolvedValue({
-        response: {
-          ok: true,
-          status: 200,
-          body: mockStream,
-        } as unknown as Response,
-        finalUrl: "https://example.com",
-        release: vi.fn().mockResolvedValue(undefined),
-      });
-
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123", {
-        autoReconnect: false, // Disable to prevent reconnect loop
-      });
-      client.reconnectAttempts = 5;
-
-      await client.connect();
-
-      expect(client.reconnectAttempts).toBe(0);
-    });
+  it("rejects oversized stream buffer before unbounded accumulation", async () => {
+    const chunk = "x".repeat(1024 * 1024);
+    await expect(consume(...Array.from({ length: 17 }, () => chunk))).rejects.toThrow(
+      "Tlon Urbit SSE stream buffer exceeded 16 MiB limit",
+    );
   });
-
-  describe("event acking", () => {
-    it("tracks lastHeardEventId and ackThreshold", () => {
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
-
-      // Access private properties for testing
-      const lastHeardEventId = (client as unknown as { lastHeardEventId: number }).lastHeardEventId;
-      const ackThreshold = (client as unknown as { ackThreshold: number }).ackThreshold;
-
-      expect(lastHeardEventId).toBe(-1);
-      expect(ackThreshold).toBeGreaterThan(0);
-    });
+  it("drains a cross-chunk event boundary before retaining the next event", async () => {
+    const padLen = CAP - Buffer.byteLength(frame("value", "") + "\n", "utf8") - 128;
+    const nextValue = "b".repeat(256);
+    const firstChunk = frame("value", "a".repeat(padLen)) + "\n";
+    const secondChunk = `\n${frame("value", nextValue)}\n\n`;
+    expect(Buffer.byteLength(firstChunk + secondChunk, "utf8")).toBeGreaterThan(CAP);
+    await consume(firstChunk, secondChunk);
+    expect(handler.mock.calls).toEqual([[{ value: "a".repeat(padLen) }], [{ value: nextValue }]]);
   });
+  const framingCases = [false, true].flatMap((idSpace) =>
+    [false, true].flatMap((dataSpace) =>
+      (
+        [
+          ["LF", "\n"],
+          ["CRLF", "\r\n"],
+          ["CR", "\r"],
+        ] as const
+      ).flatMap(([lineEnding, newline]) =>
+        [false, true].flatMap((multiline) =>
+          [false, true].map((byteChunks) => ({
+            idSpace,
+            dataSpace,
+            lineEnding,
+            newline,
+            multiline,
+            byteChunks,
+          })),
+        ),
+      ),
+    ),
+  );
 
-  describe("constructor", () => {
-    it("generates unique channel ID", () => {
-      const client1 = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
-      const client2 = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
-
-      expect(client1.channelId).not.toBe(client2.channelId);
+  it.each(framingCases)(
+    "delivers and acknowledges $lineEnding framing (id=$idSpace data=$dataSpace multiline=$multiline bytes=$byteChunks)",
+    async ({ idSpace, dataSpace, newline, multiline, byteChunks }) => {
+      const guarded = guardedResponse();
+      mockUrbitFetch.mockResolvedValue(guarded);
+      const data = multiline
+        ? ['{"id":1,', '"json":{"text":"😀"}}']
+        : ['{"id":1,"json":{"text":"😀"}}'];
+      const eventText = [
+        `id:${idSpace ? " " : ""}20`,
+        ...data.map((line) => `data:${dataSpace ? " " : ""}${line}`),
+        "",
+        "",
+      ].join(newline);
+      const encoded = Buffer.from(eventText);
+      const chunks = byteChunks ? Array.from(encoded, (byte) => Buffer.from([byte])) : [encoded];
+      await expect(consume(...chunks)).resolves.toBeUndefined();
+      expect(handler.mock.calls).toEqual([[{ text: "😀" }]]);
+      expect(mockUrbitFetch).toHaveBeenCalledOnce();
+      const request = mockUrbitFetch.mock.calls[0]?.[0];
+      expect(request?.init?.method).toBe("PUT");
+      const body = request?.init?.body;
+      if (typeof body !== "string") {
+        throw new Error("Expected string ACK request body");
+      }
+      expect(JSON.parse(body)).toEqual([{ id: expect.any(Number), action: "ack", "event-id": 20 }]);
+      expect(guarded.release).toHaveBeenCalledOnce();
+    },
+  );
+  it("accepts a boundary-sized event with split surrogate pair and delimiter", async () => {
+    const padLen = CAP - Buffer.byteLength(frame("text", "😀"), "utf8");
+    const event = frame("text", "a".repeat(padLen) + "😀");
+    const split = event.indexOf("😀") + 1;
+    await consume(event.slice(0, split), event.slice(split) + "\n", "\n");
+    const payload = handler.mock.calls[0]?.[0] as { text?: string } | undefined;
+    expect(payload?.text).toHaveLength(padLen + 2);
+    expect(payload?.text?.endsWith("😀")).toBe(true);
+  });
+  it("ignores malformed event ids when deciding whether to ack", async () => {
+    mockUrbitFetch.mockResolvedValue(guardedResponse());
+    await client.processEvent('id: 25abc\ndata: {"json":{"ok":true}}');
+    expect(mockUrbitFetch).not.toHaveBeenCalled();
+    expect((client as unknown as { lastHeardEventId: number }).lastHeardEventId).toBe(-1);
+  });
+  it("waits for durable admission before acknowledging the transport event", async () => {
+    mockUrbitFetch.mockResolvedValue(guardedResponse());
+    const admission = Promise.withResolvers<void>();
+    handler.mockImplementation(() => admission.promise);
+    const processing = client.processEvent('id: 20\ndata: {"id":1,"json":{"ok":true}}');
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
+    expect(mockUrbitFetch).not.toHaveBeenCalled();
+    admission.resolve();
+    await processing;
+    expect(mockUrbitFetch).toHaveBeenCalledTimes(1);
+    const body = mockUrbitFetch.mock.calls[0]?.[0].init?.body;
+    if (typeof body !== "string") {
+      throw new Error("Expected string ACK request body");
+    }
+    expect(JSON.parse(body)).toEqual([{ id: expect.any(Number), action: "ack", "event-id": 20 }]);
+  });
+  it("retries a failed ack when the unacknowledged event replays", async () => {
+    mockUrbitFetch.mockResolvedValue(guardedResponse(new Response(null, { status: 204 })));
+    // A success stub makes an eager ACK fail at the no-call assertion, not in transport.
+    await client.processEvent('id: 1\ndata: {"id":1,"json":{"ok":true}}');
+    expect(mockUrbitFetch).not.toHaveBeenCalled();
+    mockUrbitFetch.mockResolvedValueOnce(guardedResponse(new Response(null, { status: 503 })));
+    const event = 'id: 20\ndata: {"id":1,"json":{"ok":true}}';
+    await expect(client.processEvent(event)).rejects.toThrow("Ack failed with status 503");
+    expect(client).toMatchObject({ lastAcknowledgedEventId: -1 });
+    await expect(client.processEvent(event)).resolves.toBeUndefined();
+    expect(mockUrbitFetch).toHaveBeenCalledTimes(2);
+    expect(client).toMatchObject({ lastAcknowledgedEventId: 20 });
+  });
+  it("ends a stream that stops delivering heartbeats", async () => {
+    vi.useFakeTimers();
+    const { guarded, reconnect, done } = await openStream(
+      'id: 1\ndata: {"id":1,"json":{"ok":true}}\n\n',
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(handler).toHaveBeenCalledWith({ ok: true });
+    await vi.advanceTimersByTimeAsync(55_000);
+    expect(reconnect).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reconnect).toHaveBeenCalledOnce();
+    await expect(done).rejects.toThrow("Tlon Urbit SSE stream stalled");
+    expect(guarded.release).toHaveBeenCalledOnce();
+    expect(client.isConnected).toBe(false);
+  });
+  it("keeps a stream open while Eyre heartbeats arrive", async () => {
+    vi.useFakeTimers();
+    const { reconnect, push } = await openStream();
+    for (let beat = 0; beat < 9; beat += 1) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      push(":\n");
+    }
+    expect(reconnect).not.toHaveBeenCalled();
+    client.stopReceiving();
+  });
+  it("does not count slow event handling as a stall", async () => {
+    vi.useFakeTimers();
+    const handling = Promise.withResolvers<void>();
+    handler.mockReturnValue(handling.promise);
+    const { reconnect } = await openStream('data: {"json":{"ok":true}}\n\n');
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(handler).toHaveBeenCalledOnce();
+    expect(reconnect).not.toHaveBeenCalled();
+    handling.resolve();
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(reconnect).toHaveBeenCalledOnce();
+  });
+  it("backs off through ten attempts before the cooldown resets the schedule", async () => {
+    vi.useFakeTimers();
+    const onReconnect = vi.fn(() => {
+      throw new Error("authentication unavailable");
     });
-
-    it("normalizes cookie in constructor", () => {
-      const client = new UrbitSSEClient(
-        "https://example.com",
-        "urbauth-~zod=123; Path=/; HttpOnly",
-      );
-
-      expect(client.cookie).toBe("urbauth-~zod=123");
-    });
-
-    it("sets default reconnection parameters", () => {
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123");
-
-      expect(client.maxReconnectAttempts).toBe(10);
-      expect(client.reconnectDelay).toBe(1000);
-      expect(client.maxReconnectDelay).toBe(30000);
-    });
-
-    it("allows overriding reconnection parameters", () => {
-      const client = new UrbitSSEClient("https://example.com", "urbauth-~zod=123", {
-        maxReconnectAttempts: 5,
-        reconnectDelay: 500,
-        maxReconnectDelay: 10000,
-      });
-
-      expect(client.maxReconnectAttempts).toBe(5);
-      expect(client.reconnectDelay).toBe(500);
-      expect(client.maxReconnectDelay).toBe(10000);
-    });
+    client.onReconnect = onReconnect;
+    const reconnect = client.attemptReconnect();
+    try {
+      const delays = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000, 30_000, 30_000];
+      for (const [attempt, delay] of delays.entries()) {
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(onReconnect).toHaveBeenCalledTimes(attempt);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(onReconnect).toHaveBeenCalledTimes(attempt + 1);
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onReconnect).toHaveBeenCalledTimes(10);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(onReconnect).toHaveBeenCalledTimes(10);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onReconnect).toHaveBeenCalledTimes(11);
+    } finally {
+      client.stopReceiving();
+      await reconnect;
+    }
   });
 });

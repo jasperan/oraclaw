@@ -1,79 +1,239 @@
-import type { Command } from "commander";
+import { setTimeout as delay } from "node:timers/promises";
+import { resolveTimerTimeoutMs } from "@openclaw/normalization-core/number-coercion";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { Option, type Command } from "commander";
+import { sanitizeTerminalText } from "../../../packages/terminal-core/src/safe-text.js";
+import { resolveCronCompletionStatus } from "../../cron/completion-status.js";
+import type { CronRunLogEntry } from "../../cron/run-log-types.js";
+import { danger } from "../../globals.js";
 import { defaultRuntime } from "../../runtime.js";
+import { getAsyncWorkSignal } from "../../shared/async-work-scope.js";
+import { formatCliCommand } from "../command-format.js";
+import { ExpectedCliError } from "../expected-cli-error.js";
+import type { GatewayRpcOpts } from "../gateway-rpc.js";
 import { addGatewayClientOptions, callGatewayFromCli } from "../gateway-rpc.js";
-import { handleCronCliError, printCronJson, warnIfCronSchedulerDisabled } from "./shared.js";
+import { exitCliAfterOutput } from "../one-shot-exit.js";
+import { parseDurationMs } from "../parse-duration.js";
+import { parseTimeoutMs } from "../parse-timeout.js";
+import { CronCliError } from "./cron-cli-error.js";
+import { findCronJobByIdOrName } from "./list-jobs.js";
+import { createCronOutputCommand } from "./output-mode.js";
+import {
+  enrichCronJsonWithStatus,
+  exitForCronLookupMiss,
+  handleCronCliError,
+  parseCronIntegerOption,
+  printCronJson,
+  printCronShow,
+  requireCronJobId,
+  warnIfCronSchedulerDisabled,
+} from "./shared.js";
 
-function registerCronToggleCommand(params: {
-  cron: Command;
-  name: "enable" | "disable";
-  description: string;
-  enabled: boolean;
-}) {
-  addGatewayClientOptions(
-    params.cron
-      .command(params.name)
-      .description(params.description)
-      .argument("<id>", "Job id")
-      .action(async (id, opts) => {
-        try {
-          const res = await callGatewayFromCli("cron.update", opts, {
-            id,
-            patch: { enabled: params.enabled },
-          });
-          printCronJson(res);
-          await warnIfCronSchedulerDisabled(opts);
-        } catch (err) {
-          handleCronCliError(err);
-        }
-      }),
-  );
+const CRON_RUN_WAIT_TIMEOUT_DEFAULT = "10m";
+const CRON_RUN_WAIT_POLL_INTERVAL_DEFAULT = "2s";
+
+type CronRunCommandResult = {
+  ok?: boolean;
+  ran?: boolean;
+  enqueued?: boolean;
+  runId?: string;
+};
+
+function parseCronRunWaitDuration(raw: unknown): number {
+  const input =
+    typeof raw === "string" || typeof raw === "number" || typeof raw === "bigint"
+      ? String(raw)
+      : "";
+  let durationMs: number;
+  try {
+    durationMs = parseDurationMs(input, { defaultUnit: "ms" });
+  } catch (error) {
+    if (error instanceof Error) {
+      throw new CronCliError(error);
+    }
+    throw error;
+  }
+  return resolveTimerTimeoutMs(durationMs, 0, 0);
+}
+
+async function waitForCronRunCompletion(params: {
+  opts: GatewayRpcOpts;
+  jobId: string;
+  runId: string;
+  timeoutMs: number;
+  pollIntervalMs: number;
+  signal?: AbortSignal;
+}): Promise<CronRunLogEntry> {
+  // Poll the task ledger rather than cron.run because completion state is written asynchronously.
+  const startedAt = performance.now();
+  let hasPolled = false;
+  for (;;) {
+    params.signal?.throwIfAborted();
+    const elapsedBeforePollMs = Math.floor(performance.now() - startedAt);
+    if (hasPolled && elapsedBeforePollMs >= params.timeoutMs) {
+      break;
+    }
+    const remainingMs = Math.max(1, params.timeoutMs - elapsedBeforePollMs);
+    const configuredTimeoutMs = parseTimeoutMs(params.opts.timeout);
+    const pollTimeoutMs =
+      configuredTimeoutMs === undefined ? remainingMs : Math.min(configuredTimeoutMs, remainingMs);
+    hasPolled = true;
+    // History reads share the wait deadline, but enqueue keeps its own RPC
+    // timeout and a zero-duration wait still gets one immediate ledger poll.
+    const pollOpts = { ...params.opts, timeout: String(pollTimeoutMs) };
+    const page = (await callGatewayFromCli("cron.runs", pollOpts, {
+      id: params.jobId,
+      runId: params.runId,
+      limit: 1,
+    })) as { entries?: CronRunLogEntry[] };
+    params.signal?.throwIfAborted();
+    const entry = page.entries?.[0];
+    if (entry?.status === "ok" || entry?.status === "error" || entry?.status === "skipped") {
+      return entry;
+    }
+    const elapsedMs = Math.floor(performance.now() - startedAt);
+    if (elapsedMs >= params.timeoutMs) {
+      break;
+    }
+    await delay(Math.min(params.pollIntervalMs, params.timeoutMs - elapsedMs), undefined, {
+      signal: params.signal,
+    });
+  }
+  const message = `timed out waiting for cron run ${params.runId}`;
+  const historyCommand = formatCliCommand("openclaw automations runs");
+  throw new ExpectedCliError({
+    message,
+    machineOutput: message,
+    humanOutput: danger(
+      "OpenClaw stopped waiting, but didn’t cancel the automation run.\n" +
+        `To check the result on the same Gateway, use \`${historyCommand}\` with the automation ID and \`--run-id ${sanitizeTerminalText(params.runId)}\`.`,
+    ),
+  });
 }
 
 export function registerCronSimpleCommands(cron: Command) {
+  for (const [name, description, method] of [
+    ["rm", "Remove an automation", "cron.remove"],
+    ["enable", "Enable an automation", "cron.update"],
+    ["disable", "Disable an automation", "cron.update"],
+    ["get", "Get an automation as JSON", "cron.get"],
+    // The Gateway admits bind only from the parent conversation's signed agent turn and
+    // refuses this shell caller with that instruction.
+    [
+      "bind",
+      "Link a key-only automation to its parent conversation (ask the agent in that conversation)",
+      "cron.bind",
+    ],
+  ] as const) {
+    addGatewayClientOptions(
+      createCronOutputCommand(cron, name)
+        .description(description)
+        .argument("<id>", "Job id")
+        .action(async (id, opts) => {
+          try {
+            const res = await callGatewayFromCli(method, opts, {
+              id: requireCronJobId(id),
+              ...(method === "cron.update" ? { patch: { enabled: name === "enable" } } : {}),
+            });
+            printCronJson(res);
+            if (name === "disable" && process.stderr.isTTY) {
+              process.stderr.write(
+                `Note: 'openclaw cron list' hides disabled jobs by default. Use 'openclaw cron list --all' to see this job, or 'openclaw cron enable <id>' to re-enable it.\n`,
+              );
+            }
+            if (method === "cron.update") {
+              await warnIfCronSchedulerDisabled(opts);
+            }
+          } catch (err) {
+            handleCronCliError(err);
+          }
+        }),
+    );
+  }
+
   addGatewayClientOptions(
     cron
-      .command("rm")
-      .alias("remove")
-      .alias("delete")
-      .description("Remove a cron job")
-      .argument("<id>", "Job id")
+      .command("show")
+      .description("Show an automation")
+      .argument("<id>", "Job id or exact name")
       .option("--json", "Output JSON", false)
-      .action(async (id, opts) => {
+      .action(async (idArg, opts) => {
         try {
-          const res = await callGatewayFromCli("cron.remove", opts, { id });
-          printCronJson(res);
+          const id = requireCronJobId(idArg);
+          const { job, deliveryPreview } = await findCronJobByIdOrName(opts, id, {
+            includeDeliveryPreview: !opts.json,
+          });
+          if (!job) {
+            exitForCronLookupMiss(id);
+          }
+          if (opts.json) {
+            printCronJson(enrichCronJsonWithStatus(job));
+            return;
+          }
+          printCronShow(job, defaultRuntime, { deliveryPreview });
         } catch (err) {
           handleCronCliError(err);
         }
       }),
   );
 
-  registerCronToggleCommand({
-    cron,
-    name: "enable",
-    description: "Enable a cron job",
-    enabled: true,
-  });
-  registerCronToggleCommand({
-    cron,
-    name: "disable",
-    description: "Disable a cron job",
-    enabled: false,
-  });
-
   addGatewayClientOptions(
-    cron
-      .command("runs")
-      .description("Show cron run history (JSONL-backed)")
-      .requiredOption("--id <id>", "Job id")
+    createCronOutputCommand(cron, "runs")
+      .description("Show automation run history")
+      .argument("[id]", "Job id")
+      .option("--id <id>", "Job id (alternative to positional argument)")
+      .option("--all", "Show run history across all visible automations", false)
+      .option("--run-id <runId>", "Filter by cron run id")
+      .addOption(
+        new Option("--status <status>", "Filter by run status").choices([
+          "all",
+          "ok",
+          "error",
+          "skipped",
+        ]),
+      )
+      .addOption(
+        new Option("--delivery-status <status>", "Filter by delivery status").choices([
+          "delivered",
+          "not-delivered",
+          "unknown",
+          "not-requested",
+        ]),
+      )
+      .option("--query <text>", "Filter by run summary or error text")
+      .option("--offset <n>", "Entries to skip before returning results")
+      .addOption(new Option("--sort <direction>", "Sort by run time").choices(["asc", "desc"]))
       .option("--limit <n>", "Max entries (default 50)", "50")
-      .action(async (opts) => {
+      .action(async (idArg, opts) => {
         try {
-          const limitRaw = Number.parseInt(String(opts.limit ?? "50"), 10);
-          const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 50;
-          const id = String(opts.id);
+          const argId = normalizeOptionalString(idArg);
+          const flagId = normalizeOptionalString(opts.id);
+          if (argId && flagId && argId !== flagId) {
+            throw new CronCliError(
+              `Conflicting job ids: positional "${argId}" and --id "${flagId}".`,
+            );
+          }
+          if (opts.all && (idArg !== undefined || opts.id !== undefined)) {
+            throw new CronCliError("--all cannot be combined with a job id");
+          }
+          const id = opts.all
+            ? undefined
+            : requireCronJobId(argId ?? flagId, "Pass it positionally or with --id.");
+          const limit = parseCronIntegerOption(opts.limit ?? "50", "--limit");
+          const offset = parseCronIntegerOption(opts.offset, "--offset", "non-negative");
+          if (typeof opts.runId === "string" && !opts.runId.trim()) {
+            throw new CronCliError("--run-id must not be blank");
+          }
           const res = await callGatewayFromCli("cron.runs", opts, {
-            id,
+            ...(opts.all ? { scope: "all" } : { id }),
+            ...(typeof opts.runId === "string" && opts.runId.trim() ? { runId: opts.runId } : {}),
+            ...(typeof opts.status === "string" ? { status: opts.status } : {}),
+            ...(typeof opts.deliveryStatus === "string"
+              ? { deliveryStatus: opts.deliveryStatus }
+              : {}),
+            ...(typeof opts.query === "string" ? { query: opts.query } : {}),
+            ...(offset !== undefined ? { offset } : {}),
+            ...(typeof opts.sort === "string" ? { sortDir: opts.sort } : {}),
             limit,
           });
           printCronJson(res);
@@ -84,13 +244,34 @@ export function registerCronSimpleCommands(cron: Command) {
   );
 
   addGatewayClientOptions(
-    cron
-      .command("run")
-      .description("Run a cron job now (debug)")
+    createCronOutputCommand(cron, "run")
+      .description("Run an automation now (debug)")
       .argument("<id>", "Job id")
       .option("--due", "Run only when due (default behavior in older versions)", false)
-      .action(async (id, opts, command) => {
+      .option("--wait", "Wait for the queued run to finish", false)
+      .option(
+        "--wait-timeout <duration>",
+        "Maximum time to wait for --wait",
+        CRON_RUN_WAIT_TIMEOUT_DEFAULT,
+      )
+      .option(
+        "--poll-interval <duration>",
+        "Polling interval for --wait",
+        CRON_RUN_WAIT_POLL_INTERVAL_DEFAULT,
+      )
+      .action(async (idArg, opts, command) => {
+        const signal = opts.wait ? getAsyncWorkSignal() : undefined;
         try {
+          const id = requireCronJobId(idArg);
+          let waitTimeoutMs = 0;
+          let pollIntervalMs = 0;
+          if (opts.wait) {
+            waitTimeoutMs = parseCronRunWaitDuration(opts.waitTimeout);
+            pollIntervalMs = parseCronRunWaitDuration(opts.pollInterval);
+            if (pollIntervalMs <= 0) {
+              throw new CronCliError("invalid --poll-interval");
+            }
+          }
           if (command.getOptionValueSource("timeout") === "default") {
             opts.timeout = "600000";
           }
@@ -98,10 +279,44 @@ export function registerCronSimpleCommands(cron: Command) {
             id,
             mode: opts.due ? "due" : "force",
           });
+          const result = res as CronRunCommandResult | undefined;
+          if (opts.wait && result?.ok && result.enqueued) {
+            if (!result.runId) {
+              throw new Error("cron run did not return a runId to wait for");
+            }
+            const run = await waitForCronRunCompletion({
+              opts,
+              jobId: id,
+              runId: result.runId,
+              timeoutMs: waitTimeoutMs,
+              pollIntervalMs,
+              signal,
+            });
+            signal?.throwIfAborted();
+            const completionStatus =
+              run.completionStatus ??
+              resolveCronCompletionStatus({
+                status: run.status,
+                delivered: run.delivered,
+                deliveryStatus: run.deliveryStatus,
+              });
+            const completedRun = { ...run, completionStatus };
+            printCronJson({
+              ...res,
+              completed: true,
+              status: run.status,
+              completionStatus,
+              run: completedRun,
+            });
+            exitCliAfterOutput(defaultRuntime, completionStatus === "succeeded" ? 0 : 1);
+          }
           printCronJson(res);
-          const result = res as { ok?: boolean; ran?: boolean } | undefined;
-          defaultRuntime.exit(result?.ok && result?.ran ? 0 : 1);
+          exitCliAfterOutput(defaultRuntime, result?.ok && (result.ran || result.enqueued) ? 0 : 1);
         } catch (err) {
+          if (signal?.aborted) {
+            // The root command signal owner records the exit status after cleanup.
+            return;
+          }
           handleCronCliError(err);
         }
       }),

@@ -1,0 +1,64 @@
+import { createDeferredCore } from "./deferred.js";
+import { resolveGlobalSingleton } from "./global-singleton.js";
+
+export type KeyedFifoLease = {
+  wait(): Promise<void>;
+  release(): void;
+};
+
+export function createKeyedFifoLeaseRegistry(globalKey: symbol): {
+  reserve(keys: readonly string[]): KeyedFifoLease | undefined;
+} {
+  const state = resolveGlobalSingleton<{
+    tails: Map<string, Promise<void>>;
+    releases: Set<() => void>;
+  }>(
+    globalKey,
+    () => ({ tails: new Map(), releases: new Set() }),
+    (current) => {
+      for (const release of current.releases) {
+        release();
+      }
+      current.tails.clear();
+    },
+    "close-only",
+  );
+
+  return {
+    reserve(inputKeys) {
+      const keys = [...new Set(inputKeys)].toSorted();
+      if (keys.length === 0) {
+        return undefined;
+      }
+
+      const { promise: completed, resolve: complete } = createDeferredCore();
+      const predecessors: Promise<void>[] = [];
+      const owned = keys.map((key) => {
+        const predecessor = state.tails.get(key);
+        if (predecessor) {
+          predecessors.push(predecessor);
+        }
+        const tail = predecessor?.then(() => completed) ?? completed;
+        state.tails.set(key, tail);
+        return { key, tail };
+      });
+      const release = () => {
+        if (!state.releases.delete(release)) {
+          return;
+        }
+        complete();
+        for (const { key, tail } of owned) {
+          void tail.then(() => state.tails.get(key) === tail && state.tails.delete(key));
+        }
+      };
+      state.releases.add(release);
+
+      return {
+        async wait() {
+          await Promise.all(predecessors);
+        },
+        release,
+      };
+    },
+  };
+}

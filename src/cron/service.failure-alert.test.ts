@@ -1,220 +1,433 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CronService } from "./service.js";
+import { describe, expect, it, vi } from "vitest";
+import {
+  alertCallArg,
+  createTelegramDelivery,
+  expectAlertFields,
+  expectAlertTextContaining,
+  setupFailureAlertSuite,
+} from "./service.failure-alert.test-helpers.js";
+import type { CronFailureNotificationDetail } from "./types.js";
 
-type CronServiceParams = ConstructorParameters<typeof CronService>[0];
+const privateError = "TOKEN=opaque /private/path command --secret provider body stack";
+const timeoutFailure = { status: "error", error: "timeout", provider: "anthropic" } as const;
+const telegramRoute = { channel: "telegram", to: "19098680" };
 
-const noopLogger = {
-  debug: vi.fn(),
-  info: vi.fn(),
-  warn: vi.fn(),
-  error: vi.fn(),
+const { withFailureAlertCron } = setupFailureAlertSuite();
+
+it("passes an explicit failure thread to the delivery hook", () =>
+  withAlerts(async ({ addJob, runJob, sendCronFailureAlert }) => {
+    const job = await addJob("threaded failure", {
+      failureAlert: { ...telegramRoute, threadId: 42 },
+    });
+    await runJob(job, 1, timeoutFailure);
+    expect(sendCronFailureAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ ...telegramRoute, threadId: 42 }),
+    );
+  }));
+type AlertParams = Parameters<typeof withFailureAlertCron>;
+type AlertContext = Parameters<AlertParams[1]>[0];
+type RunResult = NonNullable<AlertParams[0]["runResult"]>;
+type AlertCase = AlertContext & {
+  runJob: (job: { id: string }, count: number, result?: RunResult) => Promise<void>;
 };
 
-async function makeStorePath() {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-cron-failure-alert-"));
+function skipped(
+  error: string,
+  source: "model-preflight" | "cron-preflight" = "model-preflight",
+): RunResult {
   return {
-    storePath: path.join(dir, "cron", "jobs.json"),
-    cleanup: async () => {
-      await fs.rm(dir, { recursive: true, force: true });
+    status: "skipped",
+    error,
+    diagnostics: {
+      entries: [{ ts: Date.now(), source, severity: "warn", message: error }],
     },
   };
 }
 
-function createFailureAlertCron(params: {
-  storePath: string;
-  cronConfig?: CronServiceParams["cronConfig"];
-  runIsolatedAgentJob: NonNullable<CronServiceParams["runIsolatedAgentJob"]>;
-  sendCronFailureAlert: NonNullable<CronServiceParams["sendCronFailureAlert"]>;
-}) {
-  return new CronService({
-    storePath: params.storePath,
-    cronEnabled: true,
-    cronConfig: params.cronConfig,
-    log: noopLogger,
-    enqueueSystemEvent: vi.fn(),
-    requestHeartbeatNow: vi.fn(),
-    runIsolatedAgentJob: params.runIsolatedAgentJob,
-    sendCronFailureAlert: params.sendCronFailureAlert,
-  });
+function withAlerts(run: (context: AlertCase) => Promise<void>, options: AlertParams[0] = {}) {
+  return withFailureAlertCron(
+    {
+      failureAlert: { enabled: true, after: 1 },
+      ...options,
+    },
+    (context) =>
+      run({
+        ...context,
+        addJob: (name, overrides) =>
+          context.addJob(name, { delivery: createTelegramDelivery(), ...overrides }),
+        runJob: async (job, count, result) => {
+          if (result) {
+            context.runIsolatedAgentJob.mockResolvedValue(result);
+          }
+          await context.cron.run(job.id, "force");
+          expect(context.sendCronFailureAlert).toHaveBeenCalledTimes(count);
+        },
+      }),
+  );
 }
 
 describe("CronService failure alerts", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
-    noopLogger.debug.mockClear();
-    noopLogger.info.mockClear();
-    noopLogger.warn.mockClear();
-    noopLogger.error.mockClear();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("alerts after configured consecutive failures and honors cooldown", async () => {
-    const store = await makeStorePath();
-    const sendCronFailureAlert = vi.fn(async () => undefined);
-    const runIsolatedAgentJob = vi.fn(async () => ({
-      status: "error" as const,
-      error: "wrong model id",
-    }));
-
-    const cron = createFailureAlertCron({
-      storePath: store.storePath,
-      cronConfig: {
-        failureAlert: {
-          enabled: true,
-          after: 2,
-          cooldownMs: 60_000,
+  it.each([
+    [true, "This run sent a message to Telegram."],
+    [undefined, "OpenClaw couldn't confirm whether a message reached Telegram."],
+    [false, "No message from this run reached Telegram."],
+  ] as const)("sends one bounded alert for delivered=%s", (delivered, line) =>
+    withAlerts(async ({ addJob, runJob, sendCronFailureAlert }) => {
+      const job = await addJob("Weekly report", {
+        failureAlert: { channel: "discord", to: "alerts" },
+      });
+      const { channel, to } = telegramRoute;
+      await runJob(job, 1, {
+        status: "error",
+        delivered,
+        delivery: {
+          delivered,
+          resolved: { ok: true, channel, to },
+          receipts: delivered
+            ? ["1", "2", "3", "4"].map((messageId) => ({ channel, to, messageId }))
+            : [],
         },
+      });
+      expect(alertCallArg(sendCronFailureAlert).text).toBe(
+        `Automation "Weekly report" failed\nCheck automation history for details.\n${line}`,
+      );
+    }),
+  );
+
+  it("alerts once for blocked local-provider runs and recovers without repair or backoff", () =>
+    withAlerts(
+      async ({
+        cron,
+        sendCronFailureAlert,
+        runCronFailureRepair,
+        runIsolatedAgentJob,
+        addJob,
+        runJob,
+      }) => {
+        const error = "Local provider unavailable at http://127.0.0.1:11434 (private diagnostic)";
+        const blocked = skipped(error);
+        runIsolatedAgentJob.mockResolvedValue(blocked);
+        const job = await addJob("local report", { owner: { sessionKey: "agent:main:owner" } });
+        for (let count = 1; count <= 3; count++) {
+          vi.setSystemTime(cron.getJob(job.id)!.state.nextRunAtMs!);
+          await expect(cron.run(job.id, "due")).resolves.toEqual({ ok: true, ran: true });
+          expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+          expect(cron.getJob(job.id)).toMatchObject({
+            enabled: true,
+            state: {
+              lastRunStatus: "skipped",
+              lastError: error,
+              consecutiveErrors: 0,
+              consecutiveSkipped: count,
+              nextRunAtMs: Date.now() + 60_000,
+            },
+          });
+        }
+        const alert = alertCallArg(sendCronFailureAlert);
+        expect(alert.text).toContain("local model provider is unreachable");
+        expect(alert.text).toContain("Start the provider or check its configured endpoint");
+        expect(alert.text).toContain("will check again on a later scheduled run");
+        expect(alert.text).not.toContain("private diagnostic");
+        expect(runCronFailureRepair).not.toHaveBeenCalled();
+
+        vi.setSystemTime(Date.now() + 3_600_000);
+        await cron.run(job.id, "due");
+        expect(sendCronFailureAlert).toHaveBeenCalledOnce();
+        await runJob(job, 2, {
+          ...blocked,
+          error: "Local provider unavailable at http://127.0.0.1:1234",
+        });
+        await runJob(job, 2, { status: "ok", delivered: true });
+        expect(cron.getJob(job.id)?.state.failureAlertIncident).toBeUndefined();
+        expect(cron.getJob(job.id)?.state.lastFailureAlertAtMs).toBeUndefined();
+
+        runIsolatedAgentJob.mockResolvedValue(blocked);
+        for (const mode of ["due", "force"] as const) {
+          const atMs = Date.now() + 60_000;
+          const oneShot = await addJob(`one-shot ${mode}`, {
+            schedule: { kind: "at", at: new Date(atMs).toISOString() },
+            failureAlert: { after: 1 },
+          });
+          if (mode === "due") {
+            vi.setSystemTime(atMs);
+          }
+          await expect(cron.run(oneShot.id, mode)).resolves.toEqual({ ok: true, ran: true });
+          const saved = cron.getJob(oneShot.id);
+          expect(saved?.enabled).toBe(mode === "force");
+          expect(saved?.state.nextRunAtMs).toBe(mode === "force" ? atMs : undefined);
+          const guidance = alertCallArg(sendCronFailureAlert).text;
+          if (mode === "due") {
+            expect(guidance).toContain("use Run Now or reschedule");
+            expect(guidance).not.toContain("will check again on a later scheduled run");
+          } else {
+            expect(guidance).toContain("will check again on a later scheduled run");
+          }
+        }
+
+        await cron.update(job.id, { enabled: false, failureAlert: { after: 1 } });
+        await cron.run(job.id, "force");
+        expect(cron.getJob(job.id)?.enabled).toBe(false);
+        expect(cron.getJob(job.id)?.state.nextRunAtMs).toBeUndefined();
+        expect(alertCallArg(sendCronFailureAlert).text).toContain("use Run Now or reschedule");
+        expect(runCronFailureRepair).not.toHaveBeenCalled();
       },
-      runIsolatedAgentJob,
-      sendCronFailureAlert,
-    });
+      { failureAlert: undefined },
+    ));
 
-    await cron.start();
-    const job = await cron.add({
-      name: "daily report",
-      enabled: true,
-      schedule: { kind: "every", everyMs: 60_000 },
-      sessionTarget: "isolated",
-      wakeMode: "next-heartbeat",
-      payload: { kind: "agentTurn", message: "run report" },
-      delivery: { mode: "announce", channel: "telegram", to: "19098680" },
-    });
-
-    await cron.run(job.id, "force");
-    expect(sendCronFailureAlert).not.toHaveBeenCalled();
-
-    await cron.run(job.id, "force");
-    expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
-    expect(sendCronFailureAlert).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        job: expect.objectContaining({ id: job.id }),
-        channel: "telegram",
-        to: "19098680",
-        text: expect.stringContaining('Cron job "daily report" failed 2 times'),
-      }),
-    );
-
-    await cron.run(job.id, "force");
-    expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
-
-    vi.advanceTimersByTime(60_000);
-    await cron.run(job.id, "force");
-    expect(sendCronFailureAlert).toHaveBeenCalledTimes(2);
-    expect(sendCronFailureAlert).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        text: expect.stringContaining('Cron job "daily report" failed 4 times'),
-      }),
-    );
-
-    cron.stop();
-    await store.cleanup();
-  });
-
-  it("supports per-job failure alert override when global alerts are disabled", async () => {
-    const store = await makeStorePath();
-    const sendCronFailureAlert = vi.fn(async () => undefined);
-    const runIsolatedAgentJob = vi.fn(async () => ({
-      status: "error" as const,
-      error: "timeout",
-    }));
-
-    const cron = createFailureAlertCron({
-      storePath: store.storePath,
-      cronConfig: {
-        failureAlert: {
-          enabled: false,
+  it.each(["job opt-out", "global opt-out", "ordinary skip"] as const)(
+    "keeps %s silent with the default skipped-alert policy",
+    (scenario) =>
+      withAlerts(
+        async ({ cron, runCronFailureRepair, addJob, runJob }) => {
+          const job = await addJob(
+            "silent skip",
+            scenario === "job opt-out" ? { failureAlert: false } : {},
+          );
+          await cron.run(job.id, "force");
+          await runJob(job, 0);
+          expect(runCronFailureRepair).not.toHaveBeenCalled();
         },
-      },
-      runIsolatedAgentJob,
-      sendCronFailureAlert,
-    });
-
-    await cron.start();
-    const job = await cron.add({
-      name: "job with override",
-      enabled: true,
-      schedule: { kind: "every", everyMs: 60_000 },
-      sessionTarget: "isolated",
-      wakeMode: "next-heartbeat",
-      payload: { kind: "agentTurn", message: "run report" },
-      failureAlert: {
-        after: 1,
-        channel: "telegram",
-        to: "12345",
-        cooldownMs: 1,
-      },
-    });
-
-    await cron.run(job.id, "force");
-    expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
-    expect(sendCronFailureAlert).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        channel: "telegram",
-        to: "12345",
-      }),
-    );
-
-    cron.stop();
-    await store.cleanup();
-  });
-
-  it("respects per-job failureAlert=false and suppresses alerts", async () => {
-    const store = await makeStorePath();
-    const sendCronFailureAlert = vi.fn(async () => undefined);
-    const runIsolatedAgentJob = vi.fn(async () => ({
-      status: "error" as const,
-      error: "auth error",
-    }));
-
-    const cron = createFailureAlertCron({
-      storePath: store.storePath,
-      cronConfig: {
-        failureAlert: {
-          enabled: true,
-          after: 1,
+        {
+          failureAlert: scenario === "global opt-out" ? { enabled: false } : undefined,
+          runResult: skipped(
+            "unavailable",
+            scenario === "ordinary skip" ? "cron-preflight" : "model-preflight",
+          ),
         },
+      ),
+  );
+
+  it("groups delivery failures with the job cooldown without an after gate", () =>
+    withAlerts(
+      async ({ cron, addJob, runJob }) => {
+        const job = await addJob("delivery cooldown", {
+          delivery: {
+            ...createTelegramDelivery(),
+            failureDestination: { mode: "webhook", to: "https://alerts.example.test/cron" },
+          },
+          failureAlert: { after: 8, cooldownMs: 120_000 },
+        });
+        const firstAt = Date.now();
+        await runJob(job, 1);
+
+        vi.setSystemTime(firstAt + 120_000 - 1);
+        await runJob(job, 1);
+        expect(cron.getJob(job.id)?.state).toMatchObject({
+          lastRunStatus: "ok",
+          lastDeliveryStatus: "not-delivered",
+          lastDeliveryError: "primary rejected",
+          consecutiveErrors: 0,
+          lastFailureAlertAtMs: firstAt,
+          lastFailureNotificationDeliveryStatus: "not-requested",
+        });
+
+        vi.setSystemTime(firstAt + 120_000);
+        await runJob(job, 1);
+
+        await runJob(job, 2, {
+          status: "ok",
+          delivered: false,
+          deliveryError: "primary target no longer exists",
+        });
+        expect(cron.getJob(job.id)?.state.lastFailureAlertAtMs).toBe(Date.now());
       },
-      runIsolatedAgentJob,
-      sendCronFailureAlert,
-    });
+      {
+        failureAlert: { cooldownMs: 60_000 },
+        runResult: { status: "ok", delivered: false, deliveryError: "primary rejected" },
+      },
+    ));
 
-    await cron.start();
-    const job = await cron.add({
-      name: "disabled alert job",
-      enabled: true,
-      schedule: { kind: "every", everyMs: 60_000 },
-      sessionTarget: "isolated",
-      wakeMode: "next-heartbeat",
-      payload: { kind: "agentTurn", message: "run report" },
-      failureAlert: false,
-    });
+  it("keeps fallback session events on the failing job owner", () =>
+    withAlerts(
+      async ({ cron, enqueueSessionEvent, requestHeartbeat, addJob }) => {
+        const sessionKey = "agent:work:cron:failure-alert";
+        const job = await addJob("work-owned failure", {
+          delivery: undefined,
+          agentId: "work",
+          sessionKey,
+          wakeMode: "now",
+        });
 
-    await cron.run(job.id, "force");
-    await cron.run(job.id, "force");
-    expect(sendCronFailureAlert).not.toHaveBeenCalled();
+        await cron.run(job.id, "force");
 
-    cron.stop();
-    await store.cleanup();
-  });
+        expect(enqueueSessionEvent).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining('Automation "work-owned failure" failed'),
+          {
+            agentId: "work",
+            sessionKey,
+            contextKey: `cron:${job.id}:failure-alert`,
+            jobId: job.id,
+          },
+        );
+        expect(requestHeartbeat).not.toHaveBeenCalled();
+      },
+      { useFallback: true },
+    ));
 
-  it("threads failure alert mode/accountId and skips best-effort jobs", async () => {
-    const store = await makeStorePath();
-    const sendCronFailureAlert = vi.fn(async () => undefined);
-    const runIsolatedAgentJob = vi.fn(async () => ({
-      status: "error" as const,
-      error: "temporary upstream error",
+  it("keeps the fallback after a rejected implicit alert in its isolated job's owner session", () =>
+    withAlerts(async ({ cron, enqueueSessionEvent, sendCronFailureAlert, addJob }) => {
+      const sessionKey = "agent:work:conversation:creator";
+      const job = await addJob("watcher", {
+        sessionTarget: "isolated",
+        agentId: "work",
+        owner: { agentId: "work", sessionKey },
+        delivery: { mode: "none" },
+        failureAlert: { channel: "last" },
+      });
+      await cron.run(job.id, "force");
+      await alertCallArg(sendCronFailureAlert).onDeliverySettled({
+        delivered: false,
+        status: "not-delivered",
+        error: "recipient unavailable",
+      });
+      expect(cron.getJob(job.id)?.state.lastFailureNotificationDeliveryStatus).toBe(
+        "not-delivered",
+      );
+      expect(enqueueSessionEvent).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          agentId: "work",
+          sessionKey,
+          deliver: false,
+          requireExactSessionKey: true,
+          deliveryContext: { channel: "webchat" },
+          contextKey: `cron:${job.id}:failure-alert`,
+        }),
+      );
     }));
 
-    const cron = createFailureAlertCron({
-      storePath: store.storePath,
-      cronConfig: {
+  it("groups an incident, alerts on a changed cause, and recovers silently", () =>
+    withAlerts(
+      async ({ cron, sendCronFailureAlert, runIsolatedAgentJob, addJob, runJob }) => {
+        const job = await addJob("daily report");
+
+        await runJob(job, 0);
+
+        await runJob(job, 1);
+        const firstAlert = expectAlertFields(sendCronFailureAlert, telegramRoute);
+        expect(firstAlert.job.id).toBe(job.id);
+        expectAlertTextContaining(
+          sendCronFailureAlert,
+          'Automation "daily report" failed 2 times in a row',
+        );
+
+        await runJob(job, 1, timeoutFailure);
+
+        runIsolatedAgentJob.mockResolvedValue({ status: "error", error: "wrong model id" });
+        vi.setSystemTime(Date.now() + 60_000);
+        await runJob(job, 1);
+
+        await runJob(job, 2, timeoutFailure);
+        expectAlertTextContaining(sendCronFailureAlert, "Cause: timeout");
+
+        await runJob(job, 2, { status: "ok" });
+
+        await runJob(job, 2, { status: "ok", delivered: true });
+        expect(cron.getJob(job.id)?.state.failureAlertIncident).toBeUndefined();
+        expect(cron.getJob(job.id)?.state.lastRunStatus).toBe("ok");
+
+        await runJob(job, 2, timeoutFailure);
+        await runJob(job, 3);
+      },
+      {
+        failureAlert: { enabled: true, after: 2, cooldownMs: 60_000 },
+        runResult: { status: "error", error: "wrong model id" },
+      },
+    ));
+
+  it("fences delayed alerts across recovery and failure in the same clock tick", () =>
+    withAlerts(
+      async ({ cron, sendCronFailureAlert, runIsolatedAgentJob, addJob }) => {
+        const job = await addJob("same-tick incident");
+        await cron.run(job.id, "force");
+        runIsolatedAgentJob.mockResolvedValueOnce({ status: "ok", delivered: true });
+        await cron.run(job.id, "force");
+        await cron.run(job.id, "force");
+        expect(sendCronFailureAlert).toHaveBeenCalledTimes(2);
+
+        const first = sendCronFailureAlert.mock.calls[0]![0];
+        const current = sendCronFailureAlert.mock.calls[1]![0];
+        expect(first.runAtMs).toBe(current.runAtMs);
+        await first.onDeliverySettled({ delivered: true, status: "delivered" });
+        expect(cron.getJob(job.id)?.state.lastFailureNotificationDeliveryStatus).toBe("unknown");
+
+        await current.onDeliverySettled({ delivered: true, status: "delivered" });
+        expect(cron.getJob(job.id)?.state.lastFailureNotificationDeliveryStatus).toBe("delivered");
+      },
+      {
+        failureAlert: { after: 1, cooldownMs: 0 },
+      },
+    ));
+
+  it.each([false, true])("routes skipped alerts with an owned destination=%s", (owned) => {
+    const name = owned ? "skipped job with a failure destination" : "updated skipped alert job";
+    return withAlerts(
+      async ({ cron, sendCronFailureAlert, addJob, runJob }) => {
+        const route = { channel: "telegram", to: "12345" };
+        const job = await addJob(
+          name,
+          owned
+            ? {
+                delivery: { mode: "none", failureDestination: { channel: "slack", to: "#alerts" } },
+              }
+            : { delivery: undefined, failureAlert: { after: 1, ...route } },
+        );
+        if (!owned) {
+          const updated = await cron.update(job.id, { failureAlert: { includeSkipped: true } });
+          expect(updated?.failureAlert).toMatchObject({ after: 1, ...route, includeSkipped: true });
+        }
+        await runJob(job, 1);
+        expectAlertFields(
+          sendCronFailureAlert,
+          owned ? { mode: "announce", channel: "slack", to: "#alerts" } : route,
+        );
+        expectAlertTextContaining(sendCronFailureAlert, `Automation "${name}" skipped`);
+      },
+      {
+        ...(owned
+          ? {
+              failureAlert: {
+                enabled: true,
+                after: 1,
+                includeSkipped: true,
+                mode: "announce",
+                channel: "telegram",
+                to: "telegram:19098680",
+              },
+            }
+          : {}),
+        runResult: { status: "skipped", error: "requests-in-flight" },
+      },
+    );
+  });
+
+  it("threads failure alert mode/accountId and skips best-effort jobs", () =>
+    withAlerts(
+      async ({ sendCronFailureAlert, addJob, runJob }) => {
+        const delivery = { ...createTelegramDelivery(), bestEffort: true };
+        const normalJob = await addJob("normal alert job");
+        const bestEffortJob = await addJob("best effort alert job", { delivery });
+        const explicitBestEffortJob = await addJob("explicit best effort alert job", {
+          delivery,
+          failureAlert: { after: 1, ...telegramRoute },
+        });
+
+        await runJob(normalJob, 1);
+        expectAlertFields(sendCronFailureAlert, {
+          mode: "webhook",
+          accountId: "global-account",
+          to: undefined,
+        });
+
+        await runJob(bestEffortJob, 1);
+
+        await runJob(explicitBestEffortJob, 2);
+        expectAlertFields(sendCronFailureAlert, {
+          mode: "announce",
+          ...telegramRoute,
+        });
+      },
+      {
         failureAlert: {
           enabled: true,
           after: 1,
@@ -222,49 +435,85 @@ describe("CronService failure alerts", () => {
           accountId: "global-account",
         },
       },
-      runIsolatedAgentJob,
-      sendCronFailureAlert,
-    });
+    ));
 
-    await cron.start();
-    const normalJob = await cron.add({
-      name: "normal alert job",
-      enabled: true,
-      schedule: { kind: "every", everyMs: 60_000 },
-      sessionTarget: "isolated",
-      wakeMode: "next-heartbeat",
-      payload: { kind: "agentTurn", message: "run report" },
-      delivery: { mode: "announce", channel: "telegram", to: "19098680" },
-    });
-    const bestEffortJob = await cron.add({
-      name: "best effort alert job",
-      enabled: true,
-      schedule: { kind: "every", everyMs: 60_000 },
-      sessionTarget: "isolated",
-      wakeMode: "next-heartbeat",
-      payload: { kind: "agentTurn", message: "run report" },
-      delivery: {
-        mode: "announce",
-        channel: "telegram",
-        to: "19098680",
-        bestEffort: true,
-      },
-    });
+  it.each([false, true])(
+    "adds provider login recovery to OpenAI OAuth refresh failures (one-shot=%s)",
+    (oneShot) =>
+      withAlerts(
+        async ({ cron, sendCronFailureAlert, addJob }) => {
+          const job = await addJob(
+            "Sunday Magic Drop (Tax Payers)",
+            oneShot
+              ? {
+                  schedule: { kind: "at", at: new Date(Date.now()).toISOString() },
+                }
+              : {},
+          );
 
-    await cron.run(normalJob.id, "force");
-    expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
-    expect(sendCronFailureAlert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mode: "webhook",
-        accountId: "global-account",
-        to: undefined,
-      }),
-    );
+          await cron.run(job.id, "force");
 
-    await cron.run(bestEffortJob.id, "force");
-    expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+          const alert = alertCallArg(sendCronFailureAlert);
+          expect(alert.text).toContain("Cause: auth_permanent");
+          expect(alert.text).toContain("Send /login openai");
+          if (oneShot) {
+            expect(cron.getJob(job.id)?.enabled).toBe(false);
+          }
+          const signIn = {
+            label: "Sign in",
+            action: { type: "command", command: "/login openai" },
+          };
+          expect(alert.presentation).toEqual({
+            blocks: [{ type: "buttons", buttons: [signIn] }],
+          });
+        },
+        {
+          runResult: {
+            status: "error",
+            provider: "openai",
+            errorClassification: { kind: "reason", reason: "auth_permanent" },
+            error:
+              'FailoverError: OAuth token refresh failed for openai: OpenAI Codex token refresh failed (401): {"error":{"message":"Your session has ended. Please log in again.","type":"invalid_request_error"}}',
+          },
+        },
+      ),
+  );
 
-    cron.stop();
-    await store.cleanup();
-  });
+  it.each([
+    ["arbitrary permanent error", undefined, "Check automation history for details."],
+    ["command exit", { kind: "command-exit", exitCode: 23 }, "Cause: command exited with code 23"],
+    [
+      "script failure",
+      { kind: "script-failure", source: "payload", code: "tool_budget_exceeded" },
+      "Cause: automation script exceeded its tool budget",
+    ],
+    [
+      "plugin reload failure",
+      { kind: "script-failure", source: "payload", code: "plugin_reload_failed" },
+      "Cause: tools could not be refreshed after a plugin reload.\n" +
+        "The automation script did not run. Automatic setup recovery failed.\n" +
+        "Check automation history and plugin status, then retry the automation.",
+    ],
+  ] satisfies Array<[string, CronFailureNotificationDetail | undefined, string]>)(
+    "renders safe %s detail in threshold alerts",
+    (_name, detail, expected) =>
+      withAlerts(
+        async ({ sendCronFailureAlert, addJob, runJob }) => {
+          const job = await addJob("closed detail alert");
+
+          await runJob(job, 1);
+          expect(alertCallArg(sendCronFailureAlert).text).toBe(
+            `Automation "closed detail alert" failed\n${expected}\nOpenClaw couldn't confirm whether a message was delivered.`,
+          );
+        },
+        {
+          runResult: {
+            status: "error",
+            error: privateError,
+            errorClassification: { kind: "permanent" },
+            failureNotificationDetail: detail,
+          },
+        },
+      ),
+  );
 });

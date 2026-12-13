@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildPlatformRuntimeLogHints, buildPlatformServiceStartHints } from "./runtime-hints.js";
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("buildPlatformRuntimeLogHints", () => {
   it("renders launchd log hints on darwin", () => {
@@ -7,6 +9,7 @@ describe("buildPlatformRuntimeLogHints", () => {
       buildPlatformRuntimeLogHints({
         platform: "darwin",
         env: {
+          HOME: "/Users/test",
           OPENCLAW_STATE_DIR: "/tmp/openclaw-state",
           OPENCLAW_LOG_PREFIX: "gateway",
         },
@@ -14,8 +17,8 @@ describe("buildPlatformRuntimeLogHints", () => {
         windowsTaskName: "OpenClaw Gateway",
       }),
     ).toEqual([
-      "Launchd stdout (if installed): /tmp/openclaw-state/logs/gateway.log",
-      "Launchd stderr (if installed): /tmp/openclaw-state/logs/gateway.err.log",
+      "Launchd stdout and stderr (if installed): /Users/test/Library/Logs/openclaw/gateway.log",
+      "Restart attempts: /tmp/openclaw-state/logs/gateway-restart.log",
     ]);
   });
 
@@ -23,26 +26,38 @@ describe("buildPlatformRuntimeLogHints", () => {
     expect(
       buildPlatformRuntimeLogHints({
         platform: "linux",
+        env: {
+          OPENCLAW_STATE_DIR: "/tmp/openclaw-state",
+        },
         systemdServiceName: "openclaw-gateway",
         windowsTaskName: "OpenClaw Gateway",
       }),
-    ).toEqual(["Logs: journalctl --user -u openclaw-gateway.service -n 200 --no-pager"]);
+    ).toEqual([
+      "Logs: journalctl --user -u openclaw-gateway.service -n 200 --no-pager",
+      "Restart attempts: /tmp/openclaw-state/logs/gateway-restart.log",
+    ]);
     expect(
       buildPlatformRuntimeLogHints({
         platform: "win32",
+        env: {
+          OPENCLAW_STATE_DIR: "/tmp/openclaw-state",
+        },
         systemdServiceName: "openclaw-gateway",
         windowsTaskName: "OpenClaw Gateway",
       }),
-    ).toEqual(['Logs: schtasks /Query /TN "OpenClaw Gateway" /V /FO LIST']);
+    ).toEqual([
+      'Logs: schtasks /Query /TN "OpenClaw Gateway" /V /FO LIST',
+      "Restart attempts: /tmp/openclaw-state/logs/gateway-restart.log",
+    ]);
   });
 });
 
 describe("buildPlatformServiceStartHints", () => {
   it("builds platform-specific service start hints", () => {
+    vi.stubGlobal("process", { ...process, platform: "darwin" });
     expect(
       buildPlatformServiceStartHints({
-        platform: "darwin",
-        installCommand: "openclaw gateway install",
+        installHint: "openclaw gateway install",
         startCommand: "openclaw gateway",
         launchAgentPlistPath: "~/Library/LaunchAgents/com.openclaw.gateway.plist",
         systemdServiceName: "openclaw-gateway",
@@ -53,10 +68,10 @@ describe("buildPlatformServiceStartHints", () => {
       "openclaw gateway",
       "launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.openclaw.gateway.plist",
     ]);
+    vi.stubGlobal("process", { ...process, platform: "linux" });
     expect(
       buildPlatformServiceStartHints({
-        platform: "linux",
-        installCommand: "openclaw gateway install",
+        installHint: "openclaw gateway install",
         startCommand: "openclaw gateway",
         launchAgentPlistPath: "~/Library/LaunchAgents/com.openclaw.gateway.plist",
         systemdServiceName: "openclaw-gateway",

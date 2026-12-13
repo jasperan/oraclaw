@@ -1,522 +1,558 @@
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
-import type { ChannelPlugin } from "../channels/plugins/types.js";
-import { createChannelTestPluginBase } from "../test-utils/channel-plugins.js";
+import { expectDefined } from "@openclaw/normalization-core/expect";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { createDeferred, withinTest } from "../../test/helpers/promise.js";
+import { configFor, modelDefinition } from "../agents/model-auth.fixtures.test-support.js";
+import { resetPreparedModelCatalogStateForTest } from "../agents/prepared-model-runtime.test-support.js";
+import { callGatewayFromCliWithTransport } from "../cli/gateway-rpc.js";
+import { listSessionPendingInputs } from "../config/sessions/session-accessor.js";
+import { createAbortError, racePromiseWithAbortSignal } from "../infra/abort-signal.js";
+import { getAgentRunContext } from "../infra/agent-run-registry.js";
+import { storeDeviceAuthToken } from "../infra/device-auth-store.js";
+import { getPairedDevice } from "../infra/device-pairing.js";
+import * as mediaStore from "../media/store.js";
+import {
+  captureGatewayRootWorkReleaseObserver,
+  getActiveGatewayRootWorkCount,
+} from "../process/gateway-work-admission.js";
+import * as sessionLifecycle from "../sessions/session-controller.lifecycle.js";
+import { withEnvAsync } from "../test-utils/env.js";
+import {
+  observeGatewayRunExecution,
+  waitForAgentCommandCall,
+} from "./agent-command.test-helpers.js";
+import { openTrackedWs, pairDeviceIdentity } from "./device-authz.test-helpers.js";
 import { setRegistry } from "./server.agent.gateway-server-agent.mocks.js";
 import { createRegistry } from "./server.e2e-registry-helpers.js";
+import { loadSessionEntryAsync } from "./session-entry-load.test-support.js";
+import { readSessionMessagesAsync } from "./session-transcript-readers.js";
+import { installConnectedSessionStoreGatewaySuite } from "./test-helpers.connected-session-store.js";
 import {
-  agentCommand,
-  connectOk,
+  agentCommandMock,
+  connectReq,
   installGatewayTestHooks,
+  prepareGatewayReplyRuntimeForTest,
   rpcReq,
-  startServerWithClient,
   testState,
   writeSessionStore,
 } from "./test-helpers.js";
 
 installGatewayTestHooks({ scope: "suite" });
 
-let server: Awaited<ReturnType<typeof startServerWithClient>>["server"];
-let ws: Awaited<ReturnType<typeof startServerWithClient>>["ws"];
-let sharedSessionStoreDir: string;
-let sharedSessionStorePath: string;
-
-beforeAll(async () => {
-  const started = await startServerWithClient();
-  server = started.server;
-  ws = started.ws;
-  await connectOk(ws);
-  sharedSessionStoreDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-gw-session-"));
-  sharedSessionStorePath = path.join(sharedSessionStoreDir, "sessions.json");
-});
-
-afterAll(async () => {
-  ws.close();
-  await server.close();
-  await fs.rm(sharedSessionStoreDir, { recursive: true, force: true });
+const gatewaySuite = installConnectedSessionStoreGatewaySuite("openclaw-gw-session-", {
+  client: { id: "gateway-client", version: "1.0.0", platform: "test", mode: "backend" },
 });
 
 const BASE_IMAGE_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X3mIAAAAASUVORK5CYII=";
 
-type AgentCommandCall = Record<string, unknown>;
+const modelFixture = (id: string, name: string, input: Array<"text" | "image">) => ({
+  id,
+  name,
+  input,
+});
+const TEXT_ONLY_AGENT_MODEL = modelFixture("deepseek-v4-pro", "DeepSeek V4 Pro", ["text"]);
+const VISION_AGENT_MODEL = modelFixture("gemma4:31b", "Gemma 4 31B", ["text", "image"]);
 
-function expectChannels(call: Record<string, unknown>, channel: string) {
-  expect(call.channel).toBe(channel);
-  expect(call.messageChannel).toBe(channel);
-  const runContext = call.runContext as { messageChannel?: string } | undefined;
-  expect(runContext?.messageChannel).toBe(channel);
+async function setTestSessionStore(
+  entries: Record<string, Record<string, unknown>>,
+  agentId?: string,
+) {
+  testState.sessionStorePath = gatewaySuite.sessionStorePath;
+  await writeSessionStore({ entries, agentId });
+}
+const sessionEntry = (sessionId: string) => ({ sessionId, updatedAt: Date.now() });
+const sessionTarget = (sessionId: string, sessionKey: string) => ({
+  agentId: "main",
+  sessionId,
+  sessionKey,
+  storePath: gatewaySuite.sessionStorePath,
+});
+const agentRequest = (idempotencyKey: string, fields: Record<string, unknown>) =>
+  rpcReq(gatewaySuite.ws, "agent", { message: "hi", idempotencyKey, ...fields });
+async function acceptedAgent(idempotencyKey: string, fields: Record<string, unknown>) {
+  const response = await agentRequest(idempotencyKey, fields);
+  expect(response.ok, JSON.stringify(response)).toBe(true);
+  return waitForAgentCommandCall(idempotencyKey);
+}
+async function rejectedAgent(
+  idempotencyKey: string,
+  fields: Record<string, unknown>,
+  error: Record<string, unknown>,
+) {
+  const response = await agentRequest(idempotencyKey, fields);
+  expect(response).toMatchObject({ ok: false, error });
+  expect(agentCommandMock).not.toHaveBeenCalled();
+  return response;
+}
+async function setVisionModel(models = [VISION_AGENT_MODEL]) {
+  testState.agentConfig = { model: { primary: "ollama-cloud/gemma4:31b" } };
+  await setGatewayModelCatalogForTest(models);
+}
+async function setExplicitOwnership() {
+  testState.agentsConfig = { ownership: "explicit", entries: { ops: {}, research: {} } };
+  const { clearConfigCache, clearRuntimeConfigSnapshot } = await import("../config/io.js");
+  clearRuntimeConfigSnapshot();
+  clearConfigCache();
 }
 
-async function setTestSessionStore(params: {
-  entries: Record<string, Record<string, unknown>>;
-  agentId?: string;
-}) {
-  testState.sessionStorePath = sharedSessionStorePath;
-  await writeSessionStore({
-    entries: params.entries,
-    agentId: params.agentId,
-  });
+async function setGatewayModelCatalogForTest(
+  models: ReturnType<typeof modelFixture>[],
+): Promise<void> {
+  testState.sessionStorePath = gatewaySuite.sessionStorePath;
+  await resetPreparedModelCatalogStateForTest();
+  const [
+    { refreshPreparedModelRuntimeSnapshots },
+    { clearRuntimeConfigSnapshot, getRuntimeConfig, writeConfigFile },
+  ] = await Promise.all([import("../agents/prepared-model-runtime.js"), import("../config/io.js")]);
+  await writeConfigFile(
+    configFor("ollama-cloud", "https://ollama-cloud.example.test/v1", {
+      models: models.map((model) =>
+        modelDefinition(model.id, { ...model, reasoning: false, contextWindow: 128_000 }),
+      ),
+    }),
+  );
+  clearRuntimeConfigSnapshot();
+  await refreshPreparedModelRuntimeSnapshots(getRuntimeConfig(), { gatewayLifecycle: true });
 }
 
-function latestAgentCall(): AgentCommandCall {
-  const calls = vi.mocked(agentCommand).mock.calls as unknown as Array<[unknown]>;
-  return calls.at(-1)?.[0] as AgentCommandCall;
-}
-
-async function runMainAgentDeliveryWithSession(params: {
-  entry: Record<string, unknown>;
-  request: Record<string, unknown>;
-  allowFrom?: string[];
-}) {
-  setRegistry(defaultRegistry);
-  testState.allowFrom = params.allowFrom ?? ["+1555"];
-  try {
-    await setTestSessionStore({
-      entries: {
-        main: {
-          ...params.entry,
-          updatedAt: Date.now(),
-        },
-      },
-    });
-    const res = await rpcReq(ws, "agent", {
-      message: "hi",
-      sessionKey: "main",
-      deliver: true,
-      ...params.request,
-    });
-    expect(res.ok).toBe(true);
-    return latestAgentCall();
-  } finally {
-    testState.allowFrom = undefined;
-  }
-}
-
-const createStubChannelPlugin = (params: {
-  id: ChannelPlugin["id"];
-  label: string;
-  resolveAllowFrom?: (cfg: Record<string, unknown>) => string[];
-}): ChannelPlugin => ({
-  ...createChannelTestPluginBase({
-    id: params.id,
-    label: params.label,
-    config: {
-      resolveAllowFrom: params.resolveAllowFrom
-        ? ({ cfg }) => params.resolveAllowFrom?.(cfg as Record<string, unknown>) ?? []
-        : undefined,
-    },
-  }),
-  outbound: {
-    deliveryMode: "direct",
-    resolveTarget: ({ to, allowFrom }) => {
-      const trimmed = to?.trim() ?? "";
-      if (trimmed) {
-        return { ok: true, to: trimmed };
-      }
-      const first = allowFrom?.[0];
-      if (first) {
-        return { ok: true, to: String(first) };
-      }
-      return {
-        ok: false,
-        error: new Error(`missing target for ${params.id}`),
-      };
-    },
-    sendText: async () => ({ channel: params.id, messageId: "msg-test" }),
-    sendMedia: async () => ({ channel: params.id, messageId: "msg-test" }),
-  },
+const baseImageAttachment = () => ({
+  mimeType: "image/png",
+  fileName: "tiny.png",
+  content: BASE_IMAGE_PNG,
 });
 
-const defaultDirectChannelEntries = [
-  { id: "telegram", label: "Telegram" },
-  { id: "discord", label: "Discord" },
-  { id: "slack", label: "Slack" },
-  { id: "signal", label: "Signal" },
-] as const;
+const offloadedImageAttachment = () => ({
+  ...baseImageAttachment(),
+  fileName: "large.png",
+  content: Buffer.concat([Buffer.from(BASE_IMAGE_PNG, "base64"), Buffer.alloc(2_000_001)]).toString(
+    "base64",
+  ),
+});
 
-const defaultRegistry = createRegistry([
-  {
-    pluginId: "whatsapp",
-    source: "test",
-    plugin: createStubChannelPlugin({
-      id: "whatsapp",
-      label: "WhatsApp",
-      resolveAllowFrom: (cfg) => {
-        const channels = cfg.channels as Record<string, unknown> | undefined;
-        const entry = channels?.whatsapp as Record<string, unknown> | undefined;
-        const allow = entry?.allowFrom;
-        return Array.isArray(allow) ? allow.map((value) => String(value)) : [];
-      },
-    }),
-  },
-  ...defaultDirectChannelEntries.map((entry) => ({
-    pluginId: entry.id,
-    source: "test",
-    plugin: createStubChannelPlugin({ id: entry.id, label: entry.label }),
-  })),
-]);
+async function listInboundMedia(): Promise<Set<string>> {
+  const entries = await fs.readdir(path.join(mediaStore.getMediaDir(), "inbound")).catch(() => []);
+  return new Set(entries);
+}
+
+async function expectNoNewInboundMedia(before: Set<string>): Promise<void> {
+  await vi.waitFor(async () => {
+    const after = await listInboundMedia();
+    expect([...after].filter((entry) => !before.has(entry))).toEqual([]);
+  });
+}
+
+const defaultRegistry = createRegistry([]);
 
 describe("gateway server agent", () => {
-  test("agent marks implicit delivery when lastTo is stale", async () => {
-    setRegistry(defaultRegistry);
-    testState.allowFrom = ["+436769770569"];
-    await setTestSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main-stale",
-          updatedAt: Date.now(),
-          lastChannel: "whatsapp",
-          lastTo: "+1555",
-        },
-      },
+  beforeEach(() => setRegistry(defaultRegistry));
+
+  test("agent resolves a bare key through configured fixed-store ownership", async () => {
+    testState.agentConfig = { sessionStore: { agentId: "ops" } };
+    await setExplicitOwnership();
+    await setTestSessionStore({ global: sessionEntry("sess-ops-global") }, "ops");
+
+    let admittedOwner: { sessionKey?: string; agentId?: string } | undefined;
+    agentCommandMock.mockImplementationOnce(async () => {
+      const admitted = getAgentRunContext("idem-agent-owned-global");
+      admittedOwner = { sessionKey: admitted?.sessionKey, agentId: admitted?.agentId };
+      return { payloads: [], meta: { durationMs: 0, terminalReply: { disposition: "empty" } } };
     });
-    const res = await rpcReq(ws, "agent", {
-      message: "hi",
-      sessionKey: "main",
-      channel: "last",
-      deliver: true,
-      idempotencyKey: "idem-agent-last-stale",
+    const call = await acceptedAgent("idem-agent-owned-global", {
+      sessionKey: "global",
+      sourceReplyDeliveryMode: "message_tool_only",
     });
-    expect(res.ok).toBe(true);
-
-    const call = latestAgentCall();
-    expectChannels(call, "whatsapp");
-    expect(call.to).toBe("+1555");
-    expect(call.deliveryTargetMode).toBe("implicit");
-    expect(call.sessionId).toBe("sess-main-stale");
-    testState.allowFrom = undefined;
-  });
-
-  test("agent forwards sessionKey to agentCommand", async () => {
-    setRegistry(defaultRegistry);
-    await setTestSessionStore({
-      entries: {
-        "agent:main:subagent:abc": {
-          sessionId: "sess-sub",
-          updatedAt: Date.now(),
-        },
-      },
-    });
-    const res = await rpcReq(ws, "agent", {
-      message: "hi",
-      sessionKey: "agent:main:subagent:abc",
-      idempotencyKey: "idem-agent-subkey",
-    });
-    expect(res.ok).toBe(true);
-
-    const call = latestAgentCall();
-    expect(call.sessionKey).toBe("agent:main:subagent:abc");
-    expect(call.sessionId).toBe("sess-sub");
-    expectChannels(call, "webchat");
-    expect(call.deliver).toBe(false);
-    expect(call.to).toBeUndefined();
-  });
-
-  test("agent preserves spawnDepth on subagent sessions", async () => {
-    setRegistry(defaultRegistry);
-    await setTestSessionStore({
-      entries: {
-        "agent:main:subagent:depth": {
-          sessionId: "sess-sub-depth",
-          updatedAt: Date.now(),
-          spawnedBy: "agent:main:main",
-          spawnDepth: 2,
-        },
-      },
-    });
-
-    const res = await rpcReq(ws, "agent", {
-      message: "hi",
-      sessionKey: "agent:main:subagent:depth",
-      idempotencyKey: "idem-agent-subdepth",
-    });
-    expect(res.ok).toBe(true);
-
-    const raw = await fs.readFile(sharedSessionStorePath, "utf-8");
-    const persisted = JSON.parse(raw) as Record<
-      string,
-      { spawnDepth?: number; spawnedBy?: string }
-    >;
-    expect(persisted["agent:main:subagent:depth"]?.spawnDepth).toBe(2);
-    expect(persisted["agent:main:subagent:depth"]?.spawnedBy).toBe("agent:main:main");
-  });
-
-  test("agent derives sessionKey from agentId", async () => {
-    setRegistry(defaultRegistry);
-    await setTestSessionStore({
+    expect(admittedOwner).toEqual({ sessionKey: "global", agentId: "ops" });
+    expect(call).toMatchObject({
       agentId: "ops",
-      entries: {
-        main: {
-          sessionId: "sess-ops",
-          updatedAt: Date.now(),
-        },
-      },
+      sessionKey: "global",
+      sessionId: "sess-ops-global",
+      sourceReplyDeliveryMode: "message_tool_only",
     });
-    testState.agentsConfig = { list: [{ id: "ops" }] };
-    const res = await rpcReq(ws, "agent", {
-      message: "hi",
-      agentId: "ops",
-      idempotencyKey: "idem-agent-id",
-    });
-    expect(res.ok).toBe(true);
+  });
 
-    const call = latestAgentCall();
-    expect(call.sessionKey).toBe("agent:ops:main");
-    expect(call.sessionId).toBe("sess-ops");
+  test("agent rejects an ownerless bare key before session preparation", async () => {
+    await setExplicitOwnership();
+    await rejectedAgent(
+      "idem-agent-ownerless-global",
+      { sessionKey: "global" },
+      { code: "INVALID_REQUEST", message: expect.stringContaining("has no explicit owner") },
+    );
+  });
+
+  test.each(["missing", "expired", "requested", "internal"] as const)(
+    "agent keeps its effect-bound session identity for a %s turn",
+    async (kind) => {
+      const runId = `agent-bound-identity-${kind}`;
+      const sessionKey = `agent:main:bound-identity-${kind}`;
+      // Expired under the one-minute reset, but not old enough for archival.
+      const expiredAt = Date.now() - 120_000;
+      testState.sessionConfig = { reset: { mode: "idle", idleMinutes: 1 } };
+      const execution = await observeGatewayRunExecution({ method: "agent", runId });
+      try {
+        await setTestSessionStore(
+          kind === "expired"
+            ? {
+                [sessionKey]: {
+                  sessionId: "expired-predecessor",
+                  lifecycleRevision: "expired-lifecycle",
+                  updatedAt: expiredAt,
+                  sessionStartedAt: expiredAt,
+                  lastInteractionAt: expiredAt,
+                },
+              }
+            : {},
+        );
+        agentCommandMock.mockImplementationOnce(async () => ({
+          payloads: [],
+          meta: { durationMs: 0, terminalReply: { disposition: "empty" } },
+        }));
+        const command = await acceptedAgent(runId, {
+          message: "keep the admitted identity",
+          sessionKey,
+          ...(kind === "requested" ? { sessionId: "requested-session" } : {}),
+          ...(kind === "internal" ? { sessionEffects: "internal" } : {}),
+        });
+        await execution.waitForCompletion(runId);
+        const boundSessionId = vi
+          .mocked(sessionLifecycle.beginSessionEffect)
+          .mock.calls.flatMap(([params]) =>
+            params.sourceInput?.protocolRunId === runId && "target" in params
+              ? [params.target.incarnation]
+              : [],
+          )[0];
+        expect(boundSessionId).toEqual(expect.any(String));
+        expect(boundSessionId).not.toBe("");
+        expect(command.sessionId).toBe(boundSessionId);
+        const stored = await loadSessionEntryAsync(sessionKey, { agentId: "main" });
+        if (kind === "internal") {
+          expect(stored.entry).toBeUndefined();
+        } else {
+          expect(stored.entry?.sessionId).toBe(boundSessionId);
+        }
+        if (kind === "expired") {
+          expect(boundSessionId).toBe("expired-predecessor");
+          expect(stored.entry?.lifecycleRevision).toEqual(expect.any(String));
+          expect(stored.entry?.lifecycleRevision).not.toBe("expired-lifecycle");
+        } else if (kind === "requested") {
+          expect(boundSessionId).toBe("requested-session");
+        }
+      } finally {
+        await execution.restore();
+      }
+    },
+  );
+
+  test("discards sessionless offloaded media without a transcript owner", async ({
+    onTestFinished,
+    signal,
+  }) => {
+    await setVisionModel();
+    const rootReleased = createDeferred<"settled" | "reset">();
+    vi.mocked(agentCommandMock).mockImplementationOnce(async () => {
+      const observeRelease = expectDefined(
+        captureGatewayRootWorkReleaseObserver(),
+        "sessionless agent root",
+      );
+      onTestFinished(observeRelease(rootReleased.resolve));
+    });
+    const inboundBefore = await listInboundMedia();
+    const runId = "sessionless-media-success";
+    const attachments = [
+      { ...offloadedImageAttachment(), fileName: "large-a.png" },
+      baseImageAttachment(),
+      { ...offloadedImageAttachment(), fileName: "large-b.png" },
+    ];
+    const res = await agentRequest(runId, {
+      message: "inspect media",
+      groupId: "group-sessionless-media",
+      groupChannel: "discord",
+      attachments,
+    });
+    expect(res.ok, JSON.stringify(res)).toBe(true);
+    const outcome = await rpcReq(gatewaySuite.ws, "agent.wait", { runId, timeoutMs: 2_000 });
+    expect(outcome, JSON.stringify(outcome)).toMatchObject({ ok: true, payload: { status: "ok" } });
+    const call = await waitForAgentCommandCall(runId);
+    expect(call.sessionKey).toBeUndefined();
+    expect(call.media).toHaveLength(2);
+    expect(call.images).toHaveLength(1);
+    expect(await withinTest(rootReleased.promise, signal)).toBe("settled");
+    await expectNoNewInboundMedia(inboundBefore);
+  });
+
+  test.each(["completion", "abort"] as const)(
+    "prompt-suppressed %s discards each managed offload once without a transcript row",
+    async (outcome) => {
+      await setVisionModel();
+      await setTestSessionStore({ main: sessionEntry("aborted-media-session") });
+      if (outcome === "abort") {
+        vi.mocked(agentCommandMock).mockImplementationOnce((rawOpts) =>
+          racePromiseWithAbortSignal(
+            new Promise<void>(() => {}),
+            (rawOpts as { abortSignal?: AbortSignal }).abortSignal,
+            () => createAbortError("forced provider abort"),
+          ),
+        );
+      } else {
+        vi.mocked(agentCommandMock).mockImplementationOnce(async () => {});
+      }
+      using deleteSpy = vi.spyOn(mediaStore, "deleteMediaBuffer");
+      const inboundBefore = await listInboundMedia();
+      const runId = `prompt-suppressed-media-${outcome}`;
+      const call = await acceptedAgent(runId, {
+        message: `${outcome} after admission`,
+        sessionKey: "main",
+        suppressPromptPersistence: true,
+        attachments: [offloadedImageAttachment()],
+      });
+      if (outcome === "abort") {
+        const abortRes = await rpcReq(gatewaySuite.ws, "chat.abort", {
+          sessionKey: call.sessionKey,
+          runId,
+        });
+        expect(abortRes.ok, JSON.stringify(abortRes)).toBe(true);
+      }
+      await vi.waitFor(() => expect(getActiveGatewayRootWorkCount()).toBe(0));
+      await expectNoNewInboundMedia(inboundBefore);
+      await expect(
+        readSessionMessagesAsync(sessionTarget("aborted-media-session", String(call.sessionKey)), {
+          mode: "full",
+          reason: "prompt-suppressed media leak reproduction",
+        }),
+      ).resolves.toEqual([]);
+
+      const mediaRef = (call.media as Array<{ url: string }>)[0]?.url;
+      const mediaId = mediaRef?.split("/").at(-1);
+      expect(mediaId).toBeTruthy();
+      expect(
+        deleteSpy.mock.calls.filter(([id, subdir]) => id === mediaId && subdir === "inbound"),
+      ).toHaveLength(1);
+    },
+  );
+
+  test.each([
+    { grant: "operator.admin", stamped: true },
+    { grant: "operator.write", stamped: true },
+    { grant: "operator.write", stamped: false },
+  ])("gateway call agent with $grant and explicit origin=$stamped", async ({ grant, stamped }) => {
+    const runId = `cli-origin-${grant}-${stamped}`;
+    const sessionKey = `agent:main:${runId}`;
+    await setTestSessionStore({ [sessionKey]: sessionEntry(runId) });
+    const { identity } = await pairDeviceIdentity({
+      name: runId,
+      role: "operator",
+      clientId: "cli",
+      clientMode: "cli",
+      scopes: [grant],
+    });
+    await prepareGatewayReplyRuntimeForTest({ force: true });
+    const token = (await getPairedDevice(identity.deviceId))?.tokens?.operator;
+    if (!token) {
+      throw new Error("expected paired CLI device token");
+    }
+    await storeDeviceAuthToken({ deviceId: identity.deviceId, ...token });
+    const provenance = stamped ? { kind: "external_user" } : undefined;
+    // Same read-only client storage and default scope selection as `gateway call agent`.
+    // Select a real fixture key; the CLI loads its token, not the server's shared secret.
+    const request = withEnvAsync({ OPENCLAW_SHELL: undefined }, () =>
+      callGatewayFromCliWithTransport(
+        "agent",
+        {
+          port: String(gatewaySuite.port),
+          expectUrl: `ws://127.0.0.1:${gatewaySuite.port}`,
+          config: { gateway: { auth: { mode: "token" } } },
+          json: true,
+        },
+        { sessionKey, message: runId, idempotencyKey: runId, inputProvenance: provenance },
+        { sharedStateMode: "read-only", deviceIdentity: identity },
+      ),
+    );
+    const denied = stamped && grant === "operator.write";
+    if (denied) {
+      await expect(request).rejects.toThrow(
+        /system provenance fields require admin scope|device token scope mismatch/u,
+      );
+    } else {
+      await expect(request).resolves.toMatchObject({ status: "accepted" });
+      const final = await rpcReq(gatewaySuite.ws, "agent.wait", { runId, timeoutMs: 2_000 });
+      expect(final).toMatchObject({ ok: true, payload: { status: "ok" } });
+    }
+    const { items } = await listSessionPendingInputs(sessionTarget(runId, sessionKey));
+    const expectedInputs = denied ? [] : [[runId, provenance]];
+    expect(agentCommandMock.mock.calls.map(([opts]) => [opts.runId, opts.inputProvenance])).toEqual(
+      expectedInputs,
+    );
+    expect(items.map((item) => [item.runId, item.message.provenance])).toEqual(expectedInputs);
   });
 
   test("agent rejects unknown reply channel", async () => {
-    setRegistry(defaultRegistry);
-    const res = await rpcReq(ws, "agent", {
-      message: "hi",
-      replyChannel: "unknown-channel",
-      idempotencyKey: "idem-agent-reply-unknown",
-    });
-    expect(res.ok).toBe(false);
-    expect(res.error?.message).toContain("unknown channel");
-
-    const spy = vi.mocked(agentCommand);
-    expect(spy).not.toHaveBeenCalled();
+    const inboundBefore = await listInboundMedia();
+    await rejectedAgent(
+      "idem-agent-reply-unknown",
+      { replyChannel: "unknown-channel", attachments: [offloadedImageAttachment()] },
+      { message: expect.stringContaining("unknown channel") },
+    );
+    await expectNoNewInboundMedia(inboundBefore);
   });
 
-  test("agent rejects mismatched agentId and sessionKey", async () => {
-    setRegistry(defaultRegistry);
-    testState.agentsConfig = { list: [{ id: "ops" }] };
-    const res = await rpcReq(ws, "agent", {
-      message: "hi",
-      agentId: "ops",
-      sessionKey: "agent:main:main",
-      idempotencyKey: "idem-agent-mismatch",
-    });
-    expect(res.ok).toBe(false);
-    expect(res.error?.message).toContain("does not match session key agent");
-
-    const spy = vi.mocked(agentCommand);
-    expect(spy).not.toHaveBeenCalled();
-  });
-
-  test("agent rejects malformed agent-prefixed session keys", async () => {
-    setRegistry(defaultRegistry);
-    const res = await rpcReq(ws, "agent", {
-      message: "hi",
-      sessionKey: "agent:main",
-      idempotencyKey: "idem-agent-malformed-key",
-    });
-    expect(res.ok).toBe(false);
-    expect(res.error?.message).toContain("malformed session key");
-
-    const spy = vi.mocked(agentCommand);
-    expect(spy).not.toHaveBeenCalled();
-  });
-
-  test("agent forwards accountId to agentCommand", async () => {
-    const call = await runMainAgentDeliveryWithSession({
-      entry: {
-        sessionId: "sess-main-account",
-        lastChannel: "whatsapp",
-        lastTo: "+1555",
-        lastAccountId: "default",
-      },
-      request: {
-        accountId: "kev",
-        idempotencyKey: "idem-agent-account",
-      },
-    });
-
-    expectChannels(call, "whatsapp");
-    expect(call.to).toBe("+1555");
-    expect(call.accountId).toBe("kev");
-    const runContext = call.runContext as { accountId?: string } | undefined;
-    expect(runContext?.accountId).toBe("kev");
-  });
-
-  test("agent avoids lastAccountId when explicit to is provided", async () => {
-    const call = await runMainAgentDeliveryWithSession({
-      entry: {
-        sessionId: "sess-main-explicit",
-        lastChannel: "whatsapp",
-        lastTo: "+1555",
-        lastAccountId: "legacy",
-      },
-      request: {
-        to: "+1666",
-        idempotencyKey: "idem-agent-explicit",
-      },
-    });
-
-    expectChannels(call, "whatsapp");
-    expect(call.to).toBe("+1666");
-    expect(call.accountId).toBeUndefined();
-  });
-
-  test("agent keeps explicit accountId when explicit to is provided", async () => {
-    const call = await runMainAgentDeliveryWithSession({
-      entry: {
-        sessionId: "sess-main-explicit-account",
-        lastChannel: "whatsapp",
-        lastTo: "+1555",
-        lastAccountId: "legacy",
-      },
-      request: {
-        to: "+1666",
-        accountId: "primary",
-        idempotencyKey: "idem-agent-explicit-account",
-      },
-    });
-
-    expectChannels(call, "whatsapp");
-    expect(call.to).toBe("+1666");
-    expect(call.accountId).toBe("primary");
-  });
-
-  test("agent falls back to lastAccountId for implicit delivery", async () => {
-    const call = await runMainAgentDeliveryWithSession({
-      entry: {
-        sessionId: "sess-main-implicit",
-        lastChannel: "whatsapp",
-        lastTo: "+1555",
-        lastAccountId: "kev",
-      },
-      request: {
-        idempotencyKey: "idem-agent-implicit-account",
-      },
-    });
-
-    expectChannels(call, "whatsapp");
-    expect(call.to).toBe("+1555");
-    expect(call.accountId).toBe("kev");
-  });
-
-  test("agent forwards image attachments as images[]", async () => {
-    setRegistry(defaultRegistry);
-    await setTestSessionStore({
-      entries: {
-        main: {
-          sessionId: "sess-main-images",
-          updatedAt: Date.now(),
-        },
-      },
-    });
-    const res = await rpcReq(ws, "agent", {
+  test("agent retains image offload facts beside the claim-check line", async () => {
+    await setVisionModel([TEXT_ONLY_AGENT_MODEL, VISION_AGENT_MODEL]);
+    const inboundBefore = await listInboundMedia();
+    await setTestSessionStore({ main: sessionEntry("sess-main-offloaded-media") });
+    const call = await acceptedAgent("idem-agent-offloaded-media", {
       message: "what is in the image?",
       sessionKey: "main",
-      attachments: [
-        {
-          mimeType: "image/png",
-          fileName: "tiny.png",
-          content: BASE_IMAGE_PNG,
-        },
-      ],
-      idempotencyKey: "idem-agent-attachments",
+      attachments: [offloadedImageAttachment()],
     });
-    expect(res.ok).toBe(true);
 
-    const call = latestAgentCall();
-    expect(call.sessionKey).toBe("agent:main:main");
-    expectChannels(call, "webchat");
-    expect(typeof call.message).toBe("string");
-    expect(call.message).toContain("what is in the image?");
+    const media = call.media as
+      | Array<{ path?: string; url?: string; contentType?: string }>
+      | undefined;
+    expect(call.images).toEqual([]);
+    expect(media).toHaveLength(1);
+    expect(media?.[0]).toMatchObject({
+      contentType: "image/png",
+      path: expect.stringMatching(/\/media\/inbound\//),
+      url: expect.stringMatching(/^media:\/\/inbound\//),
+    });
+    expect(call.message).toBe(`what is in the image?\n[media attached: ${media?.[0]?.url}]`);
+    await expect(fs.stat(media?.[0]?.path ?? "")).resolves.toMatchObject({
+      isFile: expect.any(Function),
+    });
+    const pending = await listSessionPendingInputs(
+      sessionTarget("sess-main-offloaded-media", String(call.sessionKey)),
+    );
+    expect(pending.items).toHaveLength(1);
+    expect(pending.items[0]?.message["__openclaw"]?.media).toEqual(
+      expect.arrayContaining([expect.objectContaining({ url: media?.[0]?.url })]),
+    );
+    const inboundAfter = await listInboundMedia();
+    expect([...inboundAfter].filter((entry) => !inboundBefore.has(entry))).toHaveLength(1);
+  });
 
-    const images = call.images as Array<Record<string, unknown>>;
-    expect(Array.isArray(images)).toBe(true);
-    expect(images.length).toBe(1);
-    expect(images[0]?.type).toBe("image");
-    expect(images[0]?.mimeType).toBe("image/png");
-    expect(images[0]?.data).toBe(BASE_IMAGE_PNG);
+  test("agent validates first image attachment against per-agent model for fresh sessions", async () => {
+    testState.agentConfig = { model: { primary: "ollama-cloud/deepseek-v4-pro" } };
+    testState.agentsConfig = {
+      entries: {
+        main: {},
+        vision: { model: "ollama-cloud/gemma4:31b" },
+      },
+    };
+    await setGatewayModelCatalogForTest([TEXT_ONLY_AGENT_MODEL, VISION_AGENT_MODEL]);
+
+    await setTestSessionStore({ main: sessionEntry("sess-vision-fresh-image") }, "vision");
+    const call = await acceptedAgent("idem-agent-vision-first-image", {
+      message: "what is in the image?",
+      agentId: "vision",
+      sessionKey: "agent:vision:main",
+      attachments: [baseImageAttachment()],
+    });
+
+    expect(call.sessionKey).toBe("agent:vision:main");
+    expect(call.images).toEqual([
+      expect.objectContaining({ type: "image", mimeType: "image/png", data: BASE_IMAGE_PNG }),
+    ]);
   });
 
   test("agent errors when delivery requested and no last channel exists", async () => {
-    setRegistry(defaultRegistry);
     testState.allowFrom = ["+1555"];
-    try {
-      await setTestSessionStore({
-        entries: {
-          main: {
-            sessionId: "sess-main-missing-provider",
-            updatedAt: Date.now(),
-          },
-        },
-      });
-      const res = await rpcReq(ws, "agent", {
-        message: "hi",
+    await setVisionModel();
+    await setTestSessionStore({ main: sessionEntry("sess-main-missing-provider") });
+    const inboundBefore = await listInboundMedia();
+    const res = await rejectedAgent(
+      "idem-agent-missing-provider",
+      {
         sessionKey: "main",
         deliver: true,
-        idempotencyKey: "idem-agent-missing-provider",
-      });
-      expect(res.ok).toBe(false);
-      expect(res.error?.code).toBe("INVALID_REQUEST");
-      expect(res.error?.message).toContain("Channel is required");
-      expect(vi.mocked(agentCommand)).not.toHaveBeenCalled();
-    } finally {
-      testState.allowFrom = undefined;
-    }
+        bestEffortDeliver: false,
+        attachments: [offloadedImageAttachment()],
+      },
+      { code: "INVALID_REQUEST", message: expect.stringContaining("Channel is required") },
+    );
+    expect(res.error?.message).not.toMatch(/^Error:/u);
+    await expectNoNewInboundMedia(inboundBefore);
   });
 
   test.each([
-    {
-      name: "whatsapp",
-      sessionId: "sess-main-whatsapp",
-      lastChannel: "whatsapp",
-      lastTo: "+1555",
-      idempotencyKey: "idem-agent-last-whatsapp",
+    ["gateway-client", "backend"],
+    ["cli", "cli"],
+  ] as const)(
+    "remote write-scoped %s/%s device cannot hide its prompt or stamp its origin",
+    async (clientId, mode) => {
+      const { readConfigFileSnapshot, writeConfigFile } = await import("../config/io.js");
+      const previousConfig = (await readConfigFileSnapshot()).sourceConfig;
+      await writeConfigFile({
+        ...previousConfig,
+        gateway: { ...previousConfig.gateway, trustedProxies: ["127.0.0.1"] },
+      });
+      try {
+        await setTestSessionStore({ main: sessionEntry(`remote-write-${mode}-session`) });
+        const device = await pairDeviceIdentity({
+          name: `remote-write-${mode}`,
+          role: "operator",
+          scopes: ["operator.write"],
+          clientId,
+          clientMode: mode,
+          platform: "test",
+        });
+        const deviceToken = (await getPairedDevice(device.identity.deviceId))?.tokens?.operator
+          ?.token;
+        expect(deviceToken).toBeTypeOf("string");
+        const ws = await openTrackedWs(gatewaySuite.port, {
+          "x-forwarded-for": "203.0.113.50",
+          "x-forwarded-proto": "https",
+        });
+        try {
+          const hello = await connectReq(ws, {
+            skipDefaultAuth: true,
+            client: { id: clientId, version: "1.0.0", platform: "test", mode },
+            deviceIdentityPath: device.identityPath,
+            deviceToken,
+            scopes: ["operator.write"],
+          });
+          expect(hello.ok, JSON.stringify(hello)).toBe(true);
+          const hidden = await rpcReq(ws, "agent", {
+            message: "steer without a transcript row",
+            sessionKey: "main",
+            idempotencyKey: `remote-write-hidden-${mode}`,
+            suppressPromptPersistence: true,
+          });
+          expect(hidden).toMatchObject({
+            ok: false,
+            error: {
+              message: "internal session-effect controls are reserved for backend callers.",
+            },
+          });
+          const stamped = await rpcReq(ws, "agent", {
+            message: "a claimed direct request",
+            sessionKey: "main",
+            idempotencyKey: `remote-write-stamped-${mode}`,
+            inputProvenance: { kind: "external_user" },
+          });
+          expect(stamped).toMatchObject({
+            ok: false,
+            error: {
+              code: "INVALID_REQUEST",
+              message: "system provenance fields require admin scope",
+            },
+          });
+          // The declared mode alone still admits ordinary turns.
+          const visibleRunId = `remote-write-visible-${mode}`;
+          const visible = await rpcReq(ws, "agent", {
+            message: "an ordinary turn",
+            sessionKey: "main",
+            idempotencyKey: visibleRunId,
+          });
+          expect(visible.ok, JSON.stringify(visible)).toBe(true);
+          await waitForAgentCommandCall(visibleRunId);
+          await vi.waitFor(() => expect(getActiveGatewayRootWorkCount()).toBe(0));
+        } finally {
+          ws.close();
+        }
+      } finally {
+        await writeConfigFile(previousConfig);
+      }
     },
-    {
-      name: "telegram",
-      sessionId: "sess-main",
-      lastChannel: "telegram",
-      lastTo: "123",
-      idempotencyKey: "idem-agent-last",
-    },
-    {
-      name: "discord",
-      sessionId: "sess-discord",
-      lastChannel: "discord",
-      lastTo: "channel:discord-123",
-      idempotencyKey: "idem-agent-last-discord",
-    },
-    {
-      name: "slack",
-      sessionId: "sess-slack",
-      lastChannel: "slack",
-      lastTo: "channel:slack-123",
-      idempotencyKey: "idem-agent-last-slack",
-    },
-    {
-      name: "signal",
-      sessionId: "sess-signal",
-      lastChannel: "signal",
-      lastTo: "+15551234567",
-      idempotencyKey: "idem-agent-last-signal",
-    },
-  ])("agent routes main last-channel $name", async (tc) => {
-    setRegistry(defaultRegistry);
-    await setTestSessionStore({
-      entries: {
-        main: {
-          sessionId: tc.sessionId,
-          updatedAt: Date.now(),
-          lastChannel: tc.lastChannel,
-          lastTo: tc.lastTo,
-        },
-      },
-    });
-    const res = await rpcReq(ws, "agent", {
-      message: "hi",
-      sessionKey: "main",
-      channel: "last",
-      deliver: true,
-      idempotencyKey: tc.idempotencyKey,
-    });
-    expect(res.ok).toBe(true);
-
-    const call = latestAgentCall();
-    expectChannels(call, tc.lastChannel);
-    expect(call.to).toBe(tc.lastTo);
-    expect(call.deliver).toBe(true);
-    expect(call.bestEffortDeliver).toBe(true);
-    expect(call.sessionId).toBe(tc.sessionId);
-  });
+  );
 });

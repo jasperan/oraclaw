@@ -1,356 +1,214 @@
+// Preserve module setup before modules that consume it.
+// oxfmt-ignore
 import "./reply.directive.directive-behavior.e2e-mocks.js";
-import { describe, expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
-import { loadSessionStore } from "../config/sessions.js";
-import {
-  AUTHORIZED_WHATSAPP_COMMAND,
-  assertElevatedOffStatusReply,
-  installDirectiveBehaviorE2EHooks,
-  makeElevatedDirectiveConfig,
-  makeRestrictedElevatedDisabledConfig,
-  makeWhatsAppDirectiveConfig,
-  replyText,
-  runEmbeddedPiAgent,
-  sessionStorePath,
-  withTempHome,
-} from "./reply.directive.directive-behavior.e2e-harness.js";
-import { getReplyFromConfig } from "./reply.js";
+import { createCanonicalAgentConfigFixture } from "../test-utils/config-roster.js";
+import { installDirectiveBehaviorE2EHooks } from "./reply.directive.directive-behavior.e2e-harness.js";
+import { handleDirectiveOnly } from "./reply/directive-handling.impl.js";
+import type { HandleDirectiveOnlyParams } from "./reply/directive-handling.params.js";
+import { parseInlineSessionDirectives } from "./reply/directive-handling.parse.js";
+import { drainFormattedSystemEvents } from "./reply/session-system-events.js";
 
-const COMMAND_MESSAGE_BASE = {
-  From: "+1222",
-  To: "+1222",
-  CommandAuthorized: true,
-} as const;
+const config: OpenClawConfig = {
+  commands: { text: true },
+  agents: {
+    defaults: {
+      model: "anthropic/claude-opus-4-6",
+      workspace: "/tmp/openclaw",
+      models: {
+        "anthropic/claude-opus-4-6": { params: { fastMode: "auto", fastAutoOnSeconds: 30 } },
+      },
+    },
+  },
+};
 
-async function runCommand(
-  home: string,
+async function runDirectiveStatus(
   body: string,
-  options: { defaults?: Record<string, unknown>; extra?: Record<string, unknown> } = {},
+  overrides: Partial<HandleDirectiveOnlyParams> = {},
 ) {
-  const res = await getReplyFromConfig(
-    { ...COMMAND_MESSAGE_BASE, Body: body },
-    {},
-    makeWhatsAppDirectiveConfig(
-      home,
-      {
-        model: "anthropic/claude-opus-4-5",
-        ...options.defaults,
+  const sessionKey = overrides.sessionKey ?? "agent:main:whatsapp:+1222";
+  const sessionEntry = overrides.sessionEntry ?? { sessionId: "status", updatedAt: Date.now() };
+  const result = await handleDirectiveOnly({
+    agentId: "main",
+    directives: parseInlineSessionDirectives(body),
+    elevatedEnabled: false,
+    elevatedAllowed: false,
+    defaultProvider: "anthropic",
+    defaultModel: "claude-opus-4-6",
+    aliasIndex: { byAlias: new Map(), byKey: new Map() },
+    allowedModelKeys: new Set(["anthropic/claude-opus-4-6"]),
+    allowedModelCatalog: [],
+    resetModelOverride: false,
+    provider: "anthropic",
+    model: "claude-opus-4-6",
+    initialModelLabel: "anthropic/claude-opus-4-6",
+    formatModelSwitchEvent: (label) => `Switched to ${label}`,
+    senderIsOwner: true,
+    ...overrides,
+    cfg: createCanonicalAgentConfigFixture(overrides.cfg ?? config).config,
+    sessionEntry,
+    sessionStore: overrides.sessionStore ?? { [sessionKey]: sessionEntry },
+    sessionKey,
+    runtimePolicySessionKey: sessionKey,
+  });
+  return { text: result?.text, sessionEntry };
+}
+
+installDirectiveBehaviorE2EHooks();
+
+it.each<[string, Partial<HandleDirectiveOnlyParams>, string]>([
+  ["/fast", { cfg: config }, "Current fast mode: auto (30 sec) (default: model)"],
+  [
+    "/exec",
+    {
+      cfg: {
+        ...config,
+        tools: { exec: { host: "gateway", security: "allowlist", ask: "always", node: "mac-1" } },
       },
-      options.extra ?? {},
-    ),
-  );
-  return replyText(res);
-}
-
-async function runElevatedCommand(home: string, body: string) {
-  return getReplyFromConfig(
-    { ...AUTHORIZED_WHATSAPP_COMMAND, Body: body },
-    {},
-    makeElevatedDirectiveConfig(home),
-  );
-}
-
-async function runQueueDirective(home: string, body: string) {
-  return runCommand(home, body);
-}
-
-function makeWorkElevatedAllowlistConfig(home: string) {
-  const base = makeWhatsAppDirectiveConfig(
-    home,
-    {
-      model: "anthropic/claude-opus-4-5",
     },
-    {
-      tools: {
-        elevated: {
-          allowFrom: { whatsapp: ["+1222", "+1333"] },
-        },
-      },
-      channels: { whatsapp: { allowFrom: ["+1222", "+1333"] } },
-    },
-  );
-  return {
-    ...base,
-    agents: {
-      ...base.agents,
-      list: [
-        {
-          id: "work",
-          tools: {
-            elevated: {
-              allowFrom: { whatsapp: ["+1333"] },
-            },
-          },
-        },
-      ],
-    },
-  };
-}
+    "Current exec defaults: host=gateway, effective=gateway, security=allowlist, ask=always, node=mac-1.",
+  ],
+])("reports current %s defaults without arguments", async (body, overrides, current) => {
+  const { text } = await runDirectiveStatus(body, overrides);
+  expect(text).toContain(current);
+});
 
-function makeAllowlistedElevatedConfig(
-  home: string,
-  defaults: Record<string, unknown> = {},
-  extra: Record<string, unknown> = {},
-) {
-  return makeWhatsAppDirectiveConfig(
-    home,
-    {
-      model: "anthropic/claude-opus-4-5",
-      ...defaults,
-    },
-    {
-      tools: {
-        elevated: {
-          allowFrom: { whatsapp: ["+1222"] },
-        },
-      },
-      channels: { whatsapp: { allowFrom: ["+1222"] } },
-      ...extra,
-    },
-  );
-}
+it("reports concise fast status for explicit status queries", async () => {
+  const { text } = await runDirectiveStatus("/fast status", { cfg: config });
+  expect(text).toContain("Current fast mode: auto (30 sec) (default: model)");
+  expect(text).not.toContain("Options:");
+});
 
-function makeCommandMessage(body: string, from = "+1222") {
-  return {
-    Body: body,
-    From: from,
-    To: from,
-    Provider: "whatsapp",
-    SenderE164: from,
-    CommandAuthorized: true,
-  } as const;
-}
-
-describe("directive behavior", () => {
-  installDirectiveBehaviorE2EHooks();
-
-  it("reports current directive defaults when no arguments are provided", async () => {
-    await withTempHome(async (home) => {
-      const verboseText = await runCommand(home, "/verbose", {
-        defaults: { verboseDefault: "on" },
-      });
-      expect(verboseText).toContain("Current verbose level: on");
-      expect(verboseText).toContain("Options: on, full, off.");
-
-      const reasoningText = await runCommand(home, "/reasoning");
-      expect(reasoningText).toContain("Current reasoning level: off");
-      expect(reasoningText).toContain("Options: on, off, stream.");
-
-      const elevatedText = replyText(await runElevatedCommand(home, "/elevated"));
-      expect(elevatedText).toContain("Current elevated level: on");
-      expect(elevatedText).toContain("Options: on, off, ask, full.");
-
-      const execText = await runCommand(home, "/exec", {
-        extra: {
-          tools: {
-            exec: {
-              host: "gateway",
-              security: "allowlist",
-              ask: "always",
-              node: "mac-1",
-            },
-          },
-        },
-      });
-      expect(execText).toContain(
-        "Current exec defaults: host=gateway, security=allowlist, ask=always, node=mac-1.",
-      );
-      expect(execText).toContain(
-        "Options: host=sandbox|gateway|node, security=deny|allowlist|full, ask=off|on-miss|always, node=<id>.",
-      );
-      expect(runEmbeddedPiAgent).not.toHaveBeenCalled();
-    });
+it.each([
+  ["restricted", false, "enabled"],
+  ["work", true, "allowFrom.whatsapp"],
+] as const)("enforces %s agent elevated restrictions", async (agentId, elevatedEnabled, field) => {
+  const gate = `agents.entries.*.tools.elevated.${field}`;
+  const { text } = await runDirectiveStatus("/elevated on", {
+    sessionKey: `agent:${agentId}:main`,
+    agentId,
+    elevatedEnabled,
+    elevatedAllowed: false,
+    elevatedFailures: [{ gate, key: `agents.entries.${agentId}.tools.elevated.${field}` }],
   });
-  it("persists elevated toggles across /status and /elevated", async () => {
-    await withTempHome(async (home) => {
-      const storePath = sessionStorePath(home);
+  expect(text).toContain(gate);
+});
 
-      const offStatusText = replyText(await runElevatedCommand(home, "/elevated off\n/status"));
-      expect(offStatusText).toContain("Session: agent:main:main");
-      assertElevatedOffStatusReply(offStatusText);
-
-      const offLevelText = replyText(await runElevatedCommand(home, "/elevated"));
-      expect(offLevelText).toContain("Current elevated level: off");
-      expect(loadSessionStore(storePath)["agent:main:main"]?.elevatedLevel).toBe("off");
-
-      await runElevatedCommand(home, "/elevated on");
-      const onStatusText = replyText(await runElevatedCommand(home, "/status"));
-      const optionsLine = onStatusText?.split("\n").find((line) => line.trim().startsWith("⚙️"));
-      expect(optionsLine).toBeTruthy();
-      expect(optionsLine).toContain("elevated");
-
-      const store = loadSessionStore(storePath);
-      expect(store["agent:main:main"]?.elevatedLevel).toBe("on");
-      expect(runEmbeddedPiAgent).not.toHaveBeenCalled();
-    });
+it.each<[string, string[]]>([
+  ["/elevated maybe", ["Unrecognized elevated level"]],
+  [
+    "/elevated off\n/verbose on",
+    [
+      "Elevated mode disabled.",
+      "Runtime is direct; sandboxing does not apply.",
+      "Verbose logging enabled.",
+    ],
+  ],
+])("handles elevated response for %s", async (body, snippets) => {
+  const { text } = await runDirectiveStatus(body, {
+    elevatedEnabled: true,
+    elevatedAllowed: true,
   });
-  it("enforces per-agent elevated restrictions and status visibility", async () => {
-    await withTempHome(async (home) => {
-      const deniedRes = await getReplyFromConfig(
-        {
-          Body: "/elevated on",
-          From: "+1222",
-          To: "+1222",
-          Provider: "whatsapp",
-          SenderE164: "+1222",
-          SessionKey: "agent:restricted:main",
-          CommandAuthorized: true,
-        },
-        {},
-        makeRestrictedElevatedDisabledConfig(home) as unknown as OpenClawConfig,
-      );
-      const deniedText = replyText(deniedRes);
-      expect(deniedText).toContain("agents.list[].tools.elevated.enabled");
+  snippets.forEach((snippet) => expect(text).toContain(snippet));
+});
 
-      const statusRes = await getReplyFromConfig(
-        {
-          Body: "/status",
-          From: "+1222",
-          To: "+1222",
-          Provider: "whatsapp",
-          SenderE164: "+1222",
-          SessionKey: "agent:restricted:main",
-          CommandAuthorized: true,
-        },
-        {},
-        makeRestrictedElevatedDisabledConfig(home) as unknown as OpenClawConfig,
-      );
-      const statusText = replyText(statusRes);
-      expect(statusText).not.toContain("elevated");
-      expect(runEmbeddedPiAgent).not.toHaveBeenCalled();
-    });
+it("persists queue overrides and reset behavior", async () => {
+  const collect = await runDirectiveStatus("/queue collect debounce:2s cap:5 drop:old");
+  expect(collect.sessionEntry).toMatchObject({
+    queueMode: "collect",
+    queueDebounceMs: 2000,
+    queueCap: 5,
+    queueDrop: "old",
   });
-  it("applies per-agent allowlist requirements before allowing elevated", async () => {
-    await withTempHome(async (home) => {
-      const deniedRes = await getReplyFromConfig(
-        {
-          ...makeCommandMessage("/elevated on", "+1222"),
-          SessionKey: "agent:work:main",
-        },
-        {},
-        makeWorkElevatedAllowlistConfig(home),
-      );
-
-      const deniedText = replyText(deniedRes);
-      expect(deniedText).toContain("agents.list[].tools.elevated.allowFrom.whatsapp");
-
-      const allowedRes = await getReplyFromConfig(
-        {
-          ...makeCommandMessage("/elevated on", "+1333"),
-          SessionKey: "agent:work:main",
-        },
-        {},
-        makeWorkElevatedAllowlistConfig(home),
-      );
-
-      const allowedText = replyText(allowedRes);
-      expect(allowedText).toContain("Elevated mode set to ask");
-      expect(runEmbeddedPiAgent).not.toHaveBeenCalled();
-    });
+  const reset = await runDirectiveStatus("/queue reset", {
+    sessionEntry: { ...collect.sessionEntry, sessionId: "queue" },
   });
-  it("handles runtime warning, invalid level, and multi-directive elevated inputs", async () => {
-    await withTempHome(async (home) => {
-      for (const scenario of [
-        {
-          body: "/elevated off",
-          config: makeAllowlistedElevatedConfig(home, { sandbox: { mode: "off" } }),
-          expectedSnippets: [
-            "Elevated mode disabled.",
-            "Runtime is direct; sandboxing does not apply.",
-          ],
-        },
-        {
-          body: "/elevated maybe",
-          config: makeAllowlistedElevatedConfig(home),
-          expectedSnippets: ["Unrecognized elevated level"],
-        },
-        {
-          body: "/elevated off\n/verbose on",
-          config: makeAllowlistedElevatedConfig(home),
-          expectedSnippets: ["Elevated mode disabled.", "Verbose logging enabled."],
-        },
-      ]) {
-        const res = await getReplyFromConfig(
-          makeCommandMessage(scenario.body),
-          {},
-          scenario.config,
-        );
-        const text = replyText(res);
-        for (const snippet of scenario.expectedSnippets) {
-          expect(text).toContain(snippet);
+  expect(reset.sessionEntry.queueMode).toBeUndefined();
+  expect(reset.sessionEntry.queueDebounceMs).toBeUndefined();
+  expect(reset.sessionEntry.queueCap).toBeUndefined();
+  expect(reset.sessionEntry.queueDrop).toBeUndefined();
+});
+
+it.each([
+  ["off", "Trace disabled.", false],
+  ["raw", "Trace set to raw.", true],
+] as const)("persists trace %s with the appropriate warning", async (level, message, warning) => {
+  const result = await runDirectiveStatus(
+    `/trace ${level}`,
+    level === "off"
+      ? {
+          sessionEntry: { sessionId: "trace", updatedAt: Date.now(), traceLevel: "on" },
         }
-      }
-      expect(runEmbeddedPiAgent).not.toHaveBeenCalled();
-    });
+      : {},
+  );
+  expect(result).toMatchObject({
+    text: expect.stringContaining(message),
+    sessionEntry: { traceLevel: level },
   });
-  it("persists queue overrides and reset behavior", async () => {
-    await withTempHome(async (home) => {
-      const storePath = sessionStorePath(home);
+  expect(result.text?.includes("may contain sensitive information")).toBe(warning);
+});
 
-      const interruptText = await runQueueDirective(home, "/queue interrupt");
-      expect(interruptText).toMatch(/^⚙️ Queue mode set to interrupt\./);
-      let store = loadSessionStore(storePath);
-      let entry = Object.values(store)[0];
-      expect(entry?.queueMode).toBe("interrupt");
-
-      const collectText = await runQueueDirective(
-        home,
-        "/queue collect debounce:2s cap:5 drop:old",
-      );
-
-      expect(collectText).toMatch(/^⚙️ Queue mode set to collect\./);
-      expect(collectText).toMatch(/Queue debounce set to 2000ms/);
-      expect(collectText).toMatch(/Queue cap set to 5/);
-      expect(collectText).toMatch(/Queue drop set to old/);
-      store = loadSessionStore(storePath);
-      entry = Object.values(store)[0];
-      expect(entry?.queueMode).toBe("collect");
-      expect(entry?.queueDebounceMs).toBe(2000);
-      expect(entry?.queueCap).toBe(5);
-      expect(entry?.queueDrop).toBe("old");
-
-      const resetText = await runQueueDirective(home, "/queue reset");
-      expect(resetText).toMatch(/^⚙️ Queue mode reset to default\./);
-      store = loadSessionStore(storePath);
-      entry = Object.values(store)[0];
-      expect(entry?.queueMode).toBeUndefined();
-      expect(entry?.queueDebounceMs).toBeUndefined();
-      expect(entry?.queueCap).toBeUndefined();
-      expect(entry?.queueDrop).toBeUndefined();
-      expect(runEmbeddedPiAgent).not.toHaveBeenCalled();
-    });
+it("blocks /trace for non-owners without delegated gateway scope", async () => {
+  const denied = await runDirectiveStatus("/trace raw", {
+    senderIsOwner: false,
+    gatewayClientScopes: ["operator.write"],
   });
-  it("strips inline elevated directives from the user text (does not persist session override)", async () => {
-    await withTempHome(async (home) => {
-      vi.mocked(runEmbeddedPiAgent).mockResolvedValue({
-        payloads: [{ text: "ok" }],
-        meta: {
-          durationMs: 1,
-          agentMeta: { sessionId: "s", provider: "p", model: "m" },
-        },
-      });
-      const storePath = sessionStorePath(home);
+  expect(denied.text).toContain("/trace is restricted to owners and gateway clients");
+  expect(denied.sessionEntry.traceLevel).toBeUndefined();
+});
 
-      await getReplyFromConfig(
-        {
-          Body: "hello there /elevated off",
-          From: "+1222",
-          To: "+1222",
-          Provider: "whatsapp",
-          SenderE164: "+1222",
-        },
-        {},
-        makeElevatedDirectiveConfig(home),
-      );
-
-      const store = loadSessionStore(storePath);
-      expect(store["agent:main:main"]?.elevatedLevel).toBeUndefined();
-
-      const calls = vi.mocked(runEmbeddedPiAgent).mock.calls;
-      expect(calls.length).toBeGreaterThan(0);
-      const call = calls[0]?.[0];
-      expect(call?.prompt).toContain("hello there");
-      expect(call?.prompt).not.toContain("/elevated");
-    });
+it("allows /trace for delegated gateway clients with operator.admin", async () => {
+  const allowed = await runDirectiveStatus("/trace on", {
+    senderIsOwner: false,
+    gatewayClientScopes: ["operator.admin"],
   });
+  expect(allowed).toMatchObject({
+    text: expect.stringContaining("Trace enabled."),
+    sessionEntry: { traceLevel: "on" },
+  });
+  expect(allowed.text).toContain("may contain sensitive information");
+  const current = await runDirectiveStatus("/trace", { sessionEntry: allowed.sessionEntry });
+  expect(current.text).toContain("Current trace level: on");
+});
+
+it.each(["on", "stream", "off"] as const)(
+  "keeps /reasoning %s out of the next turn's model context",
+  async (level) => {
+    const sessionKey = "agent:main:whatsapp:+1222";
+    const start = level === "off" ? "on" : "off";
+    const sessionEntry = { sessionId: "reasoning", updatedAt: Date.now(), reasoningLevel: start };
+    const { sessionEntry: changed } = await runDirectiveStatus(`/reasoning ${level}`, {
+      sessionKey,
+      sessionEntry,
+      currentReasoningLevel: start,
+    });
+    expect(changed.reasoningLevel).toBe(level);
+    // The System: block the next turn's prompt carries, from the real event queue.
+    const nextTurnContext = await drainFormattedSystemEvents({
+      cfg: config,
+      agentId: "main",
+      sessionKey,
+      isMainSession: true,
+      isNewSession: false,
+    });
+    expect(nextTurnContext ?? "").not.toMatch(/reasoning|<think>/i);
+  },
+);
+
+it("still tells the model when /elevated changes", async () => {
+  const sessionKey = "agent:main:whatsapp:+1222";
+  await runDirectiveStatus("/elevated on", {
+    sessionKey,
+    elevatedEnabled: true,
+    elevatedAllowed: true,
+  });
+  const nextTurnContext = await drainFormattedSystemEvents({
+    cfg: config,
+    agentId: "main",
+    sessionKey,
+    isMainSession: true,
+    isNewSession: false,
+  });
+  expect(nextTurnContext).toContain("Elevated ASK - exec runs on host");
 });

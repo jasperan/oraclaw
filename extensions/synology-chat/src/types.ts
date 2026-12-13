@@ -1,50 +1,32 @@
-/**
- * Type definitions for the Synology Chat channel plugin.
- */
+type SynologyChatConfigFields = {
+  enabled?: boolean;
+  token?: string;
+  incomingUrl?: string;
+  webhookUrl?: string;
+  nasHost?: string;
+  webhookPath?: string;
+  dangerouslyAllowNameMatching?: boolean;
+  dangerouslyAllowInheritedWebhookPath?: boolean;
+  dmPolicy?: "open" | "allowlist" | "disabled";
+  allowedUserIds?: string | string[];
+  rateLimitPerMinute?: number;
+  botName?: string;
+  allowInsecureSsl?: boolean;
+};
 
 /** Raw channel config from openclaw.json channels.synology-chat */
-export interface SynologyChatChannelConfig {
-  enabled?: boolean;
-  token?: string;
-  incomingUrl?: string;
-  nasHost?: string;
-  webhookPath?: string;
-  dmPolicy?: "open" | "allowlist" | "disabled";
-  allowedUserIds?: string | string[];
-  rateLimitPerMinute?: number;
-  botName?: string;
-  allowInsecureSsl?: boolean;
-  accounts?: Record<string, SynologyChatAccountRaw>;
+export interface SynologyChatChannelConfig extends SynologyChatConfigFields {
+  /** Raw per-account config (overrides base config). */
+  accounts?: Record<string, SynologyChatConfigFields>;
 }
 
-/** Raw per-account config (overrides base config) */
-export interface SynologyChatAccountRaw {
-  enabled?: boolean;
-  token?: string;
-  incomingUrl?: string;
-  nasHost?: string;
-  webhookPath?: string;
-  dmPolicy?: "open" | "allowlist" | "disabled";
-  allowedUserIds?: string | string[];
-  rateLimitPerMinute?: number;
-  botName?: string;
-  allowInsecureSsl?: boolean;
-}
-
-/** Fully resolved account config with defaults applied */
-export interface ResolvedSynologyChatAccount {
+export type ResolvedSynologyChatAccount = Required<
+  Omit<SynologyChatConfigFields, "allowedUserIds">
+> & {
   accountId: string;
-  enabled: boolean;
-  token: string;
-  incomingUrl: string;
-  nasHost: string;
-  webhookPath: string;
-  dmPolicy: "open" | "allowlist" | "disabled";
+  webhookPathSource: "default" | "inherited-base" | "explicit";
   allowedUserIds: string[];
-  rateLimitPerMinute: number;
-  botName: string;
-  allowInsecureSsl: boolean;
-}
+};
 
 /** Payload received from Synology Chat outgoing webhook (form-urlencoded) */
 export interface SynologyWebhookPayload {

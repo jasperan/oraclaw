@@ -1,11 +1,11 @@
-import type { ChannelId } from "../channels/plugins/types.js";
+import type { GatewayScheduler } from "../infra/gateway-scheduler.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { settlesWithin } from "../shared/settle-within.js";
 import {
   DEFAULT_CHANNEL_CONNECT_GRACE_MS,
   DEFAULT_CHANNEL_STALE_EVENT_THRESHOLD_MS,
   evaluateChannelHealth,
   resolveChannelRestartReason,
-  type ChannelHealthPolicy,
 } from "./channel-health-policy.js";
 import type { ChannelManager } from "./server-channels.js";
 
@@ -14,187 +14,198 @@ const log = createSubsystemLogger("gateway/health-monitor");
 const DEFAULT_CHECK_INTERVAL_MS = 5 * 60_000;
 const DEFAULT_MONITOR_STARTUP_GRACE_MS = 60_000;
 const DEFAULT_COOLDOWN_CYCLES = 2;
-const DEFAULT_MAX_RESTARTS_PER_HOUR = 10;
-const ONE_HOUR_MS = 60 * 60_000;
-
-/**
- * How long a connected channel can go without receiving any event before
- * the health monitor treats it as a "stale socket" and triggers a restart.
- * This catches the half-dead WebSocket scenario where the connection appears
- * alive (health checks pass) but Slack silently stops delivering events.
- */
-export type ChannelHealthTimingPolicy = {
-  monitorStartupGraceMs: number;
-  channelConnectGraceMs: number;
-  staleEventThresholdMs: number;
-};
-
-export type ChannelHealthMonitorDeps = {
-  channelManager: ChannelManager;
-  checkIntervalMs?: number;
-  /** @deprecated use timing.monitorStartupGraceMs */
-  startupGraceMs?: number;
-  /** @deprecated use timing.channelConnectGraceMs */
-  channelStartupGraceMs?: number;
-  /** @deprecated use timing.staleEventThresholdMs */
-  staleEventThresholdMs?: number;
-  timing?: Partial<ChannelHealthTimingPolicy>;
-  cooldownCycles?: number;
-  maxRestartsPerHour?: number;
-  abortSignal?: AbortSignal;
-};
+const CHANNEL_HEALTH_MONITOR_HANDOFF_TIMEOUT_MS = 5_000;
 
 export type ChannelHealthMonitor = {
   stop: () => void;
+  shutdown: () => void;
+  waitForIdle: () => Promise<void>;
 };
 
-type RestartRecord = {
-  lastRestartAt: number;
-  restartsThisHour: { at: number }[];
-};
-
-function resolveTimingPolicy(
-  deps: Pick<
-    ChannelHealthMonitorDeps,
-    "startupGraceMs" | "channelStartupGraceMs" | "staleEventThresholdMs" | "timing"
-  >,
-): ChannelHealthTimingPolicy {
-  return {
-    monitorStartupGraceMs:
-      deps.timing?.monitorStartupGraceMs ?? deps.startupGraceMs ?? DEFAULT_MONITOR_STARTUP_GRACE_MS,
-    channelConnectGraceMs:
-      deps.timing?.channelConnectGraceMs ??
-      deps.channelStartupGraceMs ??
-      DEFAULT_CHANNEL_CONNECT_GRACE_MS,
-    staleEventThresholdMs:
-      deps.timing?.staleEventThresholdMs ??
-      deps.staleEventThresholdMs ??
-      DEFAULT_CHANNEL_STALE_EVENT_THRESHOLD_MS,
-  };
-}
-
-export function startChannelHealthMonitor(deps: ChannelHealthMonitorDeps): ChannelHealthMonitor {
-  const {
-    channelManager,
-    checkIntervalMs = DEFAULT_CHECK_INTERVAL_MS,
-    cooldownCycles = DEFAULT_COOLDOWN_CYCLES,
-    maxRestartsPerHour = DEFAULT_MAX_RESTARTS_PER_HOUR,
-    abortSignal,
-  } = deps;
-  const timing = resolveTimingPolicy(deps);
-
-  const cooldownMs = cooldownCycles * checkIntervalMs;
-  const restartRecords = new Map<string, RestartRecord>();
-  const startedAt = Date.now();
+export function startChannelHealthMonitor(params: {
+  channelManager: Pick<
+    ChannelManager,
+    | "getRuntimeSnapshot"
+    | "getAutostartSuppression"
+    | "recoverAutostartSuppression"
+    | "isAccountListed"
+    | "isHealthMonitorEnabled"
+    | "isManuallyStopped"
+    | "isAmbientAutostartSuppressed"
+    | "isAutoRestartScheduled"
+    | "captureAccountRestart"
+    | "resetRestartAttempts"
+    | "startChannel"
+  >;
+  scheduler: GatewayScheduler;
+}): ChannelHealthMonitor {
+  const { channelManager } = params;
+  const scheduler = params.scheduler.scope();
+  const cooldownMs = DEFAULT_COOLDOWN_CYCLES * DEFAULT_CHECK_INTERVAL_MS;
+  const lastRestartTimes = new Map<string, number>();
+  const startedAt = scheduler.now();
   let stopped = false;
-  let checkInFlight = false;
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let abandonInFlightRestart = false;
+  let activeCheck: Promise<void> | null = null;
+  const suppressedAccounts = new Set<string>();
 
-  const rKey = (channelId: string, accountId: string) => `${channelId}:${accountId}`;
-
-  function pruneOldRestarts(record: RestartRecord, now: number) {
-    record.restartsThisHour = record.restartsThisHour.filter((r) => now - r.at < ONE_HOUR_MS);
-  }
-
-  async function runCheck() {
-    if (stopped || checkInFlight) {
-      return;
-    }
-    checkInFlight = true;
-
+  async function runCheckWork() {
     try {
-      const now = Date.now();
-      if (now - startedAt < timing.monitorStartupGraceMs) {
+      if (scheduler.now() - startedAt < DEFAULT_MONITOR_STARTUP_GRACE_MS) {
         return;
       }
 
+      if (channelManager.getAutostartSuppression() !== null) {
+        await channelManager.recoverAutostartSuppression(scheduler.signal);
+      }
       const snapshot = channelManager.getRuntimeSnapshot();
-
       for (const [channelId, accounts] of Object.entries(snapshot.channelAccounts)) {
         if (!accounts) {
           continue;
         }
-        for (const [accountId, status] of Object.entries(accounts)) {
-          if (!status) {
+        for (const accountId of Object.keys(accounts)) {
+          // A replacement monitor owns future accounts. The retired monitor may
+          // only finish the restart it had already begun.
+          if (stopped) {
+            return;
+          }
+          // Earlier account teardown can yield long enough for a later account
+          // to recover. The first snapshot enumerates only; admission uses live facts.
+          const current = channelManager.getRuntimeSnapshot({ channelId });
+          const status = current.channelAccounts[channelId]?.[accountId];
+          const now = scheduler.now();
+          if (!status || current.reloadingChannels?.has(channelId)) {
             continue;
           }
-          if (channelManager.isManuallyStopped(channelId as ChannelId, accountId)) {
+          // Status also exposes unlisted lifetimes; automatic recovery keeps its configured scope.
+          if (!channelManager.isAccountListed(channelId, accountId)) {
             continue;
           }
-          const healthPolicy: ChannelHealthPolicy = {
+          if (!channelManager.isHealthMonitorEnabled(channelId, accountId)) {
+            continue;
+          }
+          if (channelManager.isManuallyStopped(channelId, accountId)) {
+            continue;
+          }
+          const key = `${channelId}:${accountId}`;
+          if (
+            channelManager.getAutostartSuppression() !== null ||
+            channelManager.isAmbientAutostartSuppressed(channelId)
+          ) {
+            if (status.running !== true && !suppressedAccounts.has(key)) {
+              log.info(
+                `[${channelId}:${accountId}] health-monitor: channel autostart suppressed; treating as expected stopped`,
+              );
+              suppressedAccounts.add(key);
+            }
+            continue;
+          }
+          suppressedAccounts.delete(key);
+          const health = evaluateChannelHealth(status, {
             channelId,
             now,
-            staleEventThresholdMs: timing.staleEventThresholdMs,
-            channelConnectGraceMs: timing.channelConnectGraceMs,
-          };
-          const health = evaluateChannelHealth(status, healthPolicy);
+            staleEventThresholdMs: DEFAULT_CHANNEL_STALE_EVENT_THRESHOLD_MS,
+            channelConnectGraceMs: DEFAULT_CHANNEL_CONNECT_GRACE_MS,
+          });
           if (health.healthy) {
             continue;
           }
-
-          const key = rKey(channelId, accountId);
-          const record = restartRecords.get(key) ?? {
-            lastRestartAt: 0,
-            restartsThisHour: [],
-          };
-
-          if (now - record.lastRestartAt <= cooldownMs) {
+          if (health.reason === "terminal-disconnect" || health.reason === "blocked") {
+            log.info(
+              `[${channelId}:${accountId}] health-monitor: skipping restart, ${health.reason}`,
+            );
+            continue;
+          }
+          // The channel supervisor owns the account while its own backoff restart
+          // is in flight. Restarting here cannot start anything (the supervisor
+          // still holds the account task) and only resets the attempt ladder, so
+          // a crash-looping channel would never reach its give-up terminal state.
+          if (channelManager.isAutoRestartScheduled(channelId, accountId)) {
             continue;
           }
 
-          pruneOldRestarts(record, now);
-          if (record.restartsThisHour.length >= maxRestartsPerHour) {
-            log.warn?.(
-              `[${channelId}:${accountId}] health-monitor: hit ${maxRestartsPerHour} restarts/hour limit, skipping`,
-            );
+          if (now - (lastRestartTimes.get(key) ?? 0) <= cooldownMs) {
             continue;
           }
 
           const reason = resolveChannelRestartReason(status, health);
 
-          log.info?.(`[${channelId}:${accountId}] health-monitor: restarting (reason: ${reason})`);
+          log.info(`[${channelId}:${accountId}] health-monitor: restarting (reason: ${reason})`);
+
+          lastRestartTimes.set(key, now);
 
           try {
             if (status.running) {
-              await channelManager.stopChannel(channelId as ChannelId, accountId);
+              const restart = channelManager.captureAccountRestart(
+                channelId,
+                accountId,
+                "health-monitor",
+                { resetRestartAttempts: true },
+              );
+              await restart?.(() => !abandonInFlightRestart);
+              continue;
             }
-            channelManager.resetRestartAttempts(channelId as ChannelId, accountId);
-            await channelManager.startChannel(channelId as ChannelId, accountId);
-            record.lastRestartAt = now;
-            record.restartsThisHour.push({ at: now });
-            restartRecords.set(key, record);
+            // Shutdown owns channel teardown, so a stop that completes after the
+            // shutdown handoff must not resurrect the channel.
+            if (abandonInFlightRestart) {
+              return;
+            }
+            if (!channelManager.isAccountListed(channelId, accountId)) {
+              continue;
+            }
+            channelManager.resetRestartAttempts(channelId, accountId);
+            await channelManager.startChannel(channelId, accountId, { reason: "health-monitor" });
           } catch (err) {
-            log.error?.(
-              `[${channelId}:${accountId}] health-monitor: restart failed: ${String(err)}`,
-            );
+            log.error(`[${channelId}:${accountId}] health-monitor: restart failed: ${String(err)}`);
           }
         }
       }
-    } finally {
-      checkInFlight = false;
+    } catch (err) {
+      if (!scheduler.signal.aborted) {
+        log.error(`health-monitor: check failed: ${String(err)}`);
+      }
     }
   }
 
-  function stop() {
+  function runCheck(): Promise<void> {
+    activeCheck = runCheckWork().finally(() => {
+      activeCheck = null;
+    });
+    return activeCheck;
+  }
+
+  function retire(abandonRestart: boolean) {
     stopped = true;
-    if (timer) {
-      clearInterval(timer);
-      timer = null;
-    }
+    abandonInFlightRestart ||= abandonRestart;
+    scheduler.beginClose();
   }
 
-  if (abortSignal?.aborted) {
-    stopped = true;
-  } else {
-    abortSignal?.addEventListener("abort", stop, { once: true });
-    timer = setInterval(() => void runCheck(), checkIntervalMs);
-    if (typeof timer === "object" && "unref" in timer) {
-      timer.unref();
+  const stop = () => retire(false);
+  const shutdown = () => retire(true);
+  const waitForIdle = async () => {
+    const check = activeCheck;
+    if (!check) {
+      return;
     }
-    log.info?.(
-      `started (interval: ${Math.round(checkIntervalMs / 1000)}s, startup-grace: ${Math.round(timing.monitorStartupGraceMs / 1000)}s, channel-connect-grace: ${Math.round(timing.channelConnectGraceMs / 1000)}s)`,
-    );
-  }
+    if (!(await settlesWithin(check, CHANNEL_HEALTH_MONITOR_HANDOFF_TIMEOUT_MS))) {
+      // A late provider stop must not block lifecycle ownership or restart after
+      // the replacement/shutdown handoff has already continued.
+      shutdown();
+      log.warn(
+        `health-monitor handoff exceeded ${CHANNEL_HEALTH_MONITOR_HANDOFF_TIMEOUT_MS}ms; abandoning delayed restart`,
+      );
+    }
+  };
 
-  return { stop };
+  scheduler.schedule({
+    id: "channel-health-monitor",
+    atMs: startedAt + DEFAULT_MONITOR_STARTUP_GRACE_MS,
+    everyMs: DEFAULT_CHECK_INTERVAL_MS,
+    run: runCheck,
+  });
+  log.info(
+    `started (interval: ${Math.round(DEFAULT_CHECK_INTERVAL_MS / 1000)}s, startup-grace: ${Math.round(DEFAULT_MONITOR_STARTUP_GRACE_MS / 1000)}s, channel-connect-grace: ${Math.round(DEFAULT_CHANNEL_CONNECT_GRACE_MS / 1000)}s)`,
+  );
+
+  return { stop, shutdown, waitForIdle };
 }

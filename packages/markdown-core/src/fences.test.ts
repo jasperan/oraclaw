@@ -1,0 +1,55 @@
+import { describe, expect, it } from "vitest";
+import { isSafeFenceBreak, parseFenceSpans, scanFenceSpans } from "./fences.js";
+
+describe("parseFenceSpans closing-fence rules", () => {
+  it("allows backticks in tilde-fence info strings", () => {
+    const text = "~~~literal`\ncode\n~~~\nParagraph";
+    const spans = parseFenceSpans(text);
+    expect(spans).toHaveLength(1);
+    expect(isSafeFenceBreak(spans, text.indexOf("code") + 1)).toBe(false);
+    expect(isSafeFenceBreak(spans, text.indexOf("Paragraph") + 1)).toBe(true);
+  });
+
+  it("treats a marker line with trailing text as code content, not a closing fence", () => {
+    const text = "```\ncode\n``` not a close\nmore code\n```\n";
+    const spans = parseFenceSpans(text);
+
+    expect(spans).toHaveLength(1);
+    expect(isSafeFenceBreak(spans, text.indexOf("more code") + 1)).toBe(false);
+  });
+
+  it("does not close on non-space/tab whitespace", () => {
+    for (const suffix of ["\u00a0", "\v", "\f"]) {
+      const text = `\`\`\`\ncode\n\`\`\`${suffix}\nmore code\n`;
+      const spans = parseFenceSpans(text);
+
+      expect(spans).toHaveLength(1);
+      expect(spans[0]?.end).toBe(text.length);
+      expect(isSafeFenceBreak(spans, text.indexOf("more code") + 1)).toBe(false);
+    }
+  });
+
+  it("closes fences with CRLF line endings", () => {
+    const text = "```\r\ncode\r\n```\r\nafter\r\n";
+    const spans = parseFenceSpans(text);
+
+    expect(spans).toHaveLength(1);
+    expect(isSafeFenceBreak(spans, text.indexOf("after") + 1)).toBe(true);
+  });
+
+  it("carries an open fence through empty input and a continued line without mutating state", () => {
+    const { state } = scanFenceSpans("  ~~~sh\nbody");
+    Object.freeze(state.open);
+    Object.freeze(state);
+    const continued = "~~~\nbody\n~~~~ ";
+    const span = { start: 0, openLine: "  ~~~sh", marker: "~~~", indent: "  " };
+
+    expect(scanFenceSpans("", state)).toEqual({ spans: [{ ...span, end: 0 }], state });
+    const closed = scanFenceSpans(continued, state);
+    expect(closed.spans).toEqual([{ ...span, end: continued.length }]);
+    expect(closed.state.atLineStart).toBe(false);
+    expect(closed.state.open).toBeUndefined();
+    expect(scanFenceSpans("more text", closed.state).state.open).toEqual(state.open);
+    expect(state).toMatchObject({ atLineStart: false, open: { openLine: "  ~~~sh" } });
+  });
+});

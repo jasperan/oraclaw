@@ -1,0 +1,496 @@
+/* The standalone page hands the shell's bounded content height down to the
+   rail + preview, so a tall window is used instead of stopping at the layout
+   minimum. Embedded presentation keeps its own full-height rules below. */
+main.content:where(.content--portals-page) {
+  display: flex;
+  flex-direction: column;
+}
+
+main.content:where(.content--portals-page) > openclaw-router-outlet,
+openclaw-portals-page:not([embedded]) {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+main.content:where(.content--portals-page) > openclaw-router-outlet {
+  margin-top: 0;
+}
+
+main.content:where(.content--portals-page) .content-header {
+  flex: 0 0 auto;
+}
+
+main.content:where(.content--portals-page) .portals-empty {
+  flex: 1 1 auto;
+}
+
+/* Match the header column; the shell already supplies the gutter on phones. */
+openclaw-portals-page:not([embedded]) > .portals-empty,
+openclaw-portals-page:not([embedded]) > .portals-layout {
+  width: 100%;
+  max-width: 1120px;
+  margin-inline: auto;
+  padding-inline: var(--settings-header-inline-padding, var(--space-4));
+}
+
+/* The preview's own 480px frame floor keeps the layout tall enough to scroll in
+   short windows; there is no viewport-offset cap. */
+.portals-layout {
+  display: grid;
+  grid-template-columns: minmax(210px, 260px) minmax(0, 1fr);
+  gap: var(--space-4);
+  flex: 1 1 auto;
+}
+
+/* Beside the Portals sidebar the open portal is one card filling the rest of the page: its
+   address and controls on top, then the frame inset with concentric corners. */
+/* Like the side-by-side layout, a short window scrolls rather than squeezing the frame below
+   its own floor. */
+.portals-opened {
+  --portals-opened-inset: 8px;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+}
+
+.portals-opened .portals-preview {
+  flex: 1 0 auto;
+  gap: var(--portals-opened-inset);
+  padding: var(--portals-opened-inset);
+  border-radius: var(--composer-radius);
+}
+
+.portals-opened .portals-preview__header {
+  padding: 0;
+  border-bottom: 0;
+}
+
+.portals-opened .portals-preview__url {
+  min-height: 30px;
+  padding-inline: 12px;
+  border-radius: var(--radius-full);
+  background: var(--surface-hover);
+}
+
+.portals-opened .portals-preview__error {
+  margin: 0;
+}
+
+.portals-opened .portals-preview__frame,
+.portals-opened .portals-preview__notice,
+.portals-opened .portals-preview__state {
+  border-radius: max(calc(var(--composer-radius) - var(--portals-opened-inset)), 0px);
+}
+
+.portals-opened .portals-preview__frame {
+  border: 1px solid var(--border);
+}
+
+.portals-rail {
+  min-width: 0;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--panel) 76%, transparent);
+}
+
+.portals-rail__item {
+  width: 100%;
+  display: grid;
+  gap: 4px;
+  padding: var(--list-row-padding);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: var(--cursor-action);
+}
+
+.portals-rail__item:hover,
+.portals-rail__item:focus-visible {
+  background: var(--surface-hover);
+}
+
+.portals-rail__item.active {
+  background: var(--surface-selected-hover);
+}
+
+.portals-preview__url span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.portals-rail__title,
+.portals-page--embedded[data-mobile] .portals-embedded__name {
+  min-width: 0;
+  overflow: hidden;
+  direction: rtl;
+  text-align: match-parent;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.portals-rail__title {
+  color: var(--text-strong);
+  font-size: var(--control-ui-text-md);
+  font-weight: var(--list-row-title-weight);
+}
+
+.portals-rail__port,
+.portals-rail__description {
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+  line-height: 1.35;
+}
+
+.portals-rail__port {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.portals-rail__permanent {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text);
+}
+
+.portals-rail__permanent svg {
+  width: 12px;
+  height: 12px;
+}
+
+.portals-rail__description {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.portals-preview {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+}
+
+.portals-preview__header {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.portals-preview__url {
+  min-width: 0;
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: var(--control-ui-text-xs);
+  text-decoration: none;
+}
+
+.portals-preview__url:hover,
+.portals-preview__url:focus-visible {
+  color: var(--text);
+}
+
+.portals-preview__url svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.portals-preview__close {
+  opacity: 0.42;
+  transition: opacity 120ms ease;
+}
+
+.portals-preview:hover .portals-preview__close,
+.portals-preview__close:focus-visible {
+  opacity: 1;
+}
+
+.portals-preview__error {
+  margin: 10px;
+}
+
+.portals-preview__title {
+  min-width: 0;
+  max-width: 45%;
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: var(--text-strong);
+  font-size: var(--control-ui-text-md);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.portals-preview__pin--pinned {
+  color: var(--accent);
+}
+
+/* Expanded: the shell's content area holds only the preview, edge to edge. The rail beside
+   the content area stays as the person left it; the page header and portal list step out
+   while the same preview element stays mounted. */
+main.content:where(.content--portal-expanded) {
+  padding: 0;
+}
+
+openclaw-portals-page:not([embedded]) > .portals-layout--expanded {
+  max-width: none;
+  padding-inline: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+
+.portals-layout--expanded .portals-preview {
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.portals-layout--expanded .portals-preview__frame,
+.portals-layout--expanded .portals-preview__notice {
+  min-height: 0;
+}
+
+/* The unpinned expanded bar holds only the title and its two controls. */
+.portals-layout--expanded .portals-preview__title {
+  max-width: none;
+  flex: 1 1 auto;
+}
+
+.portals-rail__item--closed .portals-rail__title {
+  color: var(--muted);
+}
+
+.portals-preview__state {
+  flex: 1;
+  min-height: 480px;
+}
+
+.portals-preview__notice,
+.portals-empty {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: var(--space-3);
+  color: var(--muted);
+  text-align: center;
+}
+
+.portals-preview__notice {
+  min-height: 480px;
+  padding: var(--space-6);
+}
+
+.portals-preview__notice-title,
+.portals-empty__title {
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 650;
+}
+
+.portals-preview__notice-title {
+  overflow-wrap: anywhere;
+}
+
+.portals-preview__notice p {
+  max-width: 560px;
+  margin: 0;
+  line-height: 1.5;
+}
+
+.portals-preview__notice-url {
+  max-width: min(680px, 100%);
+  overflow-wrap: anywhere;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: var(--control-ui-text-xs);
+  user-select: all;
+}
+
+.portals-preview__frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 480px;
+  border: 0;
+  background: white;
+}
+
+.portals-empty {
+  min-height: min(620px, calc(100vh - 190px));
+  padding: var(--space-6) var(--space-4);
+}
+
+.portals-empty__prompts {
+  display: grid;
+  gap: 5px;
+  font-size: var(--control-ui-text-sm);
+  line-height: 1.45;
+}
+
+.portals-empty__note {
+  margin-top: var(--space-2);
+  color: var(--warn);
+  font-size: var(--control-ui-text-sm);
+}
+
+openclaw-portals-page[embedded],
+.portals-embedded {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex: 1;
+  height: 100%;
+}
+
+.portals-embedded .portals-preview {
+  flex: 1;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.portals-embedded .portals-preview__frame,
+.portals-embedded .portals-preview__notice,
+.portals-embedded .portals-preview__state,
+openclaw-portals-page[embedded] .portals-empty {
+  flex: 1;
+  min-height: 0;
+}
+
+.portals-page--embedded .portals-embedded__mark {
+  display: flex;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.portals-page--embedded .portals-embedded__mark svg {
+  width: var(--session-rail-icon, var(--rail-header-action-glyph-size));
+  height: var(--session-rail-icon, var(--rail-header-action-glyph-size));
+}
+
+.portals-page--embedded .portals-embedded__identity.session-panel-rail__identity {
+  display: grid;
+  gap: 3px;
+}
+
+.portals-page--embedded .portals-embedded__name {
+  display: none;
+  color: var(--text);
+  font-size: var(--control-ui-text-sm);
+  font-weight: 500;
+}
+
+.portals-page--embedded .portals-embedded__origin {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: var(--control-ui-text-xs);
+}
+
+.portals-page--embedded:not([data-mobile]) .portals-embedded__origin {
+  font: inherit;
+}
+
+.portals-page--embedded .portals-embedded__origin > span {
+  display: block;
+  width: max-content;
+}
+
+.portals-page--embedded .portals-embedded__origin[data-overflow] {
+  mask-image: linear-gradient(to right, black calc(100% - 20px), transparent);
+}
+
+.portals-page--embedded .portals-embedded__action > span {
+  display: flex;
+}
+
+.portals-page--embedded[data-mobile] .portals-embedded__action svg {
+  width: 16px;
+  height: 16px;
+}
+
+.portals-page--embedded .portals-embedded__menu-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.portals-page--embedded .portals-embedded__recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.portals-page--embedded .portals-embedded__recovery .btn {
+  border-radius: 999px;
+}
+
+.portals-page--embedded .portals-embedded__recovery[data-external-primary] a {
+  order: -1;
+}
+
+.portals-page--embedded[data-mobile] .portals-embedded__header {
+  --session-rail-target: 32px;
+  min-height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.portals-page--embedded[data-mobile] .portals-embedded__mark {
+  display: none;
+}
+
+.portals-page--embedded[data-mobile] .portals-embedded__name {
+  display: block;
+  font-size: var(--control-ui-text-md);
+  line-height: max(20px, 1.3em);
+}
+
+.portals-page--embedded[data-mobile] .portals-embedded__name:dir(ltr) {
+  text-align: left;
+}
+
+.portals-page--embedded[data-mobile] .portals-preview__frame {
+  width: calc(100% - 24px);
+  margin: 0 12px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+@media (max-width: 768px) {
+  .portals-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .portals-rail {
+    max-height: 190px;
+  }
+
+  .portals-preview {
+    min-height: 560px;
+  }
+}

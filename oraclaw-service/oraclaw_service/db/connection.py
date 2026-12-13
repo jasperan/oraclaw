@@ -1,3 +1,4 @@
+import inspect
 import logging
 
 import oracledb
@@ -50,7 +51,10 @@ class OracleConnectionManager:
         else:
             logger.info("FreePDB connection: %s", self.settings.get_dsn())
 
-        self.pool = await oracledb.create_pool_async(**params)
+        pool = oracledb.create_pool_async(**params)
+        if inspect.isawaitable(pool):
+            pool = await pool
+        self.pool = pool
         return self.pool
 
     async def close_pool(self):

@@ -1,302 +1,462 @@
-import type { AgentMessage } from "@mariozechner/pi-agent-core";
-import { describe, expect, it } from "vitest";
+import type { Context } from "@openclaw/llm-core";
+import { DEFAULT_MISSING_TOOL_RESULT_TEXT } from "@openclaw/llm-core/types";
+import type { AgentMessage } from "openclaw/plugin-sdk/agent-core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as pairing from "../../packages/agent-core/src/harness/session/tool-result-pairing.js";
 import {
   sanitizeToolCallInputs,
+  makeMissingToolResult,
   sanitizeToolUseResultPairing,
   repairToolUseResultPairing,
   stripToolResultDetails,
 } from "./session-transcript-repair.js";
-import { castAgentMessage, castAgentMessages } from "./test-helpers/agent-message-fixtures.js";
+import { castAgentMessages } from "./test-helpers/agent-message-fixtures.js";
+import { makeProviderModelFixture } from "./test-helpers/provider-model-fixture.js";
+import { sparseAssistant, textToolResult } from "./test-helpers/sparse-transcript.test-support.js";
+import { transformTransportMessages } from "./transport-message-transform.js";
 
-const TOOL_CALL_BLOCK_TYPES = new Set(["toolCall", "toolUse", "functionCall"]);
+const toolCall = (id: string, name = "read", args: Record<string, unknown> = {}) => ({
+  type: "toolCall",
+  id,
+  name,
+  arguments: args,
+});
+const signedAssistant = (thinkingSignature: string, ...calls: unknown[]) =>
+  sparseAssistant([{ type: "thinking", thinking: "Recorded work", thinkingSignature }, ...calls]);
+const legacyRead = (id: string, path: string) => ({
+  type: "toolUse",
+  id,
+  name: "read",
+  input: { path },
+});
+const bareResult = (toolCallId: string, text: string) => ({
+  role: "toolResult",
+  toolCallId,
+  content: [{ type: "text", text }],
+});
+const partialCall = (id: string, partialJson: string, args: Record<string, unknown> = {}) => ({
+  ...toolCall(id, "Bash", args),
+  partialJson,
+});
+const signedRead = { allowedToolNames: ["read"], allowProviderOwnedThinkingReplay: true };
+const roles = (messages: AgentMessage[]) => messages.map(({ role }) => role);
+const user = (content: string) => ({ role: "user" as const, content });
+const textAssistant = (text: string) => sparseAssistant([{ type: "text", text }]);
+afterEach(() => vi.restoreAllMocks());
 
-function getAssistantToolCallBlocks(messages: AgentMessage[]) {
-  const assistant = messages[0] as Extract<AgentMessage, { role: "assistant" }> | undefined;
-  if (!assistant || !Array.isArray(assistant.content)) {
-    return [] as Array<{ type?: unknown; id?: unknown; name?: unknown }>;
+const TOOL_CALL_BLOCK_TYPES = new Set([
+  "toolCall",
+  "toolUse",
+  "functionCall",
+  "tool_call",
+  "tool_use",
+  "function_call",
+]);
+
+function getAssistantToolCallBlocks(
+  messages: AgentMessage[],
+): Array<{ type?: unknown; id?: unknown; name?: unknown }> {
+  const assistant = messages[0];
+  if (assistant?.role !== "assistant" || !Array.isArray(assistant.content)) {
+    return [];
   }
-  return assistant.content.filter((block) => {
-    const type = (block as { type?: unknown }).type;
-    return typeof type === "string" && TOOL_CALL_BLOCK_TYPES.has(type);
-  }) as Array<{ type?: unknown; id?: unknown; name?: unknown }>;
+  return assistant.content.filter(({ type }) => TOOL_CALL_BLOCK_TYPES.has(type));
 }
 
 describe("sanitizeToolUseResultPairing", () => {
-  const buildDuplicateToolResultInput = (opts?: {
-    middleMessage?: unknown;
-    secondText?: string;
-  }): AgentMessage[] =>
-    castAgentMessages([
-      {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "call_1", name: "read", arguments: {} }],
-      },
-      {
-        role: "toolResult",
-        toolCallId: "call_1",
-        toolName: "read",
-        content: [{ type: "text", text: "first" }],
-        isError: false,
-      },
-      ...(opts?.middleMessage ? [castAgentMessage(opts.middleMessage)] : []),
-      {
-        role: "toolResult",
-        toolCallId: "call_1",
-        toolName: "read",
-        content: [{ type: "text", text: opts?.secondText ?? "second" }],
-        isError: false,
-      },
-    ]);
-
-  it("moves tool results directly after tool calls and inserts missing results", () => {
-    const input = castAgentMessages([
-      {
-        role: "assistant",
-        content: [
-          { type: "toolCall", id: "call_1", name: "read", arguments: {} },
-          { type: "toolCall", id: "call_2", name: "exec", arguments: {} },
-        ],
-      },
-      { role: "user", content: "user message that should come after tool use" },
-      {
-        role: "toolResult",
-        toolCallId: "call_2",
-        toolName: "exec",
-        content: [{ type: "text", text: "ok" }],
-        isError: false,
-      },
-    ]);
-
-    const out = sanitizeToolUseResultPairing(input);
-    expect(out[0]?.role).toBe("assistant");
-    expect(out[1]?.role).toBe("toolResult");
-    expect((out[1] as { toolCallId?: string }).toolCallId).toBe("call_1");
-    expect(out[2]?.role).toBe("toolResult");
-    expect((out[2] as { toolCallId?: string }).toolCallId).toBe("call_2");
-    expect(out[3]?.role).toBe("user");
+  it("matches full transport repair for canonical, legacy, and displaced occurrences", () => {
+    const result = textToolResult("a", "read", "large output".repeat(1024));
+    const synthetic = makeMissingToolResult({ toolCallId: "a", toolName: "read", timestamp: 1 });
+    const histories = [
+      [sparseAssistant([toolCall("a"), toolCall("a")]), synthetic, result],
+      [sparseAssistant([toolCall("a"), toolCall("b")]), result, { ...result, toolCallId: "b" }],
+      [sparseAssistant([toolCall("a"), toolCall("b")]), { ...result, toolCallId: "b" }, result],
+      [sparseAssistant([toolCall("a")]), user("interleaved"), result],
+      [sparseAssistant([toolCall("a")]), synthetic, result],
+      [sparseAssistant([toolCall("a")]), synthetic, sparseAssistant([toolCall("b")]), result],
+      [sparseAssistant([toolCall("a")]), result, sparseAssistant([toolCall("a")]), result],
+      [sparseAssistant([toolCall("a")])],
+      [result],
+      ...["toolCall", "toolUse", "functionCall"].flatMap((type) =>
+        ["toolUse", "error", "aborted"].flatMap((stopReason) =>
+          [
+            result,
+            { ...result, toolCallId: "", call_id: " a " },
+            { ...result, toolCallId: " a ", toolUseId: "other" },
+            { ...result, toolName: " read " },
+            { ...result, toolName: "" },
+            { ...result, toolName: undefined },
+            { ...result, toolCallId: "" },
+          ].map((output) => [
+            { ...sparseAssistant([{ ...toolCall("a"), type }]), stopReason },
+            output,
+          ]),
+        ),
+      ),
+    ];
+    const model = makeProviderModelFixture({
+      api: "openai-responses",
+      provider: "openai",
+      id: "synthetic",
+      baseUrl: "https://example.test",
+    });
+    for (const raw of histories) {
+      const messages = castAgentMessages(raw) as Context["messages"];
+      for (const preserveUnframedToolResults of [false, true]) {
+        const transform = () =>
+          transformTransportMessages(messages, model, undefined, {
+            preserveUnframedToolResults,
+          });
+        const canonical = vi
+          .spyOn(pairing, "isToolUseResultPairingCanonical")
+          .mockReturnValue(false);
+        const classified = transform();
+        canonical.mockRestore();
+        expect(transform()).toStrictEqual(classified);
+      }
+    }
   });
 
-  it("repairs blank tool result names from matching tool calls", () => {
-    const input = castAgentMessages([
-      {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "call_1", name: "read", arguments: {} }],
-      },
-      {
-        role: "toolResult",
-        toolCallId: "call_1",
-        toolName: "   ",
-        content: [{ type: "text", text: "ok" }],
-        isError: false,
-      },
-    ]);
+  it("does not inspect lower-priority result aliases when the canonical id is present", () => {
+    const legacyId = vi.fn(() => "stale_call");
+    const result = textToolResult("call_1", "read", "ok", { isError: false });
+    Object.defineProperty(result, "toolUseId", { get: legacyId });
+    const input = castAgentMessages([sparseAssistant([toolCall("call_1")]), result]);
 
-    const out = sanitizeToolUseResultPairing(input);
-    const toolResult = out.find((message) => message.role === "toolResult") as {
-      toolName?: string;
-    };
-
-    expect(toolResult?.toolName).toBe("read");
+    expect(repairToolUseResultPairing(input).messages).toBe(input);
+    expect(legacyId).not.toHaveBeenCalled();
   });
 
-  it("drops duplicate tool results for the same id within a span", () => {
+  it("keeps matched parallel tool results and synthesizes only missing siblings", () => {
+    vi.spyOn(Date, "now").mockReturnValue(5_000);
     const input = castAgentMessages([
-      ...buildDuplicateToolResultInput(),
-      { role: "user", content: "ok" },
+      sparseAssistant([
+        { type: "text", text: "checking" },
+        toolCall("call_1"),
+        toolCall("call_2", "exec"),
+        toolCall("call_3", "write"),
+      ]),
+      user("user message that should come after tool use"),
+      textToolResult("call_2", "exec", "ok", { isError: false }),
     ]);
-
-    const out = sanitizeToolUseResultPairing(input);
-    expect(out.filter((m) => m.role === "toolResult")).toHaveLength(1);
-  });
-
-  it("drops duplicate tool results for the same id across the transcript", () => {
-    const input = buildDuplicateToolResultInput({
-      middleMessage: { role: "assistant", content: [{ type: "text", text: "ok" }] },
-      secondText: "second (duplicate)",
+    const expected = structuredClone(input);
+    const result = repairToolUseResultPairing(input, {
+      missingToolResultText: "aborted",
     });
 
-    const out = sanitizeToolUseResultPairing(input);
-    const results = out.filter((m) => m.role === "toolResult") as Array<{
-      toolCallId?: string;
-    }>;
-    expect(results).toHaveLength(1);
-    expect(results[0]?.toolCallId).toBe("call_1");
+    expect(result.added).toMatchObject([
+      { toolCallId: "call_1", timestamp: 5_000 },
+      { toolCallId: "call_3", timestamp: 5_000 },
+    ]);
+    expect(result.messages).toEqual([
+      expected[0],
+      result.added[0],
+      expected[2],
+      result.added[1],
+      expected[1],
+    ]);
+    expect(JSON.stringify(result.added)).not.toContain("missing tool result");
+  });
+
+  it("keeps sparse legacy replay stable while preserving recorded synthetic creation times", () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    const source = castAgentMessages([sparseAssistant([toolCall("legacy")])]);
+    const first = sanitizeToolUseResultPairing(source);
+    clock.mockReturnValue(2_000);
+    expect(sanitizeToolUseResultPairing(source)).toEqual(first);
+    expect(first[1]).toMatchObject({ toolCallId: "legacy", timestamp: 0 });
+
+    const recorded = makeMissingToolResult({ toolCallId: "legacy", toolName: "read" });
+    expect(recorded.timestamp).toBe(2_000);
+    clock.mockReturnValue(3_000);
+    expect(sanitizeToolUseResultPairing([...source, recorded])[1]).toBe(recorded);
+  });
+
+  it("keeps parallel tool results when code-mode display turns arrive first", () => {
+    // Display-only assistant turns must not cause synthetic results before real results arrive.
+    const input = castAgentMessages([
+      sparseAssistant([
+        toolCall("call_search", "lcm_expand_query"),
+        toolCall("call_status", "session_status"),
+      ]),
+      { ...textAssistant("Lcm Expand Query: missing tool result"), stopReason: "stop" },
+      textToolResult("call_status", "session_status", "ok", { isError: false }),
+      textToolResult("call_search", "lcm_expand_query", "expanded", { isError: false }),
+      user("next turn"),
+    ]);
+    const expected = structuredClone(input);
+    const result = repairToolUseResultPairing(input);
+
+    expect(result.added).toHaveLength(0);
+    expect(result.messages).toEqual([
+      expected[0],
+      expected[3],
+      expected[2],
+      expected[1],
+      expected[4],
+    ]);
+  });
+
+  it("moves late real results ahead of newer assistant tool calls instead of synthesizing", () => {
+    const input = castAgentMessages([
+      sparseAssistant([toolCall("call_read")]),
+      sparseAssistant([toolCall("call_exec", "exec")]),
+      textToolResult("call_read", "read", "real read output", { isError: false }),
+      textToolResult("call_exec", "exec", "real exec output", { isError: false }),
+    ]);
+    const expected = structuredClone(input);
+    const result = repairToolUseResultPairing(input);
+
+    expect(result.added).toHaveLength(0);
+    expect(result.messages).toEqual([expected[0], expected[2], expected[1], expected[3]]);
   });
 
   it("drops orphan tool results that do not match any tool call", () => {
     const input = castAgentMessages([
-      { role: "user", content: "hello" },
-      {
-        role: "toolResult",
-        toolCallId: "call_orphan",
-        toolName: "read",
-        content: [{ type: "text", text: "orphan" }],
-        isError: false,
-      },
-      {
-        role: "assistant",
-        content: [{ type: "text", text: "ok" }],
-      },
+      user("hello"),
+      textToolResult("call_orphan", "read", "orphan", { isError: false }),
+      textAssistant("ok"),
     ]);
 
     const out = sanitizeToolUseResultPairing(input);
-    expect(out.some((m) => m.role === "toolResult")).toBe(false);
-    expect(out.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(roles(out)).toEqual(["user", "assistant"]);
   });
 
-  it("skips tool call extraction for assistant messages with stopReason 'error'", () => {
-    // When an assistant message has stopReason: "error", its tool_use blocks may be
-    // incomplete/malformed. We should NOT create synthetic tool_results for them,
-    // as this causes API 400 errors: "unexpected tool_use_id found in tool_result blocks"
+  it("retains matching tool results that follow an aborted assistant message", () => {
     const input = castAgentMessages([
-      {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "call_error", name: "exec", arguments: {} }],
-        stopReason: "error",
-      },
-      { role: "user", content: "something went wrong" },
+      { ...sparseAssistant([toolCall("call_aborted", "exec")]), stopReason: "aborted" },
+      textToolResult("call_aborted", "exec", "partial result", { isError: false }),
+      user("retrying"),
     ]);
-
+    const expected = structuredClone(input);
     const result = repairToolUseResultPairing(input);
 
-    // Should NOT add synthetic tool results for errored messages
-    expect(result.added).toHaveLength(0);
-    // The assistant message should be passed through unchanged
-    expect(result.messages[0]?.role).toBe("assistant");
-    expect(result.messages[1]?.role).toBe("user");
-    expect(result.messages).toHaveLength(2);
-  });
-
-  it("skips tool call extraction for assistant messages with stopReason 'aborted'", () => {
-    // When a request is aborted mid-stream, the assistant message may have incomplete
-    // tool_use blocks (with partialJson). We should NOT create synthetic tool_results.
-    const input = castAgentMessages([
-      {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "call_aborted", name: "Bash", arguments: {} }],
-        stopReason: "aborted",
-      },
-      { role: "user", content: "retrying after abort" },
-    ]);
-
-    const result = repairToolUseResultPairing(input);
-
-    // Should NOT add synthetic tool results for aborted messages
-    expect(result.added).toHaveLength(0);
-    // Messages should be passed through without synthetic insertions
-    expect(result.messages).toHaveLength(2);
-    expect(result.messages[0]?.role).toBe("assistant");
-    expect(result.messages[1]?.role).toBe("user");
-  });
-
-  it("still repairs tool results for normal assistant messages with stopReason 'toolUse'", () => {
-    // Normal tool calls (stopReason: "toolUse" or "stop") should still be repaired
-    const input = castAgentMessages([
-      {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "call_normal", name: "read", arguments: {} }],
-        stopReason: "toolUse",
-      },
-      { role: "user", content: "user message" },
-    ]);
-
-    const result = repairToolUseResultPairing(input);
-
-    // Should add a synthetic tool result for the missing result
-    expect(result.added).toHaveLength(1);
-    expect(result.added[0]?.toolCallId).toBe("call_normal");
-  });
-
-  it("drops orphan tool results that follow an aborted assistant message", () => {
-    // When an assistant message is aborted, any tool results that follow should be
-    // dropped as orphans (since we skip extracting tool calls from aborted messages).
-    // This addresses the edge case where a partial tool result was persisted before abort.
-    const input = castAgentMessages([
-      {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "call_aborted", name: "exec", arguments: {} }],
-        stopReason: "aborted",
-      },
-      {
-        role: "toolResult",
-        toolCallId: "call_aborted",
-        toolName: "exec",
-        content: [{ type: "text", text: "partial result" }],
-        isError: false,
-      },
-      { role: "user", content: "retrying" },
-    ]);
-
-    const result = repairToolUseResultPairing(input);
-
-    // The orphan tool result should be dropped
-    expect(result.droppedOrphanCount).toBe(1);
-    expect(result.messages).toHaveLength(2);
-    expect(result.messages[0]?.role).toBe("assistant");
-    expect(result.messages[1]?.role).toBe("user");
-    // No synthetic results should be added
+    expect(result.messages).toEqual(expected);
     expect(result.added).toHaveLength(0);
   });
 });
 
-describe("sanitizeToolCallInputs", () => {
-  function sanitizeAssistantContent(
-    content: unknown[],
-    options?: Parameters<typeof sanitizeToolCallInputs>[1],
-  ) {
-    return sanitizeToolCallInputs(
-      castAgentMessages([
+describe("repairToolUseResultPairing repeated per-turn ids", () => {
+  const call = (id = "exec_0", stopReason = "toolUse") => ({
+    ...sparseAssistant([toolCall(id, "exec")]),
+    stopReason,
+  });
+  const result = (text: string, id = "exec_0", isError = false) =>
+    textToolResult(id, "exec", text, { isError });
+  const missing = DEFAULT_MISSING_TOOL_RESULT_TEXT;
+
+  it.each([
+    {
+      name: "preserves valid repeated ids across assistant turns without allocating",
+      input: [call(), result("first"), user("next"), call(), result("second")],
+    },
+    {
+      name: "preserves every repeated-id occurrence within one assistant turn",
+      input: [
         {
-          role: "assistant",
-          content,
+          ...call(),
+          content: [
+            toolCall("exec_0", "exec", { cmd: "first" }),
+            toolCall("exec_0", "exec", { cmd: "second" }),
+          ],
         },
-      ]),
-      options,
+        result("first"),
+        result("second"),
+      ],
+    },
+  ])("$name", ({ input: raw }) => {
+    const input = castAgentMessages(raw);
+    const repaired = repairToolUseResultPairing(input);
+    expect(repaired.messages).toBe(input);
+    expect(repaired.added).toEqual([]);
+    expect(repaired.messages.filter((message) => message.role === "toolResult")).toEqual([
+      result("first"),
+      result("second"),
+    ]);
+  });
+
+  it.each([
+    {
+      name: "synthesizes a later repeated-id occurrence without dropping the replacement",
+      input: [call(), result("first"), user("next"), call()],
+      expectedRoles: ["assistant", "toolResult", "user", "assistant", "toolResult"],
+      texts: ["first", missing],
+      idempotent: true,
+    },
+    {
+      name: "keeps a later turn's adjacent repeated-id result local",
+      input: [call(), call(), result("second")],
+      texts: [missing, "second"],
+    },
+    {
+      name: "does not guess between repeated ids when multiple delayed results are ambiguous",
+      input: [call(), call(), result("locally first"), result("ambiguous extra")],
+      texts: [missing, "locally first"],
+    },
+    {
+      name: "treats an unresolved failed occurrence as an ambiguity blocker",
+      input: [
+        call(),
+        call("exec_0", "error"),
+        call("write_0"),
+        result("ambiguous displaced output"),
+        result("write output", "write_0"),
+      ],
+      drop: true,
+      texts: [missing, "write output"],
+      forbidden: "ambiguous displaced output",
+    },
+    {
+      name: "drops a failed turn and its local repeated-id result without leaking it backward",
+      input: [
+        call(),
+        call("exec_0", "error"),
+        result("failed turn output", "exec_0", true),
+        user("retry"),
+      ],
+      drop: true,
+      expectedRoles: ["assistant", "toolResult", "user"],
+      texts: [missing],
+      forbidden: "failed turn output",
+    },
+  ])("$name", ({ input, drop, expectedRoles, texts, forbidden, idempotent }) => {
+    const repaired = repairToolUseResultPairing(
+      castAgentMessages(input),
+      drop ? { erroredAssistantResultPolicy: "drop" } : undefined,
     );
+    expect(repaired.added).toHaveLength(1);
+    expect(roles(repaired.messages)).toEqual(
+      expectedRoles ?? ["assistant", "toolResult", "assistant", "toolResult"],
+    );
+    expect(
+      repaired.messages
+        .filter((message) => message.role === "toolResult")
+        .map((message) => message.content.find((block) => block.type === "text")?.text),
+    ).toEqual(texts);
+    if (forbidden) {
+      expect(JSON.stringify(repaired.messages)).not.toContain(forbidden);
+    }
+    if (idempotent) {
+      expect(repairToolUseResultPairing(repaired.messages).messages).toBe(repaired.messages);
+    }
+  });
+});
+
+describe("repairToolUseResultPairing prefers real result over synthetic error", () => {
+  function makeSyntheticResult(toolCallId: string) {
+    return {
+      ...textToolResult(toolCallId, "read", DEFAULT_MISSING_TOOL_RESULT_TEXT, { isError: true }),
+      details: { openclawSyntheticMissingToolResult: true },
+    };
   }
+
+  it("keeps a legacy real result's outcome while dropping its synthetic predecessor and an orphan", () => {
+    const input = castAgentMessages([
+      sparseAssistant([toolCall("call_1")]),
+      makeSyntheticResult("call_1"),
+      textToolResult("call_orphan", "read", "orphan", { isError: false }),
+      textToolResult("", "read", "real output", { isError: false }),
+    ]);
+
+    const result = repairToolUseResultPairing(input);
+
+    expect(result.messages).toEqual([input[0], { ...input[3], toolCallId: "call_1" }]);
+  });
+
+  it("late real result after another assistant turn replaces prior synthetic", () => {
+    const input = castAgentMessages([
+      sparseAssistant([toolCall("call_1")]),
+      makeSyntheticResult("call_1"),
+      sparseAssistant([toolCall("call_2", "write")]),
+      textToolResult("call_1", "read", "real output", { isError: false }),
+      textToolResult("call_2", "write", "second output", { isError: false }),
+    ]);
+
+    const result = repairToolUseResultPairing(input);
+
+    const toolResults = result.messages.filter((m) => m.role === "toolResult");
+    expect(toolResults).toMatchObject([
+      { toolCallId: "call_1", content: [{ text: "real output" }] },
+      { toolCallId: "call_2", content: [{ text: "second output" }] },
+    ]);
+    expect(toolResults[0]?.isError).not.toBe(true);
+  });
+});
+
+describe("sanitizeToolCallInputs legacy block filtering", () => {
+  it("drops malformed snake_case tool call blocks", () => {
+    const input = castAgentMessages([
+      sparseAssistant([
+        { type: "text", text: "before" },
+        { type: "tool_use", id: "tool_1", name: "read" },
+        { type: "tool_call", tool_call_id: "tool_2", name: "write", arguments: {} },
+        { type: "function_call", call_id: "tool_3", name: "exec", arguments: "{}" },
+      ]),
+    ]);
+
+    const out = sanitizeToolCallInputs(input, { allowedToolNames: ["write", "exec"] });
+
+    expect(getAssistantToolCallBlocks(out).map(({ type, name }) => ({ type, name }))).toEqual([
+      { type: "tool_call", name: "write" },
+      { type: "function_call", name: "exec" },
+    ]);
+  });
+});
+
+describe("sanitizeToolCallInputs allowed-name filtering", () => {
+  it.each([false, true])("preserves completed removed tools (signed thinking: %s)", (signed) => {
+    const assistant = sparseAssistant([
+      ...(signed
+        ? [{ type: "thinking", thinking: "Recorded work", thinkingSignature: "sig_old" }]
+        : []),
+      toolCall("old_call", "removed_plugin", { action: "done" }),
+    ]);
+    const input = castAgentMessages([
+      assistant,
+      textToolResult("old_call", "removed_plugin", "completed-action-id", { isError: false }),
+    ]);
+    const options = { allowedToolNames: ["read"], allowProviderOwnedThinkingReplay: signed };
+    expect(sanitizeToolCallInputs(input, options)).toBe(input);
+    expect(sanitizeToolCallInputs(castAgentMessages([assistant]), options)).toEqual([]);
+    for (const result of [
+      textToolResult("other_call", "removed_plugin", "unrelated result", { isError: false }),
+      makeMissingToolResult({ toolCallId: "old_call", toolName: "removed_plugin" }),
+    ]) {
+      expect(sanitizeToolCallInputs(castAgentMessages([assistant, result]), options)).toEqual([
+        result,
+      ]);
+    }
+    const later = sparseAssistant([toolCall("old_call")]);
+    const laterResult = textToolResult("old_call", "read", "later result", { isError: false });
+    expect(
+      sanitizeToolCallInputs(castAgentMessages([assistant, later, laterResult]), options),
+    ).toEqual([later, laterResult]);
+  });
 
   function sanitizeAssistantToolCalls(
     content: unknown[],
     options?: Parameters<typeof sanitizeToolCallInputs>[1],
   ) {
-    return getAssistantToolCallBlocks(sanitizeAssistantContent(content, options));
+    return getAssistantToolCallBlocks(
+      sanitizeToolCallInputs(castAgentMessages([sparseAssistant(content)]), options),
+    );
   }
-
-  it("drops tool calls missing input or arguments", () => {
-    const input = castAgentMessages([
-      {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "call_1", name: "read" }],
-      },
-      { role: "user", content: "hello" },
-    ]);
-
-    const out = sanitizeToolCallInputs(input);
-    expect(out.map((m) => m.role)).toEqual(["user"]);
-  });
 
   it.each([
     {
       name: "drops tool calls with missing or blank name/id",
       content: [
-        { type: "toolCall", id: "call_ok", name: "read", arguments: {} },
-        { type: "toolCall", id: "call_empty_name", name: "", arguments: {} },
+        toolCall("call_ok"),
+        toolCall("call_empty_name", ""),
         { type: "toolUse", id: "call_blank_name", name: "   ", input: {} },
         { type: "functionCall", id: "", name: "exec", arguments: {} },
       ],
-      options: undefined,
-      expectedIds: ["call_ok"],
     },
     {
       name: "drops tool calls with malformed or overlong names",
       content: [
-        { type: "toolCall", id: "call_ok", name: "read", arguments: {} },
-        {
-          type: "toolCall",
-          id: "call_bad_chars",
-          name: 'toolu_01abc <|tool_call_argument_begin|> {"command"',
-          arguments: {},
-        },
+        toolCall("call_ok"),
+        toolCall("call_bad_chars", 'toolu_01abc <|tool_call_argument_begin|> {"command"'),
         {
           type: "toolUse",
           id: "call_too_long",
@@ -304,161 +464,149 @@ describe("sanitizeToolCallInputs", () => {
           input: {},
         },
       ],
-      options: undefined,
-      expectedIds: ["call_ok"],
     },
-    {
-      name: "drops unknown tool names when an allowlist is provided",
-      content: [
-        { type: "toolCall", id: "call_ok", name: "read", arguments: {} },
-        { type: "toolCall", id: "call_unknown", name: "write", arguments: {} },
-      ],
-      options: { allowedToolNames: ["read"] },
-      expectedIds: ["call_ok"],
-    },
-  ])("$name", ({ content, options, expectedIds }) => {
-    const toolCalls = sanitizeAssistantToolCalls(content, options);
+  ])("$name", ({ content }) => {
+    const toolCalls = sanitizeAssistantToolCalls(content);
     const ids = toolCalls
-      .map((toolCall) => (toolCall as { id?: unknown }).id)
+      .map((block) => block.id)
       .filter((id): id is string => typeof id === "string");
 
-    expect(ids).toEqual(expectedIds);
+    expect(ids).toEqual(["call_ok"]);
   });
 
-  it("keeps valid tool calls and preserves text blocks", () => {
+  it("keeps finalized OpenAI Responses calls and drops partialJson streaming artifacts", () => {
     const input = castAgentMessages([
       {
         role: "assistant",
+        stopReason: "toolUse",
         content: [
-          { type: "text", text: "before" },
-          { type: "toolUse", id: "call_ok", name: "read", input: { path: "a" } },
-          { type: "toolCall", id: "call_drop", name: "read" },
+          toolCall("call_ok", "read", { path: "/a" }),
+          // Finalized legacy Responses calls lose only their scratch buffer.
+          partialCall("call_partial|fc_123", '{"command": "ls"}', { command: "ls" }),
+          { ...toolCall("call_empty|fc_789", "session_status"), partialJson: "" },
+          // Interrupted Anthropic and Responses calls remain incomplete, even with parsed args.
+          partialCall("toolu_123", '{"command":'),
+          partialCall("call_truncated|fc_456", '{"command":"ls"', { command: "ls" }),
+          // Missing required input is also an interrupted artifact and should drop.
+          { ...legacyRead("call_partial2", ""), input: null, partialJson: '{"path":' },
         ],
       },
+      { role: "user", content: "retry" },
     ]);
-
-    const out = sanitizeToolCallInputs(input);
-    const assistant = out[0] as Extract<AgentMessage, { role: "assistant" }>;
-    const types = Array.isArray(assistant.content)
-      ? assistant.content.map((block) => (block as { type?: unknown }).type)
-      : [];
-    expect(types).toEqual(["text", "toolUse"]);
+    const toolCalls = getAssistantToolCallBlocks(sanitizeToolCallInputs(input));
+    const ids = toolCalls.map((block) => block.id);
+    expect(ids).toEqual(["call_ok", "call_partial|fc_123", "call_empty|fc_789"]);
+    expect(toolCalls[1]).not.toHaveProperty("partialJson");
+    expect(toolCalls[2]).not.toHaveProperty("partialJson");
   });
 
+  it("drops OpenAI Responses partialJson blocks on stop assistant turns", () => {
+    const input = castAgentMessages([
+      {
+        ...sparseAssistant([
+          partialCall("call_partial|fc_123", '{"command":"ls"}', { command: "ls" }),
+        ]),
+        stopReason: "stop",
+      },
+      { role: "user", content: "retry" },
+    ]);
+    expect(getAssistantToolCallBlocks(sanitizeToolCallInputs(input))).toHaveLength(0);
+  });
+
+  const mutable = () => sparseAssistant([toolCall("call_shared", "read", { path: "a" })]);
+  const mutableResult = () => bareResult("call_shared", "mutable result");
+  const signed = (signature: string) => signedAssistant(signature, legacyRead("call_shared", "b"));
   it.each([
     {
-      name: "trims leading whitespace from tool names",
-      content: [{ type: "toolCall", id: "call_1", name: " read", arguments: {} }],
-      options: undefined,
-      expectedNames: ["read"],
-    },
-    {
-      name: "trims trailing whitespace from tool names",
-      content: [{ type: "toolUse", id: "call_1", name: "exec ", input: { command: "ls" } }],
-      options: undefined,
-      expectedNames: ["exec"],
-    },
-    {
-      name: "trims both leading and trailing whitespace from tool names",
-      content: [
-        { type: "toolCall", id: "call_1", name: " read ", arguments: {} },
-        { type: "toolUse", id: "call_2", name: "  exec  ", input: {} },
+      name: "drops signed-thinking assistant turns with partialJson tool calls",
+      input: [
+        {
+          ...signedAssistant("sig_partial", {
+            ...toolCall("call_partial|fc_123", "exec"),
+            partialJson: '{"command":"ls"}',
+          }),
+          stopReason: "toolUse",
+        },
       ],
-      options: undefined,
-      expectedNames: ["read", "exec"],
+      allowedToolNames: ["exec"],
+      kept: [],
     },
     {
-      name: "trims tool names and matches against allowlist",
-      content: [
-        { type: "toolCall", id: "call_1", name: " read ", arguments: {} },
-        { type: "toolCall", id: "call_2", name: " write ", arguments: {} },
+      name: "drops signed-thinking assistant turns when sibling tool calls reuse an id",
+      input: [
+        signedAssistant(
+          "sig_duplicate",
+          toolCall("call_shared", "read", { path: "a" }),
+          legacyRead("call_shared", "b"),
+        ),
       ],
-      options: { allowedToolNames: ["read"] },
-      expectedNames: ["read"],
+      kept: [],
     },
-  ])("$name", ({ content, options, expectedNames }) => {
-    const toolCalls = sanitizeAssistantToolCalls(content, options);
+    {
+      name: "drops only later signed-thinking assistant turns that reuse an earlier signed tool id",
+      input: [
+        signedAssistant("sig_first", toolCall("call_shared", "read", { path: "a" })),
+        signed("sig_second"),
+      ],
+      kept: [0],
+    },
+    {
+      name: "preserves signed-thinking turns that reuse a mutable earlier tool id",
+      input: [
+        mutable(),
+        mutableResult(),
+        signed("sig_later"),
+        { ...bareResult("stale_call", "signed result"), toolUseId: "call_shared" },
+      ],
+      unchanged: true,
+      kept: [0, 1, 2, 3],
+    },
+    {
+      name: "drops signed-thinking reused ids when their real result is displaced",
+      input: [
+        mutable(),
+        mutableResult(),
+        signed("sig_later"),
+        { role: "user", content: [{ type: "text", text: "interstitial" }] },
+        bareResult("call_shared", "signed result"),
+      ],
+      kept: [0, 1, 3, 4],
+    },
+  ])("$name", ({ input: raw, kept, unchanged, allowedToolNames }) => {
+    const input = castAgentMessages(raw);
+    const expected = structuredClone(kept.map((index) => input[index]));
+    const output = sanitizeToolCallInputs(input, {
+      ...signedRead,
+      ...(allowedToolNames ? { allowedToolNames } : {}),
+    });
+    expect(output).toStrictEqual(expected);
+    if (unchanged) {
+      expect(output).toBe(input);
+    }
+  });
+
+  it("trims tool names and matches against allowlist", () => {
+    const toolCalls = sanitizeAssistantToolCalls(
+      [toolCall("call_1", " read "), toolCall("call_2", " write ")],
+      { allowedToolNames: ["read"] },
+    );
     const names = toolCalls
-      .map((toolCall) => (toolCall as { name?: unknown }).name)
+      .map((block) => block.name)
       .filter((name): name is string => typeof name === "string");
-    expect(names).toEqual(expectedNames);
-  });
-
-  it("preserves toolUse input shape for sessions_spawn when no attachments are present", () => {
-    const input = castAgentMessages([
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "toolUse",
-            id: "call_1",
-            name: "sessions_spawn",
-            input: { task: "hello" },
-          },
-        ],
-      },
-    ]);
-
-    const out = sanitizeToolCallInputs(input);
-    const toolCalls = getAssistantToolCallBlocks(out) as Array<Record<string, unknown>>;
-
-    expect(toolCalls).toHaveLength(1);
-    expect(Object.hasOwn(toolCalls[0] ?? {}, "input")).toBe(true);
-    expect(Object.hasOwn(toolCalls[0] ?? {}, "arguments")).toBe(false);
-    expect((toolCalls[0] ?? {}).input).toEqual({ task: "hello" });
-  });
-
-  it("redacts sessions_spawn attachments for mixed-case and padded tool names", () => {
-    const input = castAgentMessages([
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "toolUse",
-            id: "call_1",
-            name: "  SESSIONS_SPAWN  ",
-            input: {
-              task: "hello",
-              attachments: [{ name: "a.txt", content: "SECRET" }],
-            },
-          },
-        ],
-      },
-    ]);
-
-    const out = sanitizeToolCallInputs(input);
-    const toolCalls = getAssistantToolCallBlocks(out) as Array<Record<string, unknown>>;
-
-    expect(toolCalls).toHaveLength(1);
-    expect((toolCalls[0] ?? {}).name).toBe("SESSIONS_SPAWN");
-    const inputObj = (toolCalls[0]?.input ?? {}) as Record<string, unknown>;
-    const attachments = (inputObj.attachments ?? []) as Array<Record<string, unknown>>;
-    expect(attachments[0]?.content).toBe("__OPENCLAW_REDACTED__");
-  });
-  it("preserves other block properties when trimming tool names", () => {
-    const toolCalls = sanitizeAssistantToolCalls([
-      { type: "toolCall", id: "call_1", name: " read ", arguments: { path: "/tmp/test" } },
-    ]);
-
-    expect(toolCalls).toHaveLength(1);
-    expect((toolCalls[0] as { name?: unknown }).name).toBe("read");
-    expect((toolCalls[0] as { id?: unknown }).id).toBe("call_1");
-    expect((toolCalls[0] as { arguments?: unknown }).arguments).toEqual({ path: "/tmp/test" });
+    expect(names).toEqual(["read"]);
   });
 });
 
 describe("stripToolResultDetails", () => {
-  it("removes details only from toolResult messages", () => {
+  it("strips opaque details and keeps synthetic projections stable", () => {
     const input = castAgentMessages([
+      { ...textToolResult("call_1", "read", "ok"), details: { internal: true } },
+      { ...textAssistant("keep me"), details: { no: "touch" } },
+      user("hello"),
       {
-        role: "toolResult",
-        toolCallId: "call_1",
-        toolName: "read",
-        content: [{ type: "text", text: "ok" }],
-        details: { internal: true },
+        ...makeMissingToolResult({ toolCallId: "missing", toolName: "read" }),
+        details: { internal: true, openclawSyntheticMissingToolResult: true },
       },
-      { role: "assistant", content: [{ type: "text", text: "keep me" }], details: { no: "touch" } },
-      { role: "user", content: "hello" },
     ]);
 
     const out = stripToolResultDetails(input) as unknown as Array<Record<string, unknown>>;
@@ -466,25 +614,10 @@ describe("stripToolResultDetails", () => {
     expect(Object.hasOwn(out[0] ?? {}, "details")).toBe(false);
     expect((out[0] ?? {}).role).toBe("toolResult");
 
-    // Non-toolResult messages are preserved as-is.
     expect(Object.hasOwn(out[1] ?? {}, "details")).toBe(true);
     expect((out[1] ?? {}).role).toBe("assistant");
     expect((out[2] ?? {}).role).toBe("user");
-  });
-
-  it("returns the same array reference when there are no toolResult details", () => {
-    const input = castAgentMessages([
-      { role: "assistant", content: [{ type: "text", text: "a" }] },
-      {
-        role: "toolResult",
-        toolCallId: "call_1",
-        toolName: "read",
-        content: [{ type: "text", text: "ok" }],
-      },
-      { role: "user", content: "b" },
-    ]);
-
-    const out = stripToolResultDetails(input);
-    expect(out).toBe(input);
+    expect(out[3]?.details).toEqual({ openclawSyntheticMissingToolResult: true });
+    expect(stripToolResultDetails(out)).toBe(out);
   });
 });

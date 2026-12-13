@@ -1,123 +1,90 @@
-import { Command } from "commander";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ProgramContext } from "./context.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createMessageCliProgram, messageCliMocks } from "./message/command.test-support.js";
 
-const createMessageCliHelpersMock = vi.fn(() => ({ helper: true }));
-const registerMessageSendCommandMock = vi.fn();
-const registerMessageBroadcastCommandMock = vi.fn();
-const registerMessagePollCommandMock = vi.fn();
-const registerMessageReactionsCommandsMock = vi.fn();
-const registerMessageReadEditDeleteCommandsMock = vi.fn();
-const registerMessagePinCommandsMock = vi.fn();
-const registerMessagePermissionsCommandMock = vi.fn();
-const registerMessageSearchCommandMock = vi.fn();
-const registerMessageThreadCommandsMock = vi.fn();
-const registerMessageEmojiCommandsMock = vi.fn();
-const registerMessageStickerCommandsMock = vi.fn();
-const registerMessageDiscordAdminCommandsMock = vi.fn();
+const runMessageAction = messageCliMocks.command;
 
-vi.mock("./message/helpers.js", () => ({
-  createMessageCliHelpers: createMessageCliHelpersMock,
-}));
-
-vi.mock("./message/register.send.js", () => ({
-  registerMessageSendCommand: registerMessageSendCommandMock,
-}));
-
-vi.mock("./message/register.broadcast.js", () => ({
-  registerMessageBroadcastCommand: registerMessageBroadcastCommandMock,
-}));
-
-vi.mock("./message/register.poll.js", () => ({
-  registerMessagePollCommand: registerMessagePollCommandMock,
-}));
-
-vi.mock("./message/register.reactions.js", () => ({
-  registerMessageReactionsCommands: registerMessageReactionsCommandsMock,
-}));
-
-vi.mock("./message/register.read-edit-delete.js", () => ({
-  registerMessageReadEditDeleteCommands: registerMessageReadEditDeleteCommandsMock,
-}));
-
-vi.mock("./message/register.pins.js", () => ({
-  registerMessagePinCommands: registerMessagePinCommandsMock,
-}));
-
-vi.mock("./message/register.permissions-search.js", () => ({
-  registerMessagePermissionsCommand: registerMessagePermissionsCommandMock,
-  registerMessageSearchCommand: registerMessageSearchCommandMock,
-}));
-
-vi.mock("./message/register.thread.js", () => ({
-  registerMessageThreadCommands: registerMessageThreadCommandsMock,
-}));
-
-vi.mock("./message/register.emoji-sticker.js", () => ({
-  registerMessageEmojiCommands: registerMessageEmojiCommandsMock,
-  registerMessageStickerCommands: registerMessageStickerCommandsMock,
-}));
-
-vi.mock("./message/register.discord-admin.js", () => ({
-  registerMessageDiscordAdminCommands: registerMessageDiscordAdminCommandsMock,
-}));
-
-let registerMessageCommands: typeof import("./register.message.js").registerMessageCommands;
-
-beforeAll(async () => {
-  ({ registerMessageCommands } = await import("./register.message.js"));
-});
+function createProgram() {
+  return createMessageCliProgram("telegram|discord");
+}
 
 describe("registerMessageCommands", () => {
-  const ctx: ProgramContext = {
-    programVersion: "9.9.9-test",
-    channelOptions: ["telegram", "discord"],
-    messageChannelOptions: "telegram|discord",
-    agentChannelOptions: "last|telegram|discord",
-  };
-
   beforeEach(() => {
     vi.clearAllMocks();
-    createMessageCliHelpersMock.mockReturnValue({ helper: true });
   });
 
-  it("registers message command and wires all message sub-registrars with shared helpers", () => {
-    const program = new Command();
-    registerMessageCommands(program, ctx);
+  it.each(["message", "message read", "message member info"])(
+    "points %s --help to channel-specific action discovery",
+    async (command) => {
+      const program = createProgram();
+      const args = command.split(" ");
+      const target = args.reduce(
+        (parent, name) => parent.commands.find((child) => child.name() === name)!,
+        program,
+      );
+      const writeOut = vi.fn<(text: string) => void>();
+      target.configureOutput({ writeOut });
 
-    const message = program.commands.find((command) => command.name() === "message");
-    expect(message).toBeDefined();
-    expect(createMessageCliHelpersMock).toHaveBeenCalledWith(message, "telegram|discord");
+      await expect(program.parseAsync([...args, "--help"], { from: "user" })).rejects.toMatchObject(
+        { code: "commander.helpDisplayed", exitCode: 0 },
+      );
 
-    const expectedRegistrars = [
-      registerMessageSendCommandMock,
-      registerMessageBroadcastCommandMock,
-      registerMessagePollCommandMock,
-      registerMessageReactionsCommandsMock,
-      registerMessageReadEditDeleteCommandsMock,
-      registerMessagePinCommandsMock,
-      registerMessagePermissionsCommandMock,
-      registerMessageSearchCommandMock,
-      registerMessageThreadCommandsMock,
-      registerMessageEmojiCommandsMock,
-      registerMessageStickerCommandsMock,
-      registerMessageDiscordAdminCommandsMock,
-    ];
-    for (const registrar of expectedRegistrars) {
-      expect(registrar).toHaveBeenCalledWith(message, { helper: true });
-    }
+      const output = writeOut.mock.calls.flat().join("");
+      expect(output).toContain("Supported actions vary by channel.");
+      expect(output).toContain("openclaw channels capabilities");
+      expect(runMessageAction).not.toHaveBeenCalled();
+    },
+  );
+
+  it("forwards the pinned resource id separately from the message id", async () => {
+    await createProgram().parseAsync(
+      [
+        "message",
+        "unpin",
+        "--target",
+        "conversation:123",
+        "--message-id",
+        "message-1",
+        "--pinned-message-id",
+        "resource-2",
+        "--json",
+      ],
+      { from: "user" },
+    );
+    expect(runMessageAction).toHaveBeenCalledExactlyOnceWith(
+      {
+        target: "conversation:123",
+        messageId: "message-1",
+        pinnedMessageId: "resource-2",
+        json: true,
+        dryRun: false,
+        verbose: false,
+        accountId: undefined,
+        action: "unpin",
+      },
+      expect.anything(),
+      expect.anything(),
+    );
   });
 
-  it("shows command help when root message command is invoked", async () => {
-    const program = new Command().exitOverride();
-    registerMessageCommands(program, ctx);
-    const message = program.commands.find((command) => command.name() === "message");
-    expect(message).toBeDefined();
-    const helpSpy = vi.spyOn(message as Command, "help").mockImplementation(() => {
-      throw new Error("help-called");
-    });
-
-    await expect(program.parseAsync(["message"], { from: "user" })).rejects.toThrow("help-called");
-    expect(helpSpy).toHaveBeenCalledWith({ error: true });
-  });
+  it.each([undefined, "thread", "emoji", "sticker", "role", "channel", "member", "voice", "event"])(
+    "shows message %s help without reporting a command failure",
+    async (name) => {
+      const program = createProgram();
+      const message = program.commands.find((command) => command.name() === "message")!;
+      const parent = name ? message.commands.find((command) => command.name() === name)! : message;
+      const helpSpy = vi.spyOn(parent, "outputHelp").mockImplementation(() => {});
+      const originalExitCode = process.exitCode;
+      try {
+        process.exitCode = undefined;
+        await expect(
+          program.parseAsync(["message", ...(name ? [name] : [])], { from: "user" }),
+        ).resolves.toBe(program);
+        expect(helpSpy).toHaveBeenCalledOnce();
+        expect(process.exitCode).toBe(0);
+        expect(runMessageAction).not.toHaveBeenCalled();
+      } finally {
+        process.exitCode = originalExitCode;
+      }
+    },
+  );
 });

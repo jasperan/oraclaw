@@ -1,23 +1,12 @@
 ---
-summary: "User profile record"
+summary: "Durable user preference and profile directives"
+title: "USER template"
 read_when:
   - Bootstrapping a workspace manually
 ---
 
-# USER.md - About Your Human
+# USER.md - User Model
 
-_Learn about the person you're helping. Update this as you go._
+Stable preferences and profile facts, one directive per line, each starting with `Always`, `Never`, or `Prefer`. Keep only current directives: replace a changed one in place, and keep history in `memory/`. This file loads every session with a 4,000-character budget.
 
-- **Name:**
-- **What to call them:**
-- **Pronouns:** _(optional)_
-- **Timezone:**
-- **Notes:**
-
-## Context
-
-_(What do they care about? What projects are they working on? What annoys them? What makes them laugh? Build this over time.)_
-
----
-
-The more you know, the better you can help. But remember — you're learning about a person, not building a dossier. Respect the difference.
+## Directives

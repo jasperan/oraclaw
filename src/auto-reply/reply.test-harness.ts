@@ -1,40 +1,88 @@
+/** Shared reply test harness with mocked agent/runtime dependencies and temp HOME isolation. */
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll } from "vitest";
+import { afterAll, beforeAll, vi, type Mock } from "vitest";
+import { withEnvAsync } from "../test-utils/env.js";
+import { withFastReplyConfig } from "./reply/get-reply-fast-path.test-support.js";
 
-type HomeEnvSnapshot = {
-  HOME: string | undefined;
-  USERPROFILE: string | undefined;
-  HOMEDRIVE: string | undefined;
-  HOMEPATH: string | undefined;
-  OPENCLAW_STATE_DIR: string | undefined;
-  OPENCLAW_AGENT_DIR: string | undefined;
-  PI_CODING_AGENT_DIR: string | undefined;
+type ReplyRuntimeMocks = {
+  runEmbeddedAgent: Mock;
+  loadModelCatalog: Mock;
 };
 
-function snapshotHomeEnv(): HomeEnvSnapshot {
-  return {
-    HOME: process.env.HOME,
-    USERPROFILE: process.env.USERPROFILE,
-    HOMEDRIVE: process.env.HOMEDRIVE,
-    HOMEPATH: process.env.HOMEPATH,
-    OPENCLAW_STATE_DIR: process.env.OPENCLAW_STATE_DIR,
-    OPENCLAW_AGENT_DIR: process.env.OPENCLAW_AGENT_DIR,
-    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
-  };
-}
+const replyRuntimeMockState = vi.hoisted(() => ({
+  mocks: {
+    runEmbeddedAgent: vi.fn(),
+    loadModelCatalog: vi.fn(),
+  } as ReplyRuntimeMocks,
+}));
 
-function restoreHomeEnv(snapshot: HomeEnvSnapshot) {
-  for (const [key, value] of Object.entries(snapshot)) {
-    if (value === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = value;
-    }
-  }
-}
+vi.mock("../agents/embedded-agent.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agents/embedded-agent.js")>()),
+  abortEmbeddedAgentRun: vi.fn().mockReturnValue(false),
+  runEmbeddedAgent: (...args: unknown[]) => replyRuntimeMockState.mocks.runEmbeddedAgent(...args),
+  isSessionRunActive: vi.fn().mockReturnValue(false),
+  isSessionNativeAttemptStreaming: vi.fn().mockReturnValue(false),
+}));
 
+vi.mock("../agents/model-catalog.runtime.js", () => ({
+  loadProviderScopedThinkingCatalog: async () => [],
+  readPreparedModelCatalog: (...args: unknown[]) =>
+    replyRuntimeMockState.mocks.loadModelCatalog(...args),
+}));
+
+vi.mock("../agents/auth-profiles/session-override.js", () => ({
+  clearSessionAuthProfileOverride: vi.fn(),
+  resolveSessionAuthSelection: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("../skills/discovery/chat-commands.runtime.js", () => ({
+  prepareSkillCommandsForWorkspace: () => [],
+}));
+
+vi.mock("../agents/embedded-agent.runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agents/embedded-agent.runtime.js")>()),
+  abortEmbeddedAgentRun: vi.fn().mockReturnValue(false),
+  isSessionRunActive: vi.fn().mockReturnValue(false),
+  isSessionNativeAttemptStreaming: vi.fn().mockReturnValue(false),
+  resolveActiveSessionRunId: vi.fn().mockReturnValue(undefined),
+  waitForSessionRunEnd: vi.fn(async () => undefined),
+}));
+
+vi.mock("./reply/agent-runner-run.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./reply/agent-runner-run.js")>()),
+  runReplyAgent: async (
+    params: Parameters<typeof import("./reply/agent-runner-run.js").runReplyAgent>[0],
+  ) => {
+    const result = await replyRuntimeMockState.mocks.runEmbeddedAgent({
+      prompt: params.followupRun.prompt || params.commandBody,
+      agentDir: params.followupRun.run.agentDir,
+      agentId: params.followupRun.run.agentId,
+      config: params.followupRun.run.config,
+      execOverrides: params.followupRun.run.execOverrides,
+      inputProvenance: params.followupRun.run.inputProvenance,
+      messageProvider: params.followupRun.run.messageProvider,
+      model: params.followupRun.run.model,
+      ownerNumbers: params.followupRun.run.ownerNumbers,
+      provider: params.followupRun.run.provider,
+      reasoningLevel: params.followupRun.run.reasoningLevel,
+      senderIsOwner: params.followupRun.run.senderIsOwner,
+      sessionFile: params.followupRun.run.sessionFile,
+      sessionId: params.followupRun.run.sessionId,
+      sessionKey: params.followupRun.run.sessionKey,
+      skillsSnapshot: params.followupRun.run.skillsSnapshot,
+      thinkLevel: params.followupRun.run.thinkLevel,
+      timeoutMs: params.followupRun.run.timeoutMs,
+      verboseLevel: params.followupRun.run.verboseLevel,
+      workspaceDir: params.followupRun.run.workspaceDir,
+      bashElevated: params.followupRun.run.bashElevated,
+    });
+    return result?.payloads?.[0];
+  },
+}));
+
+/** Creates a per-test HOME fixture and restores environment variables after each case. */
 export function createTempHomeHarness(options: { prefix: string; beforeEachCase?: () => void }) {
   let fixtureRoot = "";
   let caseId = 0;
@@ -53,37 +101,35 @@ export function createTempHomeHarness(options: { prefix: string; beforeEachCase?
   async function withTempHome<T>(fn: (home: string) => Promise<T>): Promise<T> {
     const home = path.join(fixtureRoot, `case-${++caseId}`);
     await fs.mkdir(path.join(home, ".openclaw", "agents", "main", "sessions"), { recursive: true });
-    const envSnapshot = snapshotHomeEnv();
-    process.env.HOME = home;
-    process.env.USERPROFILE = home;
-    process.env.OPENCLAW_STATE_DIR = path.join(home, ".openclaw");
-    process.env.OPENCLAW_AGENT_DIR = path.join(home, ".openclaw", "agent");
-    process.env.PI_CODING_AGENT_DIR = path.join(home, ".openclaw", "agent");
-
+    const env: Record<string, string | undefined> = {
+      HOME: home,
+      USERPROFILE: home,
+      OPENCLAW_STATE_DIR: path.join(home, ".openclaw"),
+      OPENCLAW_AGENT_DIR: path.join(home, ".openclaw", "agent"),
+    };
     if (process.platform === "win32") {
       const match = home.match(/^([A-Za-z]:)(.*)$/);
       if (match) {
-        process.env.HOMEDRIVE = match[1];
-        process.env.HOMEPATH = match[2] || "\\";
+        env.HOMEDRIVE = match[1];
+        env.HOMEPATH = match[2] || "\\";
       }
     }
 
-    try {
+    return await withEnvAsync(env, async () => {
       options.beforeEachCase?.();
       return await fn(home);
-    } finally {
-      restoreHomeEnv(envSnapshot);
-    }
+    });
   }
 
   return { withTempHome };
 }
 
+/** Builds a minimal reply config rooted in a temp HOME fixture. */
 export function makeReplyConfig(home: string) {
-  return {
+  return withFastReplyConfig({
     agents: {
       defaults: {
-        model: "anthropic/claude-opus-4-5",
+        model: "anthropic/claude-opus-4-6",
         workspace: path.join(home, "openclaw"),
       },
     },
@@ -93,5 +139,38 @@ export function makeReplyConfig(home: string) {
       },
     },
     session: { store: path.join(home, "sessions.json") },
+  });
+}
+
+/** Creates fresh runtime mocks for reply tests. */
+export function createReplyRuntimeMocks(): ReplyRuntimeMocks {
+  return {
+    runEmbeddedAgent: vi.fn(),
+    loadModelCatalog: vi.fn(),
+  };
+}
+
+/** Installs runtime mocks into the hoisted Vitest module state. */
+export function installReplyRuntimeMocks(mocks: ReplyRuntimeMocks) {
+  replyRuntimeMockState.mocks = mocks;
+}
+
+/** Resets mock call history and default model catalog responses. */
+export function resetReplyRuntimeMocks(mocks: ReplyRuntimeMocks) {
+  mocks.runEmbeddedAgent.mockClear();
+  mocks.loadModelCatalog.mockClear();
+  mocks.loadModelCatalog.mockResolvedValue([
+    { id: "claude-opus-4-6", name: "Opus 4.5", provider: "anthropic" },
+  ]);
+}
+
+/** Builds the minimal embedded-agent text result consumed by reply tests. */
+export function makeEmbeddedTextResult(text: string) {
+  return {
+    payloads: [{ text }],
+    meta: {
+      durationMs: 5,
+      agentMeta: { sessionId: "s", provider: "p", model: "m" },
+    },
   };
 }

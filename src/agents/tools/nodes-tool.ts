@@ -1,32 +1,59 @@
 import crypto from "node:crypto";
-import type { AgentToolResult } from "@mariozechner/pi-agent-core";
-import { Type } from "@sinclair/typebox";
+import { formatErrorMessage } from "@openclaw/normalization-core/error-coercion";
 import {
-  type CameraFacing,
-  cameraTempPath,
-  parseCameraClipPayload,
-  parseCameraSnapPayload,
-  writeCameraClipPayloadToFile,
-  writeCameraPayloadToFile,
-} from "../../cli/nodes-camera.js";
-import { parseEnvPairs, parseTimeoutMs } from "../../cli/nodes-run.js";
-import {
-  parseScreenRecordPayload,
-  screenRecordTempPath,
-  writeScreenRecordToFile,
-} from "../../cli/nodes-screen.js";
-import { parseDurationMs } from "../../cli/parse-duration.js";
-import type { OpenClawConfig } from "../../config/config.js";
-import { parsePreparedSystemRunPayload } from "../../infra/system-run-approval-context.js";
-import { imageMimeFromFormat } from "../../media/mime.js";
-import type { GatewayMessageChannel } from "../../utils/message-channel.js";
+  normalizeOptionalString,
+  normalizeLowercaseStringOrEmpty,
+} from "@openclaw/normalization-core/string-coerce";
+import { Type } from "typebox";
+import { readConnectPairingRequiredMessage } from "../../../packages/gateway-protocol/src/connect-error-details.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { OperatorScope } from "../../gateway/method-scopes.js";
+import { resolveNodePairApprovalScopes } from "../../infra/node-pairing-authz.js";
 import { resolveSessionAgentId } from "../agent-scope.js";
 import { resolveImageSanitizationLimits } from "../image-sanitization.js";
-import { optionalStringEnum, stringEnum } from "../schema/typebox.js";
-import { sanitizeToolResultImages } from "../tool-images.js";
-import { type AnyAgentTool, jsonResult, readStringParam } from "./common.js";
-import { callGatewayTool, readGatewayCallOptions } from "./gateway.js";
-import { listNodes, resolveNode, resolveNodeId, resolveNodeIdFromList } from "./nodes-utils.js";
+import {
+  optionalFiniteNumberSchema,
+  optionalNonNegativeIntegerSchema,
+  optionalPositiveIntegerSchema,
+  optionalStringEnum,
+  stringEnum,
+} from "../schema/typebox.js";
+import {
+  type AnyAgentTool,
+  jsonResult,
+  readFiniteNumberParam,
+  readNonNegativeIntegerParam,
+  readPositiveIntegerParam,
+  readStringArrayParam,
+  readToolStringParam,
+} from "./common.js";
+import { gatewayCallOptionSchemaProperties } from "./gateway-schema.js";
+import { callGatewayTool, readGatewayCallOptions, type GatewayCallOptions } from "./gateway.js";
+import { callNodesToolNodeInvoke, resolveNodesToolInvokeTimeouts } from "./nodes-tool-invoke.js";
+import { executeNodeMediaAction } from "./nodes-tool-media.js";
+import { resolveAgentNodeId } from "./nodes-utils.js";
+
+const BLOCKED_INVOKE_COMMANDS = new Set(["system.run", "system.run.prepare"]);
+// File-transfer policy cannot be bypassed by opting into raw media payloads.
+const MEDIA_INVOKE_ACTIONS = new Map<string, { action: string; pathPolicy?: true }>([
+  ["camera.snap", { action: "camera_snap" }],
+  ["camera.clip", { action: "camera_clip" }],
+  ["photos.latest", { action: "photos_latest" }],
+  ["screen.record", { action: "screen_record" }],
+  ["screen.snapshot", { action: "screen_snapshot" }],
+  ["file.fetch", { action: "file_fetch", pathPolicy: true }],
+  ["dir.list", { action: "dir_list", pathPolicy: true }],
+  ["dir.fetch", { action: "dir_fetch", pathPolicy: true }],
+  ["file.write", { action: "file_write", pathPolicy: true }],
+]);
+const NODE_READ_ACTION_COMMANDS = {
+  camera_list: "camera.list",
+  notifications_list: "notifications.list",
+  device_status: "device.status",
+  device_info: "device.info",
+  device_permissions: "device.permissions",
+  device_health: "device.health",
+};
 
 const NODES_TOOL_ACTIONS = [
   "status",
@@ -38,8 +65,10 @@ const NODES_TOOL_ACTIONS = [
   "camera_snap",
   "camera_list",
   "camera_clip",
+  "camera_ptz",
   "photos_latest",
   "screen_record",
+  "screen_snapshot",
   "location_get",
   "notifications_list",
   "notifications_action",
@@ -47,7 +76,7 @@ const NODES_TOOL_ACTIONS = [
   "device_info",
   "device_permissions",
   "device_health",
-  "run",
+  "which",
   "invoke",
 ] as const;
 
@@ -55,132 +84,129 @@ const NOTIFY_PRIORITIES = ["passive", "active", "timeSensitive"] as const;
 const NOTIFY_DELIVERIES = ["system", "overlay", "auto"] as const;
 const NOTIFICATIONS_ACTIONS = ["open", "dismiss", "reply"] as const;
 const CAMERA_FACING = ["front", "back", "both"] as const;
+const CAMERA_PTZ_OPERATIONS = ["status", "set", "move", "home"] as const;
 const LOCATION_ACCURACY = ["coarse", "balanced", "precise"] as const;
-const MEDIA_INVOKE_ACTIONS = {
-  "camera.snap": "camera_snap",
-  "camera.clip": "camera_clip",
-  "photos.latest": "photos_latest",
-  "screen.record": "screen_record",
-} as const;
-const NODE_READ_ACTION_COMMANDS = {
-  camera_list: "camera.list",
-  notifications_list: "notifications.list",
-  device_status: "device.status",
-  device_info: "device.info",
-  device_permissions: "device.permissions",
-  device_health: "device.health",
-} as const;
-type GatewayCallOptions = ReturnType<typeof readGatewayCallOptions>;
 
-async function invokeNodeCommandPayload(params: {
-  gatewayOpts: GatewayCallOptions;
-  node: string;
-  command: string;
-  commandParams?: Record<string, unknown>;
-}): Promise<unknown> {
-  const nodeId = await resolveNodeId(params.gatewayOpts, params.node);
-  const raw = await callGatewayTool<{ payload: unknown }>("node.invoke", params.gatewayOpts, {
-    nodeId,
-    command: params.command,
-    params: params.commandParams ?? {},
-    idempotencyKey: crypto.randomUUID(),
-  });
-  return raw?.payload ?? {};
-}
-
-function isPairingRequiredMessage(message: string): boolean {
-  const lower = message.toLowerCase();
-  return lower.includes("pairing required") || lower.includes("not_paired");
-}
-
-function extractPairingRequestId(message: string): string | null {
-  const match = message.match(/\(requestId:\s*([^)]+)\)/i);
-  if (!match) {
-    return null;
+async function resolveNodePairApproveScopes(
+  gatewayOpts: GatewayCallOptions,
+  requestId: string,
+): Promise<OperatorScope[]> {
+  const pairing: {
+    pending?: Array<{
+      requestId?: string;
+      commands?: unknown;
+      requiredApproveScopes?: unknown;
+    }>;
+  } = await callGatewayTool("node.pair.list", gatewayOpts, {}, { scopes: ["operator.pairing"] });
+  const pending = Array.isArray(pairing?.pending) ? pairing.pending : [];
+  const match = pending.find((entry) => entry?.requestId === requestId);
+  if (Array.isArray(match?.requiredApproveScopes)) {
+    const scopes = match.requiredApproveScopes.filter(
+      (scope): scope is OperatorScope =>
+        scope === "operator.pairing" || scope === "operator.write" || scope === "operator.admin",
+    );
+    if (scopes.length > 0) {
+      return scopes;
+    }
   }
-  const value = (match[1] ?? "").trim();
-  return value.length > 0 ? value : null;
+  return resolveNodePairApprovalScopes(match?.commands);
 }
 
 // Flattened schema: runtime validates per-action requirements.
 const NodesToolSchema = Type.Object({
   action: stringEnum(NODES_TOOL_ACTIONS),
-  gatewayUrl: Type.Optional(Type.String()),
-  gatewayToken: Type.Optional(Type.String()),
-  timeoutMs: Type.Optional(Type.Number()),
-  node: Type.Optional(Type.String()),
+  ...gatewayCallOptionSchemaProperties(),
+  node: Type.Optional(
+    Type.String({
+      description:
+        "Node ID, name, or IP. Required for describe and node-targeted actions; use status to discover nodes.",
+    }),
+  ),
   requestId: Type.Optional(Type.String()),
-  // notify
   title: Type.Optional(Type.String()),
   body: Type.Optional(Type.String()),
   sound: Type.Optional(Type.String()),
   priority: optionalStringEnum(NOTIFY_PRIORITIES),
   delivery: optionalStringEnum(NOTIFY_DELIVERIES),
-  // camera_snap / camera_clip
   facing: optionalStringEnum(CAMERA_FACING, {
     description: "camera_snap: front/back/both; camera_clip: front/back only.",
   }),
-  maxWidth: Type.Optional(Type.Number()),
-  quality: Type.Optional(Type.Number()),
-  delayMs: Type.Optional(Type.Number()),
-  deviceId: Type.Optional(Type.String()),
-  limit: Type.Optional(Type.Number()),
+  maxWidth: optionalPositiveIntegerSchema(),
+  quality: optionalFiniteNumberSchema({ minimum: 0, maximum: 1 }),
+  delayMs: optionalNonNegativeIntegerSchema(),
+  deviceId: Type.Optional(
+    Type.String({
+      description:
+        "For camera_ptz, use a camera_list devices[].id value as deviceId; it is required and must not be guessed.",
+    }),
+  ),
+  ptzOperation: optionalStringEnum(CAMERA_PTZ_OPERATIONS, {
+    description:
+      "camera_ptz operation. Call status before any control operation. status and home accept no axes; set uses absolute axes; move uses axis deltas. Never guess unsupported axes.",
+  }),
+  panDegrees: optionalFiniteNumberSchema({
+    description:
+      "camera_ptz pan: set uses absolute degrees; move uses a degree delta. Omit when unsupported.",
+  }),
+  tiltDegrees: optionalFiniteNumberSchema({
+    description:
+      "camera_ptz tilt: set uses absolute degrees; move uses a degree delta. Omit when unsupported.",
+  }),
+  zoomPercent: optionalFiniteNumberSchema({
+    description:
+      "camera_ptz zoom: set uses absolute percent; move uses a percentage-point delta. Omit when unsupported.",
+  }),
+  limit: optionalPositiveIntegerSchema({ maximum: 20 }),
   duration: Type.Optional(Type.String()),
-  durationMs: Type.Optional(Type.Number({ maximum: 300_000 })),
+  durationMs: optionalPositiveIntegerSchema({ maximum: 300_000 }),
   includeAudio: Type.Optional(Type.Boolean()),
-  // screen_record
-  fps: Type.Optional(Type.Number()),
-  screenIndex: Type.Optional(Type.Number()),
+  fps: optionalFiniteNumberSchema({ exclusiveMinimum: 0 }),
+  screenIndex: optionalNonNegativeIntegerSchema(),
   outPath: Type.Optional(Type.String()),
-  // location_get
-  maxAgeMs: Type.Optional(Type.Number()),
-  locationTimeoutMs: Type.Optional(Type.Number()),
+  maxAgeMs: optionalNonNegativeIntegerSchema(),
+  locationTimeoutMs: optionalPositiveIntegerSchema(),
   desiredAccuracy: optionalStringEnum(LOCATION_ACCURACY),
-  // notifications_action
   notificationAction: optionalStringEnum(NOTIFICATIONS_ACTIONS),
   notificationKey: Type.Optional(Type.String()),
   notificationReplyText: Type.Optional(Type.String()),
-  // run
-  command: Type.Optional(Type.Array(Type.String())),
-  cwd: Type.Optional(Type.String()),
-  env: Type.Optional(Type.Array(Type.String())),
-  commandTimeoutMs: Type.Optional(Type.Number()),
-  invokeTimeoutMs: Type.Optional(Type.Number()),
-  needsScreenRecording: Type.Optional(Type.Boolean()),
-  // invoke
-  invokeCommand: Type.Optional(Type.String()),
+  bins: Type.Optional(
+    Type.Array(Type.String({ minLength: 1 }), {
+      minItems: 1,
+      maxItems: 64,
+      description: "which: executable names to resolve on the selected node.",
+    }),
+  ),
+  invokeCommand: Type.Optional(
+    Type.String({
+      description: "Node command to relay. fs.listDir returns sub-directories only.",
+    }),
+  ),
   invokeParamsJson: Type.Optional(Type.String()),
+  invokeTimeoutMs: optionalPositiveIntegerSchema(),
 });
 
 export function createNodesTool(options?: {
   agentSessionKey?: string;
-  agentChannel?: GatewayMessageChannel;
-  agentAccountId?: string;
-  currentChannelId?: string;
-  currentThreadTs?: string | number;
+  agentId?: string;
   config?: OpenClawConfig;
   modelHasVision?: boolean;
   allowMediaInvokeCommands?: boolean;
 }): AnyAgentTool {
-  const sessionKey = options?.agentSessionKey?.trim() || undefined;
-  const turnSourceChannel = options?.agentChannel?.trim() || undefined;
-  const turnSourceTo = options?.currentChannelId?.trim() || undefined;
-  const turnSourceAccountId = options?.agentAccountId?.trim() || undefined;
-  const turnSourceThreadId = options?.currentThreadTs;
   const agentId = resolveSessionAgentId({
     sessionKey: options?.agentSessionKey,
     config: options?.config,
+    agentId: options?.agentId,
   });
   const imageSanitization = resolveImageSanitizationLimits(options?.config);
   return {
     label: "Nodes",
     name: "nodes",
     description:
-      "Discover and control paired nodes (status/describe/pairing/notify/camera/photos/screen/location/notifications/run/invoke).",
+      "Discover, configure, and control paired devices, including computers, phones, watches, dials, relays, and sensors. Use status to find nodes, describe to inspect advertised commands, and invoke for custom device commands. Status includes active-computer presence. Pairing lifecycle (pending/approve/reject), notify, camera_snap/camera_list/camera_clip (with audio), camera_ptz for physical camera pan/tilt/zoom, photos_latest, screen_snapshot, screen_record video, location_get, notifications_list + notifications_action (open/dismiss/reply), device_status/device_info/device_permissions/device_health, executable lookup (which + bins), generic invoke (fs.listDir returns sub-directories only). File transfer is a separate capability.",
     parameters: NodesToolSchema,
     execute: async (_toolCallId, args) => {
       const params = args as Record<string, unknown>;
-      const action = readStringParam(params, "action", { required: true });
+      const action = readToolStringParam(params, "action", { required: true });
       const gatewayOpts = readGatewayCallOptions(params);
 
       try {
@@ -188,46 +214,49 @@ export function createNodesTool(options?: {
           case "status":
             return jsonResult(await callGatewayTool("node.list", gatewayOpts, {}));
           case "describe": {
-            const node = readStringParam(params, "node", { required: true });
-            const nodeId = await resolveNodeId(gatewayOpts, node);
+            const node = readToolStringParam(params, "node");
+            if (!node) {
+              throw new Error(
+                'node required for describe; call nodes with action="status" to list nodes, then retry with node',
+              );
+            }
+            const nodeId = await resolveAgentNodeId(gatewayOpts, node);
             return jsonResult(await callGatewayTool("node.describe", gatewayOpts, { nodeId }));
           }
           case "pending":
             return jsonResult(await callGatewayTool("node.pair.list", gatewayOpts, {}));
-          case "approve": {
-            const requestId = readStringParam(params, "requestId", {
-              required: true,
-            });
-            return jsonResult(
-              await callGatewayTool("node.pair.approve", gatewayOpts, {
-                requestId,
-              }),
-            );
-          }
+          case "approve":
           case "reject": {
-            const requestId = readStringParam(params, "requestId", {
+            const requestId = readToolStringParam(params, "requestId", {
               required: true,
             });
+            const approvalOptions =
+              action === "approve"
+                ? { scopes: await resolveNodePairApproveScopes(gatewayOpts, requestId) }
+                : undefined;
             return jsonResult(
-              await callGatewayTool("node.pair.reject", gatewayOpts, {
-                requestId,
-              }),
+              await callGatewayTool(
+                `node.pair.${action}`,
+                gatewayOpts,
+                { requestId },
+                approvalOptions,
+              ),
             );
           }
           case "notify": {
-            const node = readStringParam(params, "node", { required: true });
+            const node = readToolStringParam(params, "node", { required: true });
             const title = typeof params.title === "string" ? params.title : "";
             const body = typeof params.body === "string" ? params.body : "";
             if (!title.trim() && !body.trim()) {
               throw new Error("title or body required");
             }
-            const nodeId = await resolveNodeId(gatewayOpts, node);
-            await callGatewayTool("node.invoke", gatewayOpts, {
+            const nodeId = await resolveAgentNodeId(gatewayOpts, node);
+            await callNodesToolNodeInvoke(gatewayOpts, {
               nodeId,
               command: "system.notify",
               params: {
-                title: title.trim() || undefined,
-                body: body.trim() || undefined,
+                title: title.trim(),
+                body: body.trim(),
                 sound: typeof params.sound === "string" ? params.sound : undefined,
                 priority: typeof params.priority === "string" ? params.priority : undefined,
                 delivery: typeof params.delivery === "string" ? params.delivery : undefined,
@@ -236,580 +265,239 @@ export function createNodesTool(options?: {
             });
             return jsonResult({ ok: true });
           }
-          case "camera_snap": {
-            const node = readStringParam(params, "node", { required: true });
-            const resolvedNode = await resolveNode(gatewayOpts, node);
-            const nodeId = resolvedNode.nodeId;
-            const facingRaw =
-              typeof params.facing === "string" ? params.facing.toLowerCase() : "front";
-            const facings: CameraFacing[] =
-              facingRaw === "both"
-                ? ["front", "back"]
-                : facingRaw === "front" || facingRaw === "back"
-                  ? [facingRaw]
-                  : (() => {
-                      throw new Error("invalid facing (front|back|both)");
-                    })();
-            const maxWidth =
-              typeof params.maxWidth === "number" && Number.isFinite(params.maxWidth)
-                ? params.maxWidth
-                : 1600;
-            const quality =
-              typeof params.quality === "number" && Number.isFinite(params.quality)
-                ? params.quality
-                : 0.95;
-            const delayMs =
-              typeof params.delayMs === "number" && Number.isFinite(params.delayMs)
-                ? params.delayMs
-                : undefined;
-            const deviceId =
-              typeof params.deviceId === "string" && params.deviceId.trim()
-                ? params.deviceId.trim()
-                : undefined;
-            if (deviceId && facings.length > 1) {
-              throw new Error("facing=both is not allowed when deviceId is set");
-            }
-
-            const content: AgentToolResult<unknown>["content"] = [];
-            const details: Array<Record<string, unknown>> = [];
-
-            for (const facing of facings) {
-              const raw = await callGatewayTool<{ payload: unknown }>("node.invoke", gatewayOpts, {
-                nodeId,
-                command: "camera.snap",
-                params: {
-                  facing,
-                  maxWidth,
-                  quality,
-                  format: "jpg",
-                  delayMs,
-                  deviceId,
-                },
-                idempotencyKey: crypto.randomUUID(),
-              });
-              const payload = parseCameraSnapPayload(raw?.payload);
-              const normalizedFormat = payload.format.toLowerCase();
-              if (
-                normalizedFormat !== "jpg" &&
-                normalizedFormat !== "jpeg" &&
-                normalizedFormat !== "png"
-              ) {
-                throw new Error(`unsupported camera.snap format: ${payload.format}`);
-              }
-
-              const isJpeg = normalizedFormat === "jpg" || normalizedFormat === "jpeg";
-              const filePath = cameraTempPath({
-                kind: "snap",
-                facing,
-                ext: isJpeg ? "jpg" : "png",
-              });
-              await writeCameraPayloadToFile({
-                filePath,
-                payload,
-                expectedHost: resolvedNode.remoteIp,
-                invalidPayloadMessage: "invalid camera.snap payload",
-              });
-              content.push({ type: "text", text: `MEDIA:${filePath}` });
-              if (options?.modelHasVision && payload.base64) {
-                content.push({
-                  type: "image",
-                  data: payload.base64,
-                  mimeType:
-                    imageMimeFromFormat(payload.format) ?? (isJpeg ? "image/jpeg" : "image/png"),
-                });
-              }
-              details.push({
-                facing,
-                path: filePath,
-                width: payload.width,
-                height: payload.height,
-              });
-            }
-
-            const result: AgentToolResult<unknown> = { content, details };
-            return await sanitizeToolResultImages(result, "nodes:camera_snap", imageSanitization);
-          }
-          case "photos_latest": {
-            const node = readStringParam(params, "node", { required: true });
-            const resolvedNode = await resolveNode(gatewayOpts, node);
-            const nodeId = resolvedNode.nodeId;
-            const limitRaw =
-              typeof params.limit === "number" && Number.isFinite(params.limit)
-                ? Math.floor(params.limit)
-                : DEFAULT_PHOTOS_LIMIT;
-            const limit = Math.max(1, Math.min(limitRaw, MAX_PHOTOS_LIMIT));
-            const maxWidth =
-              typeof params.maxWidth === "number" && Number.isFinite(params.maxWidth)
-                ? params.maxWidth
-                : DEFAULT_PHOTOS_MAX_WIDTH;
-            const quality =
-              typeof params.quality === "number" && Number.isFinite(params.quality)
-                ? params.quality
-                : DEFAULT_PHOTOS_QUALITY;
-            const raw = await callGatewayTool<{ payload: unknown }>("node.invoke", gatewayOpts, {
-              nodeId,
-              command: "photos.latest",
-              params: {
-                limit,
-                maxWidth,
-                quality,
-              },
-              idempotencyKey: crypto.randomUUID(),
+          case "camera_snap":
+          case "photos_latest":
+          case "camera_clip":
+          case "screen_record":
+          case "screen_snapshot": {
+            return await executeNodeMediaAction({
+              action,
+              params,
+              gatewayOpts,
+              modelHasVision: options?.modelHasVision,
+              imageSanitization,
             });
-            const payload =
-              raw?.payload && typeof raw.payload === "object" && !Array.isArray(raw.payload)
-                ? (raw.payload as Record<string, unknown>)
-                : {};
-            const photos = Array.isArray(payload.photos) ? payload.photos : [];
-
-            if (photos.length === 0) {
-              const result: AgentToolResult<unknown> = {
-                content: [],
-                details: [],
-              };
-              return await sanitizeToolResultImages(
-                result,
-                "nodes:photos_latest",
-                imageSanitization,
-              );
-            }
-
-            const content: AgentToolResult<unknown>["content"] = [];
-            const details: Array<Record<string, unknown>> = [];
-
-            for (const [index, photoRaw] of photos.entries()) {
-              const photo = parseCameraSnapPayload(photoRaw);
-              const normalizedFormat = photo.format.toLowerCase();
-              if (
-                normalizedFormat !== "jpg" &&
-                normalizedFormat !== "jpeg" &&
-                normalizedFormat !== "png"
-              ) {
-                throw new Error(`unsupported photos.latest format: ${photo.format}`);
-              }
-              const isJpeg = normalizedFormat === "jpg" || normalizedFormat === "jpeg";
-              const filePath = cameraTempPath({
-                kind: "snap",
-                ext: isJpeg ? "jpg" : "png",
-                id: crypto.randomUUID(),
-              });
-              await writeCameraPayloadToFile({
-                filePath,
-                payload: photo,
-                expectedHost: resolvedNode.remoteIp,
-                invalidPayloadMessage: "invalid photos.latest payload",
-              });
-
-              content.push({ type: "text", text: `MEDIA:${filePath}` });
-              if (options?.modelHasVision && photo.base64) {
-                content.push({
-                  type: "image",
-                  data: photo.base64,
-                  mimeType:
-                    imageMimeFromFormat(photo.format) ?? (isJpeg ? "image/jpeg" : "image/png"),
-                });
-              }
-
-              const createdAt =
-                photoRaw && typeof photoRaw === "object" && !Array.isArray(photoRaw)
-                  ? (photoRaw as Record<string, unknown>).createdAt
-                  : undefined;
-              details.push({
-                index,
-                path: filePath,
-                width: photo.width,
-                height: photo.height,
-                ...(typeof createdAt === "string" ? { createdAt } : {}),
-              });
-            }
-
-            const result: AgentToolResult<unknown> = { content, details };
-            return await sanitizeToolResultImages(result, "nodes:photos_latest", imageSanitization);
           }
           case "camera_list":
+          case "camera_ptz":
           case "notifications_list":
           case "device_status":
           case "device_info":
           case "device_permissions":
-          case "device_health": {
-            const node = readStringParam(params, "node", { required: true });
-            const command = NODE_READ_ACTION_COMMANDS[action];
-            const payloadRaw = await invokeNodeCommandPayload({
-              gatewayOpts,
-              node,
-              command,
-            });
-            const payload =
-              payloadRaw && typeof payloadRaw === "object" && payloadRaw !== null ? payloadRaw : {};
-            return jsonResult(payload);
-          }
-          case "notifications_action": {
-            const node = readStringParam(params, "node", { required: true });
-            const notificationKey = readStringParam(params, "notificationKey", { required: true });
-            const notificationAction =
-              typeof params.notificationAction === "string"
-                ? params.notificationAction.trim().toLowerCase()
-                : "";
-            if (
-              notificationAction !== "open" &&
-              notificationAction !== "dismiss" &&
-              notificationAction !== "reply"
-            ) {
-              throw new Error("notificationAction must be open|dismiss|reply");
-            }
-            const notificationReplyText =
-              typeof params.notificationReplyText === "string"
-                ? params.notificationReplyText.trim()
-                : undefined;
-            if (notificationAction === "reply" && !notificationReplyText) {
-              throw new Error("notificationReplyText required when notificationAction=reply");
-            }
-            const payloadRaw = await invokeNodeCommandPayload({
-              gatewayOpts,
-              node,
-              command: "notifications.actions",
-              commandParams: {
-                key: notificationKey,
-                action: notificationAction,
-                replyText: notificationReplyText,
-              },
-            });
-            const payload =
-              payloadRaw && typeof payloadRaw === "object" && payloadRaw !== null ? payloadRaw : {};
-            return jsonResult(payload);
-          }
-          case "camera_clip": {
-            const node = readStringParam(params, "node", { required: true });
-            const resolvedNode = await resolveNode(gatewayOpts, node);
-            const nodeId = resolvedNode.nodeId;
-            const facing =
-              typeof params.facing === "string" ? params.facing.toLowerCase() : "front";
-            if (facing !== "front" && facing !== "back") {
-              throw new Error("invalid facing (front|back)");
-            }
-            const durationMs =
-              typeof params.durationMs === "number" && Number.isFinite(params.durationMs)
-                ? params.durationMs
-                : typeof params.duration === "string"
-                  ? parseDurationMs(params.duration)
-                  : 3000;
-            const includeAudio =
-              typeof params.includeAudio === "boolean" ? params.includeAudio : true;
-            const deviceId =
-              typeof params.deviceId === "string" && params.deviceId.trim()
-                ? params.deviceId.trim()
-                : undefined;
-            const raw = await callGatewayTool<{ payload: unknown }>("node.invoke", gatewayOpts, {
-              nodeId,
-              command: "camera.clip",
-              params: {
-                facing,
-                durationMs,
-                includeAudio,
-                format: "mp4",
-                deviceId,
-              },
-              idempotencyKey: crypto.randomUUID(),
-            });
-            const payload = parseCameraClipPayload(raw?.payload);
-            const filePath = await writeCameraClipPayloadToFile({
-              payload,
-              facing,
-              expectedHost: resolvedNode.remoteIp,
-            });
-            return {
-              content: [{ type: "text", text: `FILE:${filePath}` }],
-              details: {
-                facing,
-                path: filePath,
-                durationMs: payload.durationMs,
-                hasAudio: payload.hasAudio,
-              },
-            };
-          }
-          case "screen_record": {
-            const node = readStringParam(params, "node", { required: true });
-            const nodeId = await resolveNodeId(gatewayOpts, node);
-            const durationMs = Math.min(
-              typeof params.durationMs === "number" && Number.isFinite(params.durationMs)
-                ? params.durationMs
-                : typeof params.duration === "string"
-                  ? parseDurationMs(params.duration)
-                  : 10_000,
-              300_000,
-            );
-            const fps =
-              typeof params.fps === "number" && Number.isFinite(params.fps) ? params.fps : 10;
-            const screenIndex =
-              typeof params.screenIndex === "number" && Number.isFinite(params.screenIndex)
-                ? params.screenIndex
-                : 0;
-            const includeAudio =
-              typeof params.includeAudio === "boolean" ? params.includeAudio : true;
-            const raw = await callGatewayTool<{ payload: unknown }>("node.invoke", gatewayOpts, {
-              nodeId,
-              command: "screen.record",
-              params: {
-                durationMs,
-                screenIndex,
-                fps,
-                format: "mp4",
-                includeAudio,
-              },
-              idempotencyKey: crypto.randomUUID(),
-            });
-            const payload = parseScreenRecordPayload(raw?.payload);
-            const filePath =
-              typeof params.outPath === "string" && params.outPath.trim()
-                ? params.outPath.trim()
-                : screenRecordTempPath({ ext: payload.format || "mp4" });
-            const written = await writeScreenRecordToFile(filePath, payload.base64);
-            return {
-              content: [{ type: "text", text: `FILE:${written.path}` }],
-              details: {
-                path: written.path,
-                durationMs: payload.durationMs,
-                fps: payload.fps,
-                screenIndex: payload.screenIndex,
-                hasAudio: payload.hasAudio,
-              },
-            };
-          }
-          case "location_get": {
-            const node = readStringParam(params, "node", { required: true });
-            const maxAgeMs =
-              typeof params.maxAgeMs === "number" && Number.isFinite(params.maxAgeMs)
-                ? params.maxAgeMs
-                : undefined;
-            const desiredAccuracy =
-              params.desiredAccuracy === "coarse" ||
-              params.desiredAccuracy === "balanced" ||
-              params.desiredAccuracy === "precise"
-                ? params.desiredAccuracy
-                : undefined;
-            const locationTimeoutMs =
-              typeof params.locationTimeoutMs === "number" &&
-              Number.isFinite(params.locationTimeoutMs)
-                ? params.locationTimeoutMs
-                : undefined;
-            const payload = await invokeNodeCommandPayload({
-              gatewayOpts,
-              node,
-              command: "location.get",
-              commandParams: {
-                maxAgeMs,
-                desiredAccuracy,
-                timeoutMs: locationTimeoutMs,
-              },
-            });
-            return jsonResult(payload);
-          }
-          case "run": {
-            const node = readStringParam(params, "node", { required: true });
-            const nodes = await listNodes(gatewayOpts);
-            if (nodes.length === 0) {
-              throw new Error(
-                "system.run requires a paired companion app or node host (no nodes available).",
-              );
-            }
-            const nodeId = resolveNodeIdFromList(nodes, node);
-            const nodeInfo = nodes.find((entry) => entry.nodeId === nodeId);
-            const supportsSystemRun = Array.isArray(nodeInfo?.commands)
-              ? nodeInfo?.commands?.includes("system.run")
-              : false;
-            if (!supportsSystemRun) {
-              throw new Error(
-                "system.run requires a companion app or node host; the selected node does not support system.run.",
-              );
-            }
-            const commandRaw = params.command;
-            if (!commandRaw) {
-              throw new Error("command required (argv array, e.g. ['echo', 'Hello'])");
-            }
-            if (!Array.isArray(commandRaw)) {
-              throw new Error("command must be an array of strings (argv), e.g. ['echo', 'Hello']");
-            }
-            const command = commandRaw.map((c) => String(c));
-            if (command.length === 0) {
-              throw new Error("command must not be empty");
-            }
-            const cwd =
-              typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
-            const env = parseEnvPairs(params.env);
-            const commandTimeoutMs = parseTimeoutMs(params.commandTimeoutMs);
-            const invokeTimeoutMs = parseTimeoutMs(params.invokeTimeoutMs);
-            const needsScreenRecording =
-              typeof params.needsScreenRecording === "boolean"
-                ? params.needsScreenRecording
-                : undefined;
-            const prepareRaw = await callGatewayTool<{ payload?: unknown }>(
-              "node.invoke",
-              gatewayOpts,
-              {
-                nodeId,
-                command: "system.run.prepare",
-                params: {
-                  command,
-                  cwd,
-                  agentId,
-                  sessionKey,
-                },
-                timeoutMs: invokeTimeoutMs,
-                idempotencyKey: crypto.randomUUID(),
-              },
-            );
-            const prepared = parsePreparedSystemRunPayload(prepareRaw?.payload);
-            if (!prepared) {
-              throw new Error("invalid system.run.prepare response");
-            }
-            const runParams = {
-              command: prepared.plan.argv,
-              rawCommand: prepared.plan.rawCommand ?? prepared.cmdText,
-              cwd: prepared.plan.cwd ?? cwd,
-              env,
-              timeoutMs: commandTimeoutMs,
-              needsScreenRecording,
-              agentId: prepared.plan.agentId ?? agentId,
-              sessionKey: prepared.plan.sessionKey ?? sessionKey,
-            };
-
-            // First attempt without approval flags.
-            try {
-              const raw = await callGatewayTool<{ payload?: unknown }>("node.invoke", gatewayOpts, {
-                nodeId,
-                command: "system.run",
-                params: runParams,
-                timeoutMs: invokeTimeoutMs,
-                idempotencyKey: crypto.randomUUID(),
-              });
-              return jsonResult(raw?.payload ?? {});
-            } catch (firstErr) {
-              const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-              if (!msg.includes("SYSTEM_RUN_DENIED: approval required")) {
-                throw firstErr;
-              }
-            }
-
-            // Node requires approval – create a pending approval request on
-            // the gateway and wait for the user to approve/deny via the UI.
-            const APPROVAL_TIMEOUT_MS = 120_000;
-            const approvalId = crypto.randomUUID();
-            const approvalResult = await callGatewayTool(
-              "exec.approval.request",
-              { ...gatewayOpts, timeoutMs: APPROVAL_TIMEOUT_MS + 5_000 },
-              {
-                id: approvalId,
-                command: prepared.cmdText,
-                commandArgv: prepared.plan.argv,
-                systemRunPlan: prepared.plan,
-                cwd: prepared.plan.cwd ?? cwd,
-                nodeId,
-                host: "node",
-                agentId: prepared.plan.agentId ?? agentId,
-                sessionKey: prepared.plan.sessionKey ?? sessionKey,
-                turnSourceChannel,
-                turnSourceTo,
-                turnSourceAccountId,
-                turnSourceThreadId,
-                timeoutMs: APPROVAL_TIMEOUT_MS,
-              },
-            );
-            const decisionRaw =
-              approvalResult && typeof approvalResult === "object"
-                ? (approvalResult as { decision?: unknown }).decision
-                : undefined;
-            const approvalDecision =
-              decisionRaw === "allow-once" || decisionRaw === "allow-always" ? decisionRaw : null;
-
-            if (!approvalDecision) {
-              if (decisionRaw === "deny") {
-                throw new Error("exec denied: user denied");
-              }
-              if (decisionRaw === undefined || decisionRaw === null) {
-                throw new Error("exec denied: approval timed out");
-              }
-              throw new Error("exec denied: invalid approval decision");
-            }
-
-            // Retry with the approval decision.
-            const raw = await callGatewayTool<{ payload?: unknown }>("node.invoke", gatewayOpts, {
-              nodeId,
-              command: "system.run",
-              params: {
-                ...runParams,
-                runId: approvalId,
-                approved: true,
-                approvalDecision,
-              },
-              timeoutMs: invokeTimeoutMs,
-              idempotencyKey: crypto.randomUUID(),
-            });
-            return jsonResult(raw?.payload ?? {});
-          }
+          case "device_health":
+          case "notifications_action":
+          case "location_get":
+          case "which":
           case "invoke": {
-            const node = readStringParam(params, "node", { required: true });
-            const nodeId = await resolveNodeId(gatewayOpts, node);
-            const invokeCommand = readStringParam(params, "invokeCommand", { required: true });
-            const invokeCommandNormalized = invokeCommand.trim().toLowerCase();
-            const dedicatedAction =
-              MEDIA_INVOKE_ACTIONS[invokeCommandNormalized as keyof typeof MEDIA_INVOKE_ACTIONS];
-            if (dedicatedAction && !options?.allowMediaInvokeCommands) {
-              throw new Error(
-                `invokeCommand "${invokeCommand}" returns media payloads and is blocked to prevent base64 context bloat; use action="${dedicatedAction}"`,
-              );
-            }
-            const invokeParamsJson =
-              typeof params.invokeParamsJson === "string" ? params.invokeParamsJson.trim() : "";
-            let invokeParams: unknown = {};
-            if (invokeParamsJson) {
-              try {
-                invokeParams = JSON.parse(invokeParamsJson);
-              } catch (err) {
-                const message = err instanceof Error ? err.message : String(err);
-                throw new Error(`invokeParamsJson must be valid JSON: ${message}`, {
-                  cause: err,
-                });
+            const node = readToolStringParam(params, "node", { required: true });
+            let command: string;
+            let commandParams: unknown = {};
+            let nodeId: string | undefined;
+            const rawInvoke = action === "invoke";
+            let invokeGatewayOpts = gatewayOpts;
+            let invokeTimeoutMs: number | undefined;
+            let requireObjectPayload = false;
+            switch (action) {
+              case "camera_ptz": {
+                const deviceId = readToolStringParam(params, "deviceId", { required: true });
+                const ptzOperation = normalizeLowercaseStringOrEmpty(params.ptzOperation);
+                if (
+                  ptzOperation !== "status" &&
+                  ptzOperation !== "set" &&
+                  ptzOperation !== "move" &&
+                  ptzOperation !== "home"
+                ) {
+                  throw new Error("ptzOperation must be status|set|move|home");
+                }
+                const panDegrees = readFiniteNumberParam(params, "panDegrees");
+                const tiltDegrees = readFiniteNumberParam(params, "tiltDegrees");
+                const zoomPercent = readFiniteNumberParam(params, "zoomPercent");
+                const hasAxes =
+                  panDegrees !== undefined ||
+                  tiltDegrees !== undefined ||
+                  zoomPercent !== undefined;
+                if ((ptzOperation === "status" || ptzOperation === "home") && hasAxes) {
+                  throw new Error(`${ptzOperation} does not accept axis values`);
+                }
+                if ((ptzOperation === "set" || ptzOperation === "move") && !hasAxes) {
+                  throw new Error(`${ptzOperation} requires at least one PTZ axis`);
+                }
+                const axes = { panDegrees, tiltDegrees, zoomPercent };
+                command = ptzOperation === "status" ? "camera.ptz.status" : "camera.ptz.control";
+                commandParams =
+                  ptzOperation === "status"
+                    ? { deviceId }
+                    : ptzOperation === "home"
+                      ? { deviceId, operation: "home" }
+                      : {
+                          deviceId,
+                          operation: ptzOperation,
+                          [ptzOperation === "set" ? "target" : "delta"]: axes,
+                        };
+                break;
               }
+              case "camera_list":
+              case "notifications_list":
+              case "device_status":
+              case "device_info":
+              case "device_permissions":
+              case "device_health": {
+                command = NODE_READ_ACTION_COMMANDS[action];
+                requireObjectPayload = true;
+                break;
+              }
+              case "notifications_action": {
+                const notificationKey = readToolStringParam(params, "notificationKey", {
+                  required: true,
+                });
+                const notificationAction = normalizeLowercaseStringOrEmpty(
+                  params.notificationAction,
+                );
+                if (
+                  notificationAction !== "open" &&
+                  notificationAction !== "dismiss" &&
+                  notificationAction !== "reply"
+                ) {
+                  throw new Error("notificationAction must be open|dismiss|reply");
+                }
+                const notificationReplyText =
+                  typeof params.notificationReplyText === "string"
+                    ? params.notificationReplyText.trim()
+                    : undefined;
+                if (notificationAction === "reply" && !notificationReplyText) {
+                  throw new Error("notificationReplyText required when notificationAction=reply");
+                }
+                command = "notifications.actions";
+                commandParams = {
+                  key: notificationKey,
+                  action: notificationAction,
+                  replyText: notificationReplyText,
+                };
+                requireObjectPayload = true;
+                break;
+              }
+              case "location_get": {
+                const maxAgeMs = readNonNegativeIntegerParam(params, "maxAgeMs");
+                const desiredAccuracy =
+                  params.desiredAccuracy === "coarse" ||
+                  params.desiredAccuracy === "balanced" ||
+                  params.desiredAccuracy === "precise"
+                    ? params.desiredAccuracy
+                    : undefined;
+                const locationTimeoutMs = readPositiveIntegerParam(params, "locationTimeoutMs");
+                const timeouts = resolveNodesToolInvokeTimeouts({
+                  input: params,
+                  gatewayOpts,
+                  operationTimeoutMs: locationTimeoutMs,
+                });
+                invokeGatewayOpts = timeouts.gatewayOpts;
+                invokeTimeoutMs = timeouts.invokeTimeoutMs;
+                command = "location.get";
+                commandParams = { maxAgeMs, desiredAccuracy, timeoutMs: locationTimeoutMs };
+                break;
+              }
+              case "which": {
+                const bins = readStringArrayParam(params, "bins", { required: true });
+                command = "system.which";
+                commandParams = { bins };
+                break;
+              }
+              case "invoke": {
+                nodeId = await resolveAgentNodeId(gatewayOpts, node);
+                const invokeCommand = readToolStringParam(params, "invokeCommand", {
+                  required: true,
+                });
+                const invokeCommandNormalized = normalizeLowercaseStringOrEmpty(invokeCommand);
+                if (BLOCKED_INVOKE_COMMANDS.has(invokeCommandNormalized)) {
+                  throw new Error(
+                    `invokeCommand "${invokeCommand}" is reserved for shell execution; call the shell exec tool with { command, host: "node", node: "${nodeId}" } instead`,
+                  );
+                }
+                const dedicatedAction = MEDIA_INVOKE_ACTIONS.get(invokeCommandNormalized);
+                if (dedicatedAction?.pathPolicy) {
+                  throw new Error(
+                    `invokeCommand "${invokeCommand}" enforces a path-allowlist policy and cannot be invoked via the generic nodes.invoke surface; use the dedicated file-transfer tool "${dedicatedAction.action}"`,
+                  );
+                }
+                if (dedicatedAction && !options?.allowMediaInvokeCommands) {
+                  throw new Error(
+                    `invokeCommand "${invokeCommand}" returns media payloads and is blocked to prevent base64 context bloat; use action="${dedicatedAction.action}"`,
+                  );
+                }
+                const invokeParamsJson =
+                  typeof params.invokeParamsJson === "string" ? params.invokeParamsJson.trim() : "";
+                if (invokeParamsJson) {
+                  try {
+                    commandParams = JSON.parse(invokeParamsJson);
+                  } catch (err) {
+                    const message = formatErrorMessage(err);
+                    throw new Error(`invokeParamsJson must be valid JSON: ${message}`, {
+                      cause: err,
+                    });
+                  }
+                }
+                const timeouts = resolveNodesToolInvokeTimeouts({
+                  input: params,
+                  gatewayOpts,
+                });
+                command = invokeCommand;
+                invokeGatewayOpts = timeouts.gatewayOpts;
+                invokeTimeoutMs = timeouts.invokeTimeoutMs;
+                break;
+              }
+              default:
+                throw new Error("Unsupported node command action");
             }
-            const invokeTimeoutMs = parseTimeoutMs(params.invokeTimeoutMs);
-            const raw = await callGatewayTool("node.invoke", gatewayOpts, {
-              nodeId,
-              command: invokeCommand,
-              params: invokeParams,
-              timeoutMs: invokeTimeoutMs,
-              idempotencyKey: crypto.randomUUID(),
-            });
-            return jsonResult(raw ?? {});
+            nodeId ??= await resolveAgentNodeId(invokeGatewayOpts, node);
+            const raw = await callNodesToolNodeInvoke<{ payload: unknown }>(
+              invokeGatewayOpts,
+              {
+                nodeId,
+                command,
+                params: commandParams,
+                ...(rawInvoke || invokeTimeoutMs !== undefined
+                  ? { timeoutMs: invokeTimeoutMs }
+                  : {}),
+                idempotencyKey: crypto.randomUUID(),
+                ...(rawInvoke && options?.agentSessionKey
+                  ? { sessionKey: options?.agentSessionKey }
+                  : {}),
+              },
+              rawInvoke ? { rawInvoke: true } : undefined,
+            );
+            if (rawInvoke) {
+              return jsonResult(raw ?? {});
+            }
+            const payload =
+              raw && typeof raw === "object" && Object.hasOwn(raw, "payload") ? raw.payload : {};
+            return jsonResult(
+              requireObjectPayload && (payload === null || typeof payload !== "object")
+                ? {}
+                : payload,
+            );
           }
           default:
             throw new Error(`Unknown action: ${action}`);
         }
       } catch (err) {
-        const nodeLabel =
-          typeof params.node === "string" && params.node.trim() ? params.node.trim() : "auto";
-        const gatewayLabel =
-          gatewayOpts.gatewayUrl && gatewayOpts.gatewayUrl.trim()
-            ? gatewayOpts.gatewayUrl.trim()
-            : "default";
+        const nodeLabel = normalizeOptionalString(params.node) ?? "auto";
         const agentLabel = agentId ?? "unknown";
-        let message = err instanceof Error ? err.message : String(err);
-        if (action === "invoke" && isPairingRequiredMessage(message)) {
-          const requestId = extractPairingRequestId(message);
+        let message = formatErrorMessage(err);
+        const pairing =
+          action === "invoke" || action === "which"
+            ? readConnectPairingRequiredMessage(message)
+            : null;
+        if (pairing) {
+          const requestId = pairing.requestId ?? null;
           const approveHint = requestId
             ? `Approve pairing request ${requestId} and retry.`
             : "Approve the pending pairing request and retry.";
           message = `pairing required before node invoke. ${approveHint}`;
         }
-        throw new Error(
-          `agent=${agentLabel} node=${nodeLabel} gateway=${gatewayLabel} action=${action}: ${message}`,
-          { cause: err },
-        );
+        throw new Error(`agent=${agentLabel} node=${nodeLabel} action=${action}: ${message}`, {
+          cause: err,
+        });
       }
     },
   };
 }
-
-const DEFAULT_PHOTOS_LIMIT = 1;
-const MAX_PHOTOS_LIMIT = 20;
-const DEFAULT_PHOTOS_MAX_WIDTH = 1600;
-const DEFAULT_PHOTOS_QUALITY = 0.85;

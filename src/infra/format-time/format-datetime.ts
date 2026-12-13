@@ -1,32 +1,63 @@
-/**
- * Centralized date/time formatting utilities.
- *
- * All formatters are timezone-aware, using Intl.DateTimeFormat.
- * Consolidates duplicated formatUtcTimestamp / formatZonedTimestamp / resolveExplicitTimezone
- * that previously lived in envelope.ts and session-updates.ts.
- */
+let validatedTimezone: string | undefined;
+let timeZoneDayKeyFormatter: { timeZone: string; formatter: Intl.DateTimeFormat } | undefined;
 
 /**
  * Validate an IANA timezone string. Returns the string if valid, undefined otherwise.
  */
 export function resolveTimezone(value: string): string | undefined {
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: value }).format(new Date());
+    if (value !== validatedTimezone) {
+      Intl.DateTimeFormat("en-US", { timeZone: value });
+      validatedTimezone = value;
+    }
     return value;
   } catch {
     return undefined;
   }
 }
 
-export type FormatTimestampOptions = {
+/** A device's named zone can follow daylight saving; a numeric offset cannot. */
+export function resolveReportedTimeZone(value: unknown): string | undefined {
+  return typeof value === "string" && value && !/^[+-]/.test(value)
+    ? resolveTimezone(value)
+    : undefined;
+}
+
+/** Build a stable YYYY-MM-DD formatter for instants in one IANA timezone. */
+export function createTimeZoneDayKeyFormatter(timeZone: string): (date: Date) => string {
+  // Only explicit zones are retained; default zones capture the current host state.
+  const formatter =
+    typeof timeZone === "string" && timeZoneDayKeyFormatter?.timeZone === timeZone
+      ? timeZoneDayKeyFormatter.formatter
+      : new Intl.DateTimeFormat("en-US-u-ca-iso8601-nu-latn", {
+          timeZone,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        });
+  if (typeof timeZone === "string") {
+    timeZoneDayKeyFormatter = { timeZone, formatter };
+  }
+  return (date) => {
+    const parts = formatter.formatToParts(date);
+    const pick = (type: "year" | "month" | "day") =>
+      parts.find((part) => part.type === type)?.value;
+    const year = pick("year");
+    const month = pick("month");
+    const day = pick("day");
+    if (!year || !month || !day) {
+      throw new Error("Intl.DateTimeFormat omitted required calendar-day parts");
+    }
+    return `${year.padStart(4, "0")}-${month}-${day}`;
+  };
+}
+
+type FormatTimestampOptions = {
   /** Include seconds in the output. Default: false */
   displaySeconds?: boolean;
 };
 
-export type FormatZonedTimestampOptions = FormatTimestampOptions & {
-  /** IANA timezone string (e.g., 'America/New_York'). Default: system timezone */
-  timeZone?: string;
-};
+let zonedTimestampFormatter: { key: string; formatter: Intl.DateTimeFormat } | undefined;
 
 /**
  * Format a Date as a UTC timestamp string.
@@ -57,38 +88,47 @@ export function formatUtcTimestamp(date: Date, options?: FormatTimestampOptions)
  */
 export function formatZonedTimestamp(
   date: Date,
-  options?: FormatZonedTimestampOptions,
+  options?: FormatTimestampOptions & {
+    /** IANA timezone string (e.g., 'America/New_York'). Default: system timezone */
+    timeZone?: string;
+    /** Include an abbreviated weekday before the date. Default: false */
+    displayWeekday?: boolean;
+  },
 ): string | undefined {
-  const intlOptions: Intl.DateTimeFormatOptions = {
-    timeZone: options?.timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZoneName: "short",
-  };
-  if (options?.displaySeconds) {
-    intlOptions.second = "2-digit";
-  }
-  const parts = new Intl.DateTimeFormat("en-US", intlOptions).formatToParts(date);
-  const pick = (type: string) => parts.find((part) => part.type === type)?.value;
-  const yyyy = pick("year");
-  const mm = pick("month");
-  const dd = pick("day");
-  const hh = pick("hour");
-  const min = pick("minute");
-  const sec = options?.displaySeconds ? pick("second") : undefined;
-  const tz = [...parts]
-    .toReversed()
-    .find((part) => part.type === "timeZoneName")
-    ?.value?.trim();
-  if (!yyyy || !mm || !dd || !hh || !min) {
+  try {
+    const { timeZone, displaySeconds = false, displayWeekday = false } = options ?? {};
+    const key = `${timeZone}|${displaySeconds}|${displayWeekday}`;
+    // Keep only the most recent explicit-zone formatter. An omitted zone must
+    // follow the current host timezone, which Intl captures at construction.
+    let formatter =
+      timeZone !== undefined && zonedTimestampFormatter?.key === key
+        ? zonedTimestampFormatter.formatter
+        : undefined;
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+        timeZoneName: "short",
+        second: displaySeconds ? "2-digit" : undefined,
+        weekday: displayWeekday ? "short" : undefined,
+      });
+      if (timeZone !== undefined) {
+        zonedTimestampFormatter = { key, formatter };
+      }
+    }
+    const parts = Object.fromEntries(
+      formatter.formatToParts(date).map(({ type, value }) => [type, value]),
+    );
+    const { year, month, day, hour, minute, second, weekday } = parts;
+    const seconds = displaySeconds ? `:${second}` : "";
+    const prefix = displayWeekday ? `${weekday} ` : "";
+    return `${prefix}${year}-${month}-${day} ${hour}:${minute}${seconds} ${parts.timeZoneName}`;
+  } catch {
     return undefined;
   }
-  if (options?.displaySeconds && sec) {
-    return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec}${tz ? ` ${tz}` : ""}`;
-  }
-  return `${yyyy}-${mm}-${dd} ${hh}:${min}${tz ? ` ${tz}` : ""}`;
 }

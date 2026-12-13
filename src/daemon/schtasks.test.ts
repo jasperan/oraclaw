@@ -1,318 +1,491 @@
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { encodeWindowsLauncherScript } from "../infra/windows-launcher-encoding.js";
+import { assertDaemonRuntimePinDefinition } from "./runtime-pin-state.js";
 import {
-  deriveScheduledTaskRuntimeStatus,
-  parseSchtasksQuery,
+  buildHiddenLauncherScript,
+  buildTaskScript,
+  buildStartupLauncherScript,
   readScheduledTaskCommand,
+  resolveStartupEntryPaths,
   resolveTaskScriptPath,
-} from "./schtasks.js";
+} from "./schtasks-layout.js";
+import { isScheduledTaskEnabled, readScheduledTaskRuntime } from "./schtasks-runtime.js";
+import { hasGatewayServiceLauncherOverride } from "./service-types.js";
 
-describe("schtasks runtime parsing", () => {
-  it.each(["Ready", "Running"])("parses %s status", (status) => {
-    const output = [
-      "TaskName: \\OpenClaw Gateway",
-      `Status: ${status}`,
-      "Last Run Time: 1/8/2026 1:23:45 AM",
-      "Last Run Result: 0x0",
-    ].join("\r\n");
-    expect(parseSchtasksQuery(output)).toEqual({
-      status,
-      lastRunTime: "1/8/2026 1:23:45 AM",
-      lastRunResult: "0x0",
-    });
-  });
+const resolveWindowsOemEncodingMock = vi.hoisted(() => vi.fn((): string | null => null));
+const spawnSync = vi.hoisted(() => vi.fn());
+const temporary = useAutoCleanupTempDirTracker(afterEach);
+
+vi.mock("node:child_process", async () => ({
+  ...(await vi.importActual<typeof import("node:child_process")>("node:child_process")),
+  spawnSync,
+}));
+
+vi.mock("../infra/windows-encoding.js", async () => {
+  const actual = await vi.importActual<typeof import("../infra/windows-encoding.js")>(
+    "../infra/windows-encoding.js",
+  );
+  return {
+    ...actual,
+    resolveWindowsOemCodePage: () => 437,
+    resolveWindowsOemEncoding: () => resolveWindowsOemEncodingMock(),
+  };
 });
 
-describe("scheduled task runtime derivation", () => {
-  it("treats Running + 0x41301 as running", () => {
-    expect(
-      deriveScheduledTaskRuntimeStatus({
-        status: "Running",
-        lastRunResult: "0x41301",
-      }),
-    ).toEqual({ status: "running" });
-  });
-
-  it("treats Running + decimal 267009 as running", () => {
-    expect(
-      deriveScheduledTaskRuntimeStatus({
-        status: "Running",
-        lastRunResult: "267009",
-      }),
-    ).toEqual({ status: "running" });
-  });
-
-  it("treats Running without numeric result as unknown", () => {
-    expect(
-      deriveScheduledTaskRuntimeStatus({
-        status: "Running",
-      }),
-    ).toEqual({
-      status: "unknown",
-      detail: "Task status is locale-dependent and no numeric Last Run Result was available.",
-    });
-  });
-
-  it("treats non-running result codes as stopped", () => {
-    expect(
-      deriveScheduledTaskRuntimeStatus({
-        status: "Running",
-        lastRunResult: "0x0",
-      }),
-    ).toEqual({
-      status: "stopped",
-      detail: "Task Last Run Result=0x0; treating as not running.",
-    });
-  });
-
-  it("detects running via result code when status is localized (German)", () => {
-    expect(
-      deriveScheduledTaskRuntimeStatus({
-        status: "Wird ausgeführt",
-        lastRunResult: "0x41301",
-      }),
-    ).toEqual({ status: "running" });
-  });
-
-  it("detects running via result code when status is localized (French)", () => {
-    expect(
-      deriveScheduledTaskRuntimeStatus({
-        status: "En cours",
-        lastRunResult: "267009",
-      }),
-    ).toEqual({ status: "running" });
-  });
-
-  it("treats localized status as stopped when result code is not a running code", () => {
-    expect(
-      deriveScheduledTaskRuntimeStatus({
-        status: "Wird ausgeführt",
-        lastRunResult: "0x0",
-      }),
-    ).toEqual({
-      status: "stopped",
-      detail: "Task Last Run Result=0x0; treating as not running.",
-    });
-  });
-
-  it("treats localized status without result code as unknown", () => {
-    expect(
-      deriveScheduledTaskRuntimeStatus({
-        status: "Wird ausgeführt",
-      }),
-    ).toEqual({
-      status: "unknown",
-      detail: "Task status is locale-dependent and no numeric Last Run Result was available.",
-    });
-  });
+beforeEach(() => {
+  spawnSync.mockReset();
+  resolveWindowsOemEncodingMock.mockReset();
+  resolveWindowsOemEncodingMock.mockReturnValue(null);
 });
 
-describe("resolveTaskScriptPath", () => {
-  it.each([
-    {
-      name: "uses default path when OPENCLAW_PROFILE is unset",
-      env: { USERPROFILE: "C:\\Users\\test" },
-      expected: path.join("C:\\Users\\test", ".openclaw", "gateway.cmd"),
-    },
-    {
-      name: "uses profile-specific path when OPENCLAW_PROFILE is set to a custom value",
-      env: { USERPROFILE: "C:\\Users\\test", OPENCLAW_PROFILE: "jbphoenix" },
-      expected: path.join("C:\\Users\\test", ".openclaw-jbphoenix", "gateway.cmd"),
-    },
-    {
-      name: "prefers OPENCLAW_STATE_DIR over profile-derived defaults",
-      env: {
-        USERPROFILE: "C:\\Users\\test",
-        OPENCLAW_PROFILE: "rescue",
-        OPENCLAW_STATE_DIR: "C:\\State\\openclaw",
-      },
-      expected: path.join("C:\\State\\openclaw", "gateway.cmd"),
-    },
-    {
-      name: "falls back to HOME when USERPROFILE is not set",
-      env: { HOME: "/home/test", OPENCLAW_PROFILE: "default" },
-      expected: path.join("/home/test", ".openclaw", "gateway.cmd"),
-    },
-  ])("$name", ({ env, expected }) => {
-    expect(resolveTaskScriptPath(env)).toBe(expected);
+afterEach(() => vi.restoreAllMocks());
+
+const inspectionError = "Effective Scheduled Task service command could not be inspected.";
+type RegisteredAction = { type: number; path: string; arguments: string; workingDirectory: string };
+function taskAction(pathname: string, args = "", workingDirectory = ""): RegisteredAction {
+  return { type: 0, path: pathname, arguments: args, workingDirectory };
+}
+function mockRegisteredTask(
+  actions: RegisteredAction[],
+  taskPath = "\\OpenClaw Gateway",
+  state = 4,
+) {
+  spawnSync.mockReturnValue({ status: 0, stdout: JSON.stringify({ taskPath, state, actions }) });
+}
+function effectiveCommand(env: Parameters<typeof readScheduledTaskCommand>[0]) {
+  return readScheduledTaskCommand(env, { requireEffective: true, requireLoaded: true });
+}
+function mockLauncherFiles(files: Map<string, string | Buffer>, fallback?: string) {
+  return vi.spyOn(fs, "readFile").mockImplementation(async (pathname) => {
+    if (typeof pathname !== "string") {
+      throw new TypeError("Test launcher paths must be strings");
+    }
+    const content = files.get(pathname) ?? fallback;
+    if (content === undefined) {
+      throw Object.assign(new Error("Missing test launcher"), { code: "ENOENT" });
+    }
+    return Buffer.from(content);
   });
-});
+}
+const backupArguments = [
+  "C:\\Node\\node.exe",
+  "C:\\OtherInstall\\openclaw.mjs",
+  "gateway",
+  "--port",
+  "19789",
+];
+const backupCommand = '"C:\\Node\\node.exe" "C:\\OtherInstall\\openclaw.mjs" gateway --port 19789';
 
 describe("readScheduledTaskCommand", () => {
-  async function withScheduledTaskScript(
-    options: {
-      scriptLines?: string[];
-      env?:
-        | Record<string, string | undefined>
-        | ((tmpDir: string) => Record<string, string | undefined>);
-    },
-    run: (env: Record<string, string | undefined>) => Promise<void>,
-  ) {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-schtasks-test-"));
-    try {
-      const extraEnv = typeof options.env === "function" ? options.env(tmpDir) : options.env;
-      const env = {
-        USERPROFILE: tmpDir,
-        OPENCLAW_PROFILE: "default",
-        ...extraEnv,
-      };
-      if (options.scriptLines) {
-        const scriptPath = resolveTaskScriptPath(env);
-        await fs.mkdir(path.dirname(scriptPath), { recursive: true });
-        await fs.writeFile(scriptPath, options.scriptLines.join("\r\n"), "utf8");
-      }
-      await run(env);
-    } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true });
-    }
-  }
-
-  it("parses script with quoted arguments containing spaces", async () => {
-    await withScheduledTaskScript(
-      {
-        // Use forward slashes which work in Windows cmd and avoid escape parsing issues.
-        scriptLines: ["@echo off", '"C:/Program Files/Node/node.exe" gateway.js'],
-      },
-      async (env) => {
-        const result = await readScheduledTaskCommand(env);
-        expect(result).toEqual({
-          programArguments: ["C:/Program Files/Node/node.exe", "gateway.js"],
-        });
-      },
-    );
+  it("reads a direct registered executable without inventing a launcher", async () => {
+    const action = {
+      path: "C:\\OpenClaw\\openclaw.exe",
+      arguments: 'gateway run --label "literal ^! label"',
+    };
+    const taskName = "\\Custom\\Gateway";
+    mockRegisteredTask([taskAction(action.path, action.arguments, "C:\\OpenClaw")], taskName);
+    const env = { USERPROFILE: "C:\\Users\\test", OPENCLAW_WINDOWS_TASK_NAME: taskName };
+    const readFile = vi.spyOn(fs, "readFile");
+    const onEffectiveExecutable = vi.fn();
+    await expect(
+      readScheduledTaskCommand(env, {
+        requireEffective: true,
+        requireLoaded: true,
+        onEffectiveExecutable,
+      }),
+    ).resolves.toEqual({
+      programArguments: [action.path, "gateway", "run", "--label", "literal ^! label"],
+      workingDirectory: "C:\\OpenClaw",
+    });
+    expect(onEffectiveExecutable).toHaveBeenCalledExactlyOnceWith(action.path);
+    await expect(readScheduledTaskRuntime(env, { requireLoaded: true })).resolves.toMatchObject({
+      status: "unknown",
+      state: "Running",
+    });
+    expect(readFile).not.toHaveBeenCalled();
   });
 
-  it("returns null when script does not exist", async () => {
-    await withScheduledTaskScript({}, async (env) => {
-      const result = await readScheduledTaskCommand(env);
-      expect(result).toBeNull();
+  it.each(["environment expansion", "ambiguous quotes"] as const)(
+    "does not report a direct executable command with %s",
+    async (kind) => {
+      const action = taskAction(
+        "C:\\Node\\node.exe",
+        kind === "environment expansion"
+          ? '"%OPENCLAW_HOME%\\openclaw.mjs" gateway'
+          : '"C:\\OpenClaw\\openclaw.mjs gateway',
+      );
+      mockRegisteredTask([action], "\\Custom\\Gateway");
+      await expect(
+        readScheduledTaskCommand(
+          { OPENCLAW_WINDOWS_TASK_NAME: "\\Custom\\Gateway" },
+          { requireLoaded: true },
+        ),
+      ).rejects.toThrow(inspectionError);
+    },
+  );
+
+  it.each([
+    "cmd",
+    "cmd executable",
+    "wscript executable",
+    "current vbs",
+    "published vbs",
+    "legacy vbs",
+  ] as const)(
+    "reads the registered custom task action instead of the canonical launcher (%s)",
+    async (kind) => {
+      const taskName = "\\OpenClaw Gateway Backup";
+      const scriptPath = "C:\\Services\\Backup\\gateway.cmd";
+      const launcherPath =
+        kind === "cmd"
+          ? scriptPath
+          : kind === "cmd executable"
+            ? "C:\\Windows\\System32\\cmd.exe"
+            : "C:\\Services\\Backup\\gateway.vbs";
+      mockRegisteredTask(
+        [
+          taskAction(
+            kind === "wscript executable" ? "C:\\Windows\\System32\\wscript.exe" : launcherPath,
+            kind === "cmd executable"
+              ? `/d /s /c ""${scriptPath}""`
+              : kind === "wscript executable"
+                ? `"${launcherPath}"`
+                : "",
+            "C:\\Services\\Backup",
+          ),
+        ],
+        taskName,
+        3,
+      );
+      const files = new Map<string, string>([
+        [
+          scriptPath,
+          [
+            "@echo off",
+            'set "OPENCLAW_PROFILE=default"',
+            'set "OPENCLAW_WINDOWS_TASK_NAME=OpenClaw Gateway Backup"',
+            'set "OPENCLAW_STATE_DIR=C:\\Services\\Backup"',
+            'set "OPENCLAW_CONFIG_PATH=C:\\Services\\Backup\\openclaw.json"',
+            'cd /d "C:\\Services\\Backup"',
+            `${backupCommand} < NUL`,
+          ].join("\r\n"),
+        ],
+      ]);
+      if (kind !== "cmd") {
+        files.set(
+          launcherPath,
+          kind === "current vbs"
+            ? buildHiddenLauncherScript({ scriptPath, taskSupervisor: true })
+            : kind === "published vbs"
+              ? `WScript.Quit CreateObject("WScript.Shell").Run("""${scriptPath}""", 0, True)\r\n`
+              : `CreateObject("WScript.Shell").Run """${scriptPath}""", 0, False\r\n`,
+        );
+      }
+      const readFile = mockLauncherFiles(
+        files,
+        '@echo off\r\n"C:\\Node\\node.exe" "C:\\DefaultInstall\\openclaw.mjs" gateway --port 18789\r\n',
+      );
+      const captured: string[] = [];
+      const onEffectiveExecutable = vi.fn();
+      await expect(
+        readScheduledTaskCommand(
+          { USERPROFILE: "C:\\Users\\test", OPENCLAW_WINDOWS_TASK_NAME: taskName },
+          {
+            requireEffective: true,
+            requireLoaded: true,
+            onLauncherContent: (content) => captured.push(content),
+            onEffectiveExecutable,
+          },
+        ),
+      ).resolves.toMatchObject({
+        programArguments: backupArguments,
+        workingDirectory: "C:\\Services\\Backup",
+        sourcePath: scriptPath,
+        environment: {
+          OPENCLAW_PROFILE: "default",
+          OPENCLAW_STATE_DIR: "C:\\Services\\Backup",
+          OPENCLAW_CONFIG_PATH: "C:\\Services\\Backup\\openclaw.json",
+        },
+      });
+      expect(readFile).toHaveBeenCalledWith(scriptPath);
+      expect(onEffectiveExecutable).toHaveBeenCalledExactlyOnceWith(backupArguments[0]);
+      expect(captured).toHaveLength(kind === "cmd" || kind === "cmd executable" ? 1 : 2);
+      expect(captured.at(-1)).toContain("OtherInstall");
+    },
+  );
+
+  it.each([
+    ["canonical inherited cwd", "C:\\Services\\Gateway", false],
+    ["canonical cwd spelling", "c:/services/gateway", false],
+    ["authored script cd", "C:\\Services\\Gateway", false, "D:\\Agent Workspace"],
+    ["operator inherited cwd", "D:\\Operator", true],
+    ["legacy action with native cwd", "C:\\Services\\Gateway", true, undefined, true],
+  ] satisfies [string, string, boolean, string?, boolean?][])(
+    "keeps runtime pins bound to the script with %s",
+    async (_label, nativeCwd, overridden, scriptCwd?: string, directScript?: boolean) => {
+      const scriptPath = "C:\\Services\\Gateway\\gateway.cmd";
+      const env = { OPENCLAW_TASK_SCRIPT: scriptPath };
+      const action = taskAction(
+        directScript ? scriptPath : "C:\\Windows\\System32\\cmd.exe",
+        directScript ? "" : `/d /s /c ""${scriptPath}""`,
+        nativeCwd,
+      );
+      mockRegisteredTask([action]);
+      const script = [
+        "@echo off",
+        ...(scriptCwd ? [`cd /d "${scriptCwd}"`] : []),
+        '"C:\\Node\\node.exe" "C:\\OpenClaw\\openclaw.mjs" gateway --port 18789 < NUL',
+      ].join("\r\n");
+      const files = new Map([[scriptPath, script]]);
+      mockLauncherFiles(files);
+      const authored = await readScheduledTaskCommand(env, { requireEffective: true });
+      expect(authored).not.toBeNull();
+      if (!authored) {
+        throw new Error("Missing authored task command");
+      }
+      const effective = await effectiveCommand(env);
+      expect(effective?.workingDirectory).toBe(scriptCwd ?? nativeCwd);
+      expect(() => assertDaemonRuntimePinDefinition(authored, effective)).not.toThrow();
+      expect(hasGatewayServiceLauncherOverride(effective)).toBe(overridden);
+      if (scriptCwd) {
+        files.set(scriptPath, script.replace(scriptCwd, "D:\\Changed Workspace"));
+        const changed = await effectiveCommand(env);
+        expect(() => assertDaemonRuntimePinDefinition(authored, changed)).toThrow(
+          "readback differs",
+        );
+      }
+    },
+  );
+
+  async function writeScheduledTaskScript(lines: string[], encoding: "utf8" | "gbk" = "utf8") {
+    const tmpDir = temporary.make("openclaw-schtasks-test-");
+    const env = {
+      USERPROFILE: tmpDir,
+      OPENCLAW_PROFILE: "default",
+    };
+    const scriptPath = resolveTaskScriptPath(env);
+    const script = ["@echo off", ...lines].join("\r\n");
+    await fs.mkdir(path.dirname(scriptPath), { recursive: true });
+    let scriptBytes: Buffer = Buffer.from(script, "utf8");
+    if (encoding === "gbk") {
+      resolveWindowsOemEncodingMock.mockReturnValueOnce("gbk");
+      scriptBytes = encodeWindowsLauncherScript({ format: "cmd", content: script });
+    }
+    await fs.writeFile(scriptPath, scriptBytes);
+    return env;
+  }
+
+  it("reads back GBK launchers whose bytes are also valid UTF-8 (隆) without corruption", async () => {
+    const env = await writeScheduledTaskScript(
+      ['cd /d "C:\\Users\\隆\\.openclaw"', "node gateway.js"],
+      "gbk",
+    );
+    expect(await readScheduledTaskCommand(env)).toEqual({
+      programArguments: ["node", "gateway.js"],
+      workingDirectory: "C:\\Users\\隆\\.openclaw",
+      sourcePath: resolveTaskScriptPath(env),
     });
   });
 
-  it("returns null when script has no command", async () => {
-    await withScheduledTaskScript(
-      { scriptLines: ["@echo off", "rem This is just a comment"] },
-      async (env) => {
-        const result = await readScheduledTaskCommand(env);
+  it("inspects a generated launcher with a trailing-backslash cwd and argument", async () => {
+    const workingDirectory = "C:\\Program Files\\OpenClaw\\";
+    const programArguments = ["node.exe", "gateway.js", workingDirectory, "SENTINEL-NEXT", ""];
+    const env = await writeScheduledTaskScript([
+      buildTaskScript({ workingDirectory, programArguments }),
+    ]);
+    await expect(readScheduledTaskCommand(env, { requireEffective: true })).resolves.toMatchObject({
+      workingDirectory,
+      programArguments,
+    });
+  });
+
+  it.each([
+    "node gateway.js & node another.js",
+    'node gateway.js --msg "a\\" >b" >out',
+    'node gateway.js >> "C:\\Logs\\gateway.log"2>&1',
+    '"%NODE_EXE%" gateway.js < NUL',
+    "node gateway.js !WORKSPACE! < NUL",
+    'cd /d "%WORKSPACE%"\r\nnode gateway.js < NUL',
+  ])("rejects an ambiguous effective launcher body: %s", async (body) => {
+    const env = await writeScheduledTaskScript([body]);
+    await expect(readScheduledTaskCommand(env, { requireEffective: true })).rejects.toThrow(
+      inspectionError,
+    );
+  });
+
+  function mockWindowsLauncherFiles() {
+    const env = { USERPROFILE: "C:\\Users\\test", OPENCLAW_PROFILE: "default" };
+    const files = new Map<string, string | Buffer>([
+      [resolveTaskScriptPath(env), "@echo off\r\nnode gateway.js\r\n"],
+    ]);
+    mockLauncherFiles(files);
+    return { env, files };
+  }
+
+  it.each([false, true])(
+    "uses Startup fallback only after proven registration absence (installed: %s)",
+    async (startup) => {
+      const { env, files } = mockWindowsLauncherFiles();
+      if (startup) {
+        const startupPath = resolveStartupEntryPaths(env)[0]!;
+        files.set(
+          startupPath,
+          buildStartupLauncherScript({ scriptPath: resolveTaskScriptPath(env) }),
+        );
+      }
+      spawnSync.mockReturnValue({ status: 1, stdout: "-2147024894", stderr: "" });
+      const result = await effectiveCommand(env);
+      if (startup) {
+        expect(result).toMatchObject({
+          programArguments: ["node", "gateway.js"],
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      } else {
         expect(result).toBeNull();
-      },
+      }
+      spawnSync.mockReturnValue({ status: 2, stdout: "-2147024891", stderr: "" });
+      await expect(effectiveCommand(env)).rejects.toThrow(inspectionError);
+    },
+  );
+
+  it.each(["legacy vbs", "conflicting wrappers"] as const)(
+    "reads the actual generated Startup target (%s)",
+    async (kind) => {
+      const { env, files } = mockWindowsLauncherFiles();
+      files.set(resolveTaskScriptPath(env), "@echo off\r\nnode stale-canonical.js\r\n");
+      const scriptPath = "C:\\Services\\Backup\\gateway.cmd";
+      const otherPath = "C:\\Services\\Other\\gateway.cmd";
+      const startupPaths = resolveStartupEntryPaths(env);
+      const writeLauncher = (extension: "cmd" | "vbs", target: string) => {
+        const startupPath = startupPaths.find((pathname) => pathname.endsWith(`.${extension}`))!;
+        const content =
+          extension === "cmd"
+            ? buildStartupLauncherScript({ scriptPath: target })
+            : kind === "legacy vbs"
+              ? `CreateObject("WScript.Shell").Run """${target}""", 0, False\r\n`
+              : buildHiddenLauncherScript({ scriptPath: target });
+        files.set(startupPath, encodeWindowsLauncherScript({ format: extension, content }));
+      };
+      if (kind === "conflicting wrappers") {
+        writeLauncher("cmd", scriptPath);
+      }
+      writeLauncher("vbs", kind === "conflicting wrappers" ? otherPath : scriptPath);
+      spawnSync.mockReturnValue({ status: 1, stdout: "-2147024894", stderr: "" });
+      for (const pathname of [scriptPath, otherPath]) {
+        files.set(pathname, `@echo off\r\n${backupCommand}\r\n`);
+      }
+      const result = effectiveCommand(env);
+      if (kind === "conflicting wrappers") {
+        await expect(result).rejects.toThrow(inspectionError);
+      } else {
+        await expect(result).resolves.toMatchObject({
+          sourcePath: scriptPath,
+          programArguments: backupArguments,
+        });
+      }
+    },
+  );
+
+  it.each([
+    "multiple actions",
+    "action arguments",
+    "root-relative action (backslash)",
+    "saved name changed",
+    "unrecognized vbs",
+  ] as const)("rejects strict registered command inspection when %s", async (kind) => {
+    const scriptPath = "C:\\Services\\Backup\\gateway.cmd";
+    const action = taskAction(
+      kind === "unrecognized vbs"
+        ? "C:\\Services\\Backup\\gateway.vbs"
+        : kind === "root-relative action (backslash)"
+          ? "\\gateway.cmd"
+          : scriptPath,
+      kind === "action arguments" ? "extra" : "",
+    );
+    mockRegisteredTask(
+      kind === "multiple actions" ? [action, action] : [action],
+      "\\OpenClaw Gateway Backup",
+      3,
+    );
+
+    vi.spyOn(fs, "readFile").mockResolvedValue(
+      Buffer.from(
+        kind === "unrecognized vbs"
+          ? `${buildHiddenLauncherScript({ scriptPath })}WScript.Echo "extra executable statement"\r\n`
+          : [
+              "@echo off",
+              `set "OPENCLAW_WINDOWS_TASK_NAME=${kind === "saved name changed" ? "Other Task" : "OpenClaw Gateway Backup"}"`,
+              'set "OPENCLAW_PROFILE=default"',
+              "node gateway.js",
+            ].join("\r\n"),
+      ),
+    );
+    await expect(
+      effectiveCommand({
+        USERPROFILE: "C:\\Users\\test",
+        OPENCLAW_PROFILE: "default",
+        OPENCLAW_WINDOWS_TASK_NAME: "OpenClaw Gateway Backup",
+      }),
+    ).rejects.toThrow(inspectionError);
+  });
+
+  it.each([
+    'gateway.js>>"C:\\Logs\\out log" 2>&1<NUL',
+    'gateway.js < NUL >> "%USERPROFILE%\\.openclaw\\logs\\gateway-stdout.log" 2>&1',
+  ])("preserves arguments beside quoted or attached operators: %s", async (line) => {
+    const env = await writeScheduledTaskScript([`node ${line}`]);
+    const result = await readScheduledTaskCommand(env, { requireEffective: true });
+    expect(result?.programArguments).toEqual(["node", "gateway.js"]);
+  });
+
+  it("preserves unquoted redirect expansion boundaries", async () => {
+    const target = "%OPENCLAW_TEST_LOG_PATH%";
+    const env = await writeScheduledTaskScript([
+      'set "OPENCLAW_TEST_LOG_PATH=C:\\Logs\\gateway output.log"',
+      `node gateway.js --port 18789 < NUL >> ${target} 2>&1`,
+    ]);
+    const result = await readScheduledTaskCommand(env);
+    expect(result?.programArguments).toEqual([
+      "node",
+      "gateway.js",
+      "--port",
+      "18789",
+      "<",
+      "NUL",
+      ">>",
+      target,
+      "2>&1",
+    ]);
+    await expect(readScheduledTaskCommand(env, { requireEffective: true })).rejects.toThrow(
+      inspectionError,
     );
   });
 
-  it("parses full script with all components", async () => {
-    await withScheduledTaskScript(
-      {
-        scriptLines: [
-          "@echo off",
-          "rem OpenClaw Gateway",
-          "cd /d C:\\Projects\\openclaw",
-          "set NODE_ENV=production",
-          "set OPENCLAW_PORT=18789",
-          "node gateway.js --verbose",
-        ],
-      },
-      async (env) => {
-        const result = await readScheduledTaskCommand(env);
-        expect(result).toEqual({
-          programArguments: ["node", "gateway.js", "--verbose"],
-          workingDirectory: "C:\\Projects\\openclaw",
-          environment: {
-            NODE_ENV: "production",
-            OPENCLAW_PORT: "18789",
-          },
-        });
-      },
-    );
+  it.each([
+    [">out 2>&", [">out", "2>&"]],
+    ['--msg "a >b', ["--msg", "a >b"]],
+    [">out >>>next", [">out", ">>>next"]],
+    [">out 2>&12", [">out", "2>&12"]],
+    ['--msg "a\\" >b" >out', ["--msg", 'a" >b', ">out"]],
+    ["--port 18789>out", ["--port", "18789>out"]],
+  ])("keeps the whole ambiguous launcher command: %s", async (tail, args) => {
+    const env = await writeScheduledTaskScript([`node gateway.js ${tail}`]);
+    expect((await readScheduledTaskCommand(env))?.programArguments).toEqual([
+      "node",
+      "gateway.js",
+      ...args,
+    ]);
   });
+});
 
-  it("parses command with Windows backslash paths", async () => {
-    await withScheduledTaskScript(
-      {
-        scriptLines: [
-          "@echo off",
-          '"C:\\Program Files\\nodejs\\node.exe" C:\\Users\\test\\AppData\\Roaming\\npm\\node_modules\\openclaw\\dist\\index.js gateway --port 18789',
-        ],
-      },
-      async (env) => {
-        const result = await readScheduledTaskCommand(env);
-        expect(result).toEqual({
-          programArguments: [
-            "C:\\Program Files\\nodejs\\node.exe",
-            "C:\\Users\\test\\AppData\\Roaming\\npm\\node_modules\\openclaw\\dist\\index.js",
-            "gateway",
-            "--port",
-            "18789",
-          ],
-        });
-      },
-    );
+it("refuses to infer enable policy from a stopped task", async () => {
+  spawnSync.mockReturnValue({
+    status: 0,
+    stdout: JSON.stringify({ state: 3, enabled: "false" }),
+    stderr: "",
   });
-
-  it("preserves UNC paths in command arguments", async () => {
-    await withScheduledTaskScript(
-      {
-        scriptLines: [
-          "@echo off",
-          '"\\\\fileserver\\OpenClaw Share\\node.exe" "\\\\fileserver\\OpenClaw Share\\dist\\index.js" gateway --port 18789',
-        ],
-      },
-      async (env) => {
-        const result = await readScheduledTaskCommand(env);
-        expect(result).toEqual({
-          programArguments: [
-            "\\\\fileserver\\OpenClaw Share\\node.exe",
-            "\\\\fileserver\\OpenClaw Share\\dist\\index.js",
-            "gateway",
-            "--port",
-            "18789",
-          ],
-        });
-      },
-    );
-  });
-
-  it("reads script from OPENCLAW_STATE_DIR override", async () => {
-    await withScheduledTaskScript(
-      {
-        env: (tmpDir) => ({ OPENCLAW_STATE_DIR: path.join(tmpDir, "custom-state") }),
-        scriptLines: ["@echo off", "node gateway.js --from-state-dir"],
-      },
-      async (env) => {
-        const result = await readScheduledTaskCommand(env);
-        expect(result).toEqual({
-          programArguments: ["node", "gateway.js", "--from-state-dir"],
-        });
-      },
-    );
-  });
-
-  it("parses quoted set assignments with escaped metacharacters", async () => {
-    await withScheduledTaskScript(
-      {
-        scriptLines: [
-          "@echo off",
-          'set "OC_AMP=left & right"',
-          'set "OC_PIPE=a | b"',
-          'set "OC_CARET=^^"',
-          'set "OC_PERCENT=%%TEMP%%"',
-          'set "OC_BANG=^!token^!"',
-          'set "OC_QUOTE=he said ^"hi^""',
-          "node gateway.js --verbose",
-        ],
-      },
-      async (env) => {
-        const result = await readScheduledTaskCommand(env);
-        expect(result?.environment).toEqual({
-          OC_AMP: "left & right",
-          OC_PIPE: "a | b",
-          OC_CARET: "^",
-          OC_PERCENT: "%TEMP%",
-          OC_BANG: "!token!",
-          OC_QUOTE: 'he said "hi"',
-        });
-      },
-    );
-  });
+  await expect(isScheduledTaskEnabled({ env: {} })).rejects.toThrow("enable policy");
 });

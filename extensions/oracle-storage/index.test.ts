@@ -6,6 +6,7 @@
  */
 
 import { describe, test, expect } from "vitest";
+import { oracleConfigSchema } from "./config.js";
 
 describe("oracle-storage plugin", () => {
   test("plugin has correct metadata", async () => {
@@ -15,27 +16,23 @@ describe("oracle-storage plugin", () => {
     expect(plugin.name).toBe("Oracle AI Database");
     expect(plugin.kind).toBe("memory");
     expect(plugin.configSchema).toBeDefined();
-    // oxlint-disable-next-line typescript/unbound-method
     expect(plugin.register).toBeInstanceOf(Function);
   });
 
   test("config schema parses empty config with defaults", async () => {
-    const { default: plugin } = await import("./index.js");
-
-    const config = plugin.configSchema.parse({});
+    const config = oracleConfigSchema.parse({});
     expect(config.serviceUrl).toBe("http://localhost:8100");
     expect(config.serviceToken).toBeUndefined();
     expect(config.autoCapture).toBe(true);
     expect(config.autoRecall).toBe(true);
     expect(config.hybridSearch).toBe(true);
+    expect(config.transcriptMirror).toBe(true);
     expect(config.maxResults).toBe(6);
     expect(config.minScore).toBe(0.3);
   });
 
   test("config schema parses custom values", async () => {
-    const { default: plugin } = await import("./index.js");
-
-    const config = plugin.configSchema.parse({
+    const config = oracleConfigSchema.parse({
       serviceUrl: "http://oracle:9000",
       autoCapture: false,
       autoRecall: false,
@@ -52,18 +49,14 @@ describe("oracle-storage plugin", () => {
   });
 
   test("config schema parses null/undefined as defaults", async () => {
-    const { default: plugin } = await import("./index.js");
-
-    const config = plugin.configSchema.parse(null);
+    const config = oracleConfigSchema.parse(null);
     expect(config.serviceUrl).toBe("http://localhost:8100");
     expect(config.autoCapture).toBe(true);
   });
 
   test("config schema resolves env var in serviceToken", async () => {
-    const { default: plugin } = await import("./index.js");
-
     process.env.TEST_ORACLE_TOKEN = "secret-token-123";
-    const config = plugin.configSchema.parse({
+    const config = oracleConfigSchema.parse({
       serviceToken: "${TEST_ORACLE_TOKEN}",
     });
     expect(config.serviceToken).toBe("secret-token-123");
